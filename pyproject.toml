@@ -21,6 +21,9 @@ dev = [
     "pyinstaller>=6.10",
 ]
 
+[project.scripts]
+cleanname-cli = "cleanname.cli:main"
+
 [project.gui-scripts]
 cleanname = "cleanname.app:main"
 

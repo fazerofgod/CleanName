@@ -1,0 +1,77 @@
+"""Shared test helpers for building and fingerprinting file trees."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+
+def make_tree(root: Path, relpaths: list[str]) -> None:
+    """Create empty files, and directories for entries ending with ``/``."""
+    for rel in relpaths:
+        path = root / rel
+        if rel.endswith("/"):
+            path.mkdir(parents=True, exist_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+
+
+def snapshot_tree(root: Path) -> dict[str, tuple[bool, int, int]]:
+    """Map every path under ``root`` to ``(is_dir, size, mtime_ns)`` (``lstat``, no following)."""
+    out: dict[str, tuple[bool, int, int]] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            p = Path(dirpath) / name
+            st = os.lstat(p)
+            out[str(p.relative_to(root))] = (p.is_dir() and not p.is_symlink(), st.st_size, st.st_mtime_ns)
+    return out
+
+
+REALISTIC_TREE: list[str] = [
+    "downloads/The.Matrix.1999.1080p.BluRay.x264-GROUP/The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv",
+    "downloads/The.Matrix.1999.1080p.BluRay.x264-GROUP/The.Matrix.1999.1080p.BluRay.x264-GROUP.nfo",
+    "downloads/The.Matrix.1999.1080p.BluRay.x264-GROUP/Subs/English.srt",
+    "downloads/The.Matrix.1999.1080p.BluRay.x264-GROUP/Sample/the.matrix.1999.sample.mkv",
+    "downloads/The.Matrix.1999.1080p.BluRay.x264-GROUP/Featurettes/Visual.Effects.mkv",
+    "downloads/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv",
+    "downloads/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.fr.srt",
+    "downloads/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.en.srt",
+    "downloads/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E04.1080p.BluRay.x264-GROUP.mkv",
+    "downloads/House.of.the.Dragon.S01E01.1080p.WEB-DL.DDP5.1.H.264-GROUP.mkv",
+    "downloads/[SubsPlease] Frieren - 01 (1080p) [ABCD1234].mkv",
+    "downloads/notes.txt",
+    "library/Movies/",
+    "library/TV Shows/Breaking Bad (2008)/",
+]
+
+
+def realistic_settings(root: Path, **overrides: object):
+    """Settings whose library roots point into the realistic tree under ``root``."""
+    from cleanname.core.config import Settings
+
+    s = Settings()
+    s.roots.movies = str(root / "library/Movies")
+    s.roots.tv = str(root / "library/TV Shows")
+    s.scan.folder_drop_behavior = {"clean": "contents", "rename": "contents", "organize": "contents"}
+    for k, v in overrides.items():
+        setattr(s, k, v)
+    return s
+
+
+def run_pipeline(root: Path, mode, settings=None, rules=None, paths=None):
+    """scan -> analyse -> plan; returns ``(settings, items, ctx, plan)``."""
+    from cleanname.core.analysis import analyze_items, make_context
+    from cleanname.core.planner import build_plan
+    from cleanname.core.scanner import scan
+
+    settings = settings or realistic_settings(root)
+    result = scan(paths or [root / "downloads"], settings, mode)
+    ctx = make_context(settings, mode, rules)
+    assert analyze_items(result.items, ctx)
+    return settings, result.items, ctx, build_plan(result.items, mode, settings)
+
+
+def rel_ops(plan, root: Path) -> dict[str, str]:
+    """Map relative source -> relative target of every operation."""
+    return {str(o.source.relative_to(root)): str(o.target.relative_to(root)) for o in plan.operations}
