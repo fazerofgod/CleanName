@@ -266,6 +266,8 @@ class OperationPlan:
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     operations: list[Operation] = field(default_factory=list)
     dirs_to_create: list[Path] = field(default_factory=list)
+    #: directories removed with ``rmdir`` when empty after execution, deepest first
+    cleanup_dirs: list[Path] = field(default_factory=list)
 
     def selected_ops(self) -> list[Operation]:
         return [op for op in self.operations if op.selected]

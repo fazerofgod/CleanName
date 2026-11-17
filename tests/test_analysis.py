@@ -91,7 +91,7 @@ def test_clean_mode_in_place(root: Path) -> None:
     by = _by_name(items)
     assert by[f"{M.split('/')[1]}.mkv"].proposed_name == "The Matrix (1999).mkv"
     assert by[M.split("/")[1]].proposed_name == "The Matrix (1999)"
-    assert by["English.srt"].proposed_name == "The Matrix (1999).en.srt"
+    assert by["English.srt"].proposed_name == "English.srt"  # other folder: intact (R2)
     assert by["English.srt"].target_path is None
     assert by["notes.txt"].status is ItemStatus.UNCHANGED
     assert by["Visual.Effects.mkv"].status is ItemStatus.UNCHANGED  # extras untouched in clean

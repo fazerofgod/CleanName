@@ -23,9 +23,9 @@ from cleanname.core.parsing import ReleaseParser, get_parser
 INLINE_EXTRA_RE = re.compile(
     r"-(behindthescenes|deleted|featurette|interview|scene|short|trailer|other)(\d+)?$", re.I
 )
-_SAMPLE_FOLDERS = frozenset({"sample", "samples"})
+SAMPLE_FOLDERS = frozenset({"sample", "samples"})
 
-_FOLDER_CATEGORIES: dict[str, ExtraCategory] = {
+FOLDER_CATEGORIES: dict[str, ExtraCategory] = {
     "behind the scenes": ExtraCategory.BEHINDTHESCENES,
     "making of": ExtraCategory.BEHINDTHESCENES,
     "deleted scenes": ExtraCategory.DELETED,
@@ -89,7 +89,7 @@ def file_role(path: Path, is_dir: bool, settings: Settings) -> FileRole:
 def is_sample(path: Path) -> bool:
     """True for a lone "sample" token in the stem or a parent folder named Sample(s)."""
     tokens = re.split(r"[\s._\-\[\]()]+", path.stem.lower())
-    return "sample" in tokens or path.parent.name.lower() in _SAMPLE_FOLDERS
+    return "sample" in tokens or path.parent.name.lower() in SAMPLE_FOLDERS
 
 
 def _scope(release: ReleaseInfo | None) -> ExtraScope:
@@ -107,7 +107,7 @@ def detect_extra(path: Path, release: ReleaseInfo | None, settings: Settings) ->
     if m:
         return ExtraInfo(ExtraCategory(m.group(1).lower()), scope, 0.95, f"plex suffix '-{m.group(1).lower()}'")
     folder = path.parent.name
-    category = _FOLDER_CATEGORIES.get(folder.lower())
+    category = FOLDER_CATEGORIES.get(folder.lower())
     if category is not None:
         conf = 0.9 if folder in _PLEX_FOLDER_NAMES else 0.8
         return ExtraInfo(category, scope, conf, f"parent folder '{folder}'")

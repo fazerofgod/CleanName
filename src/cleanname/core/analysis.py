@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from cleanname.core.associations import SUBS_FOLDERS, associate
-from cleanname.core.classify import _FOLDER_CATEGORIES, _SAMPLE_FOLDERS, classify_item
+from cleanname.core.classify import FOLDER_CATEGORIES, SAMPLE_FOLDERS, classify_item
 from cleanname.core.cleaner import clean_item
 from cleanname.core.config import Settings
 from cleanname.core.library import LibraryIndex, title_key
@@ -41,7 +41,7 @@ from cleanname.core.rename_rules import Rule, RuleError, apply_rules
 _SIDECAR_ROLES = (FileRole.SUBTITLE, FileRole.METADATA, FileRole.IMAGE)
 _SEASON_FOLDER = re.compile(r"^season[\s._-]*\d{1,3}$", re.I)
 _GENERIC_FOLDERS: frozenset[str] = frozenset(
-    {*SUBS_FOLDERS, *_SAMPLE_FOLDERS, *_FOLDER_CATEGORIES, "specials",
+    {*SUBS_FOLDERS, *SAMPLE_FOLDERS, *FOLDER_CATEGORIES, "specials",
      *(c.folder_name.casefold() for c in ExtraCategory)}
 )
 _MAX_CONTEXT_LEVELS = 3
@@ -76,6 +76,21 @@ def _nfc(text: str) -> str:
 def sidecar_name_for(video_final_name: str, sidecar: MediaItem) -> str:
     """Name of a linked sidecar next to a video named ``video_final_name``."""
     return build_sidecar_target(Path(video_final_name), sidecar).name
+
+
+def sidecar_follows(video: MediaItem, sidecar: MediaItem, mode: Mode) -> bool:
+    """Whether a linked sidecar takes the final name of ``video`` in ``mode``.
+
+    ORGANIZE: always. CLEAN: only sidecars of the video's own folder. RENAME: same-folder
+    sidecars, and only when the video itself is renamed.
+    """
+    if mode is Mode.ORGANIZE:
+        return True
+    if sidecar.source.parent != video.source.parent:
+        return False
+    if mode is Mode.CLEAN:
+        return True
+    return _nfc(video.final_name) != _nfc(video.source.name)
 
 
 def is_generic_folder(name: str) -> bool:
@@ -369,6 +384,7 @@ def _sync_sidecar(video: MediaItem, sidecar: MediaItem, mode: Mode) -> None:
     """Make a linked sidecar follow the final name (and, in ORGANIZE, folder) of its video."""
     if video.media_type is MediaType.SAMPLE:
         return
+    sidecar.warnings = []  # warnings of its own name do not apply: it follows its video
     if mode is Mode.ORGANIZE:
         if video.target_path is None:
             _leave(sidecar, f"video {LEFT_IN_PLACE}")
@@ -379,7 +395,10 @@ def _sync_sidecar(video: MediaItem, sidecar: MediaItem, mode: Mode) -> None:
         unchanged = sidecar.target_path == sidecar.source
     else:
         sidecar.target_path = None
-        sidecar.proposed_name = sidecar_name_for(video.final_name, sidecar)
+        if sidecar_follows(video, sidecar, mode):
+            sidecar.proposed_name = sidecar_name_for(video.final_name, sidecar)
+        else:
+            sidecar.proposed_name = sidecar.source.name
         unchanged = _nfc(sidecar.proposed_name) == _nfc(sidecar.source.name)
     sidecar.included = video.included
     if unchanged and mode is not Mode.ORGANIZE:

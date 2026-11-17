@@ -1,0 +1,308 @@
+"""Append-only execution journal (one JSONL file per batch) and undo-plan construction.
+
+Every line is flushed and fsynced as soon as it is written, so a crash leaves a readable,
+possibly truncated journal whose recorded operations can still be undone.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, TextIO
+
+from cleanname.core.config import Settings, history_dir
+from cleanname.core.fsops import is_case_only, stat_signature
+from cleanname.core.planner import _refresh_dirs
+from cleanname.core.models import (
+    Conflict,
+    ConflictKind,
+    Mode,
+    Operation,
+    OperationPlan,
+    OpState,
+    OpType,
+    to_jsonable,
+)
+
+log = logging.getLogger(__name__)
+
+KIND_APPLY = "apply"
+KIND_UNDO = "undo"
+
+
+@dataclass(slots=True)
+class OpRecord:
+    """One journaled operation."""
+
+    op_id: str
+    op_type: str
+    source: Path
+    target: Path
+    method: str
+    state: str
+    message: str = ""
+    signature: dict[str, int] | None = None
+    is_dir: bool = False
+
+
+@dataclass(slots=True)
+class BatchSummary:
+    id: str
+    created_at: datetime
+    kind: str
+    mode: str
+    undo_of: str | None
+    counts: dict[str, int]
+    complete: bool
+    undone: bool
+    path: Path
+
+
+@dataclass(slots=True)
+class BatchRecord:
+    """Full content of one journal."""
+
+    summary: BatchSummary
+    header: dict[str, Any]
+    ops: list[OpRecord] = field(default_factory=list)
+    dirs_created: list[Path] = field(default_factory=list)
+    dirs_removed: list[Path] = field(default_factory=list)
+    footer: dict[str, Any] | None = None
+
+    @property
+    def id(self) -> str:
+        return self.summary.id
+
+    @property
+    def complete(self) -> bool:
+        return self.footer is not None
+
+
+class BatchJournal:
+    """Writer of one batch journal; each ``record_*`` call is durable when it returns."""
+
+    def __init__(self, path: Path, batch_id: str, fh: TextIO) -> None:
+        self.path = path
+        self.batch_id = batch_id
+        self._fh: TextIO | None = fh
+        self._counts = {"done": 0, "failed": 0, "skipped": 0}
+
+    def _write(self, line: dict[str, Any]) -> None:
+        if self._fh is None:
+            raise ValueError("journal is closed")
+        self._fh.write(json.dumps(to_jsonable(line), ensure_ascii=False) + "\n")
+        self._fh.flush()
+        os.fsync(self._fh.fileno())
+
+    def record_dirs_created(self, dirs: list[Path]) -> None:
+        if dirs:
+            self._write({"type": "dirs_created", "dirs": dirs})
+
+    def record_op(self, op: Operation, *, state: OpState, method: str = "", message: str = "",
+                  signature: dict[str, int] | None = None, is_dir: bool = False) -> None:
+        if state.value in self._counts:
+            self._counts[state.value] += 1
+        self._write({
+            "type": "op", "op_id": op.id, "op_type": op.op_type, "source": op.source,
+            "target": op.target, "method": method, "state": state, "message": message,
+            "signature": signature, "is_dir": is_dir,
+        })
+
+    def record_dirs_removed(self, dirs: list[Path]) -> None:
+        if dirs:
+            self._write({"type": "dirs_removed", "dirs": dirs})
+
+    def finish(self, *, cancelled: bool = False) -> None:
+        """Write the footer and close the journal."""
+        self._write({"type": "footer", "counts": dict(self._counts), "cancelled": cancelled})
+        self.close()
+
+    def close(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+
+def _parse_dt(text: str) -> datetime:
+    try:
+        return datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return datetime.fromtimestamp(0, timezone.utc)
+
+
+def _remap(path: Path, dir_renames: list[tuple[Path, Path]]) -> Path:
+    """Apply directory renames (in chronological order) to ``path``."""
+    for src, dst in dir_renames:
+        if path == src or path.is_relative_to(src):
+            path = dst / path.relative_to(src)
+    return path
+
+
+class HistoryStore:
+    """Directory of batch journals."""
+
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = Path(root) if root is not None else history_dir()
+
+    # -- writing ---------------------------------------------------------------------------
+
+    def begin_batch(self, plan: OperationPlan, *, kind: str = KIND_APPLY,
+                    undo_of: str | None = None) -> BatchJournal:
+        """Create the journal file and write its header; raises OSError on failure."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        batch_id = uuid.uuid4().hex
+        now = datetime.now(timezone.utc)
+        path = self.root / f"{now.strftime('%Y%m%dT%H%M%SZ')}-{batch_id[:8]}.jsonl"
+        fh = open(path, "x", encoding="utf-8")
+        journal = BatchJournal(path, batch_id, fh)
+        try:
+            journal._write({
+                "type": "header", "id": batch_id, "created_at": now, "kind": kind,
+                "mode": plan.mode, "undo_of": undo_of, "plan_id": plan.id,
+                "summary": plan.summary(),
+            })
+            dir_fd = os.open(self.root, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except BaseException:
+            journal.close()
+            raise
+        return journal
+
+    # -- reading ---------------------------------------------------------------------------
+
+    def _files(self) -> list[Path]:
+        if not self.root.is_dir():
+            return []
+        return sorted(self.root.glob("*.jsonl"))
+
+    def _read(self, path: Path) -> BatchRecord | None:
+        header: dict[str, Any] | None = None
+        ops: list[OpRecord] = []
+        created: list[Path] = []
+        removed: list[Path] = []
+        footer: dict[str, Any] | None = None
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            log.warning("Cannot read journal %s: %s", path, exc)
+            return None
+        for raw in lines:
+            if not raw.strip():
+                continue
+            try:
+                row = json.loads(raw)
+            except json.JSONDecodeError:
+                continue  # truncated or damaged line (normally the last one)
+            kind = row.get("type")
+            if kind == "header":
+                header = row
+            elif kind == "op":
+                ops.append(OpRecord(
+                    op_id=row.get("op_id", ""), op_type=row.get("op_type", ""),
+                    source=Path(row["source"]), target=Path(row["target"]),
+                    method=row.get("method", ""), state=row.get("state", ""),
+                    message=row.get("message", ""), signature=row.get("signature"),
+                    is_dir=bool(row.get("is_dir", False))))
+            elif kind == "dirs_created":
+                created.extend(Path(d) for d in row.get("dirs", []))
+            elif kind == "dirs_removed":
+                removed.extend(Path(d) for d in row.get("dirs", []))
+            elif kind == "footer":
+                footer = row
+        if header is None:
+            return None
+        counts = (footer or {}).get("counts") or {
+            s: sum(1 for o in ops if o.state == s) for s in ("done", "failed", "skipped")}
+        summary = BatchSummary(
+            id=header["id"], created_at=_parse_dt(header.get("created_at", "")),
+            kind=header.get("kind", KIND_APPLY), mode=header.get("mode", ""),
+            undo_of=header.get("undo_of"), counts=dict(counts), complete=footer is not None,
+            undone=False, path=path)
+        return BatchRecord(summary, header, ops, created, removed, footer)
+
+    def _records(self) -> list[BatchRecord]:
+        records = [r for r in (self._read(p) for p in self._files()) if r is not None]
+        undone: set[str] = set()
+        for rec in records:
+            s = rec.summary
+            if (s.kind == KIND_UNDO and s.undo_of and rec.footer is not None
+                    and not rec.footer.get("cancelled") and s.counts.get("done", 0) > 0
+                    and s.counts.get("failed", 0) == 0 and s.counts.get("skipped", 0) == 0):
+                undone.add(s.undo_of)
+        for rec in records:
+            rec.summary.undone = rec.summary.id in undone
+        records.sort(key=lambda r: (r.summary.created_at, r.summary.path.name), reverse=True)
+        return records
+
+    def list_batches(self) -> list[BatchSummary]:
+        """All batches, most recent first."""
+        return [r.summary for r in self._records()]
+
+    def load_batch(self, batch_id: str) -> BatchRecord:
+        for rec in self._records():
+            if rec.summary.id == batch_id:
+                return rec
+        raise KeyError(f"unknown batch id: {batch_id}")
+
+    def is_undone(self, batch_id: str) -> bool:
+        return self.load_batch(batch_id).summary.undone
+
+    # -- undo ------------------------------------------------------------------------------
+
+    def build_undo_plan(self, batch_id: str, settings: Settings) -> OperationPlan:
+        """Plan that reverses the DONE operations of a batch.
+
+        Files are restored in reverse order, then renamed folders in their original order
+        (deepest first). Every path is expressed in the *current* state of the disk, so the
+        whole plan can be validated up front. ``settings`` is kept for API symmetry.
+        """
+        del settings
+        record = self.load_batch(batch_id)
+        done = [o for o in record.ops if o.state == OpState.DONE.value]
+        try:
+            mode = Mode(record.summary.mode)
+        except ValueError:
+            mode = Mode.CLEAN
+        plan = OperationPlan(mode)
+        dir_ops = [(i, o) for i, o in enumerate(done) if o.is_dir]
+
+        def later_renames(index: int) -> list[tuple[Path, Path]]:
+            return [(o.source, o.target) for i, o in dir_ops if i > index]
+
+        ordered = ([(i, o) for i, o in reversed(list(enumerate(done))) if not o.is_dir]
+                   + [(i, o) for i, o in dir_ops])
+        for index, rec in ordered:
+            renames = later_renames(index)
+            current = _remap(rec.target, renames)
+            origin = _remap(rec.source, renames)
+            op = Operation(
+                source=current, target=origin,
+                op_type=OpType.RENAME if current.parent == origin.parent else OpType.MOVE,
+                proposed_name=origin.name, reason=f"Undo of batch {record.summary.id[:8]}")
+            if not os.path.lexists(current):
+                op.conflicts.append(Conflict(
+                    ConflictKind.CHANGED_SINCE_PLAN, f"file no longer at {current}"))
+            elif rec.signature and not rec.is_dir:
+                try:
+                    changed = stat_signature(current) != rec.signature
+                except OSError:
+                    changed = True
+                if changed:
+                    op.conflicts.append(Conflict(
+                        ConflictKind.CHANGED_SINCE_PLAN, f"file modified since the batch: {current}"))
+            if os.path.lexists(origin) and not is_case_only(current, origin):
+                op.conflicts.append(Conflict(
+                    ConflictKind.TARGET_EXISTS, f"original path is occupied: {origin}"))
+            op.state = OpState.BLOCKED if op.is_blocked else OpState.VALID
+            plan.operations.append(op)
+        _refresh_dirs(plan)
+        plan.cleanup_dirs = sorted(set(record.dirs_created), key=lambda p: (-len(p.parts), str(p)))
+        return plan

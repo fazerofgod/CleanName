@@ -103,7 +103,7 @@ def test_clean_plan_in_place_folders_last(root: Path) -> None:
     _, _, _, plan = run_pipeline(root, Mode.CLEAN)
     ops = rel_ops(plan, root)
     assert ops[f"{M}/{MS}.mkv"] == f"{M}/The Matrix (1999).mkv"
-    assert ops[f"{M}/Subs/English.srt"] == f"{M}/Subs/The Matrix (1999).en.srt"
+    assert f"{M}/Subs/English.srt" not in ops  # sidecar in another folder stays intact (R2)
     assert ops[f"{M}/{MS}.nfo"] == f"{M}/The Matrix (1999).nfo"
     assert ops[M] == "downloads/The Matrix (1999)"
     assert all(o.op_type is OpType.RENAME for o in plan.operations)
@@ -121,7 +121,7 @@ def test_rename_plan_with_rules(root: Path) -> None:
     ops = rel_ops(plan, root)
     assert ops[f"{M}/{MS}.mkv"] == f"{M}/The.Neo.1999.1080p.BluRay.x264-GROUP.mkv"
     assert ops[M] == "downloads/The.Neo.1999.1080p.BluRay.x264-GROUP"
-    assert ops[f"{M}/Subs/English.srt"] == f"{M}/Subs/The.Neo.1999.1080p.BluRay.x264-GROUP.en.srt"
+    assert f"{M}/Subs/English.srt" not in ops  # sidecar in another folder stays intact (R2)
     assert f"{M}/Featurettes/Visual.Effects.mkv" not in ops  # unchanged name: no operation
 
 

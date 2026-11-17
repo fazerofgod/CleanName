@@ -10,7 +10,7 @@ import re
 import unicodedata
 from pathlib import Path
 
-from cleanname.core.analysis import sidecar_name_for
+from cleanname.core.analysis import sidecar_follows, sidecar_name_for
 from cleanname.core.associations import split_sidecar_suffix
 from cleanname.core.config import LibraryRoots, ExtensionSettings, Settings
 from cleanname.core.formatting import format_sidecar_name
@@ -163,6 +163,8 @@ def build_plan(items: list[MediaItem], mode: Mode, settings: Settings) -> Operat
 
 def _sidecar_op(video: MediaItem, sidecar: MediaItem, video_dest: Path | None,
                 parent_op: Operation | None, mode: Mode) -> Operation | None:
+    if not sidecar_follows(video, sidecar, mode):
+        return None
     if mode is Mode.ORGANIZE:
         if video_dest is None:
             return None  # video stays in place, so do its sidecars
@@ -175,8 +177,11 @@ def _sidecar_op(video: MediaItem, sidecar: MediaItem, video_dest: Path | None,
     reason = (f"Follows {video.final_name}" if parent_op is not None
               else f"Sidecar renamed to match {video.final_name}")
     if parent_op is not None:
-        return _make_op(sidecar, target, reason, parent_op.selected, depends_on=parent_op.id)
-    return _make_op(sidecar, target, reason, sidecar.included)
+        op = _make_op(sidecar, target, reason, parent_op.selected, depends_on=parent_op.id)
+    else:
+        op = _make_op(sidecar, target, reason, sidecar.included)
+    op.warnings = []  # a followed sidecar does not inherit the parsing warnings of its own name
+    return op
 
 
 # -- validation ---------------------------------------------------------------------------------
@@ -218,7 +223,8 @@ def revalidate(plan: OperationPlan, settings: Settings, *, roots: LibraryRoots |
         by_target.setdefault(_key(op.target), []).append(op)
 
     for op in ops:
-        op.conflicts = []
+        # CHANGED_SINCE_PLAN is decided outside the planner (undo plans): keep it
+        op.conflicts = [c for c in op.conflicts if c.kind is ConflictKind.CHANGED_SINCE_PLAN]
         op.warnings = [w for w in op.warnings if w != CASE_ONLY_WARNING]
         source, target = op.source, op.target
 

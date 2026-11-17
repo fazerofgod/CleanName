@@ -1,0 +1,247 @@
+"""Safe execution of an OperationPlan: preflight, journaled apply, cancellation.
+
+Invariants: nothing is ever overwritten, a source is deleted only after a verified copy,
+only planned targets (and their missing parent folders) are written, failures are reported
+per operation, and every executed operation is journaled.
+"""
+
+from __future__ import annotations
+
+import errno
+import os
+import shutil
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from cleanname.core import fsops
+from cleanname.core.config import Settings
+from cleanname.core.history import KIND_APPLY, HistoryStore
+from cleanname.core.models import ConflictKind, Operation, OperationPlan, OpState, OpType
+from cleanname.core.planner import _nearest_existing, revalidate
+
+CANCELLED = "cancelled"
+PARENT_FAILED = "parent operation did not complete"
+
+
+@dataclass(slots=True)
+class PreflightReport:
+    blocking: list[tuple[str, str]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class OpResult:
+    op_id: str
+    state: OpState
+    message: str
+    source: Path
+    target: Path
+    method: str = ""
+
+
+@dataclass(slots=True)
+class ExecutionReport:
+    batch_id: str
+    kind: str
+    started_at: datetime
+    finished_at: datetime | None = None
+    results: list[OpResult] = field(default_factory=list)
+    created_dirs: list[Path] = field(default_factory=list)
+    removed_dirs: list[Path] = field(default_factory=list)
+    cancelled: bool = False
+    warnings: list[str] = field(default_factory=list)
+
+    def summary(self) -> dict[str, int]:
+        count = lambda s: sum(1 for r in self.results if r.state is s)  # noqa: E731
+        return {
+            "done": count(OpState.DONE), "failed": count(OpState.FAILED),
+            "skipped": count(OpState.SKIPPED), "created_dirs": len(self.created_dirs),
+            "removed_dirs": len(self.removed_dirs), "cancelled": int(self.cancelled),
+        }
+
+
+def _is_dir(path: Path) -> bool:
+    return os.path.isdir(path) and not os.path.islink(path)
+
+
+def _device(path: Path) -> int:
+    return os.stat(path).st_dev
+
+
+def _block_message(op: Operation) -> str:
+    parts = list(op.errors) + [c.message for c in op.conflicts if c.blocking]
+    return "; ".join(parts) or "blocked"
+
+
+def preflight(plan: OperationPlan, settings: Settings, *, kind: str = KIND_APPLY) -> PreflightReport:
+    """Read-only checks before executing ``plan``: revalidation, cross-volume copies, free space.
+
+    Undo plans (``kind="undo"``) restore files outside the library roots, so the
+    OUTSIDE_ROOT check is not applied to them.
+    """
+    revalidate(plan, settings)
+    report = PreflightReport()
+    if kind != KIND_APPLY:
+        for op in plan.operations:
+            op.conflicts = [c for c in op.conflicts if c.kind is not ConflictKind.OUTSIDE_ROOT]
+            if op.state in (OpState.PENDING, OpState.VALID, OpState.BLOCKED):
+                op.state = OpState.BLOCKED if op.is_blocked else OpState.VALID
+    blocked: dict[str, str] = {}
+    for op in plan.selected_ops():
+        if op.is_blocked:
+            blocked[op.id] = _block_message(op)
+    copies: dict[int, list[tuple[Operation, int]]] = {}
+    for op in plan.selected_ops():
+        if op.id in blocked:
+            continue
+        try:
+            src_stat = os.lstat(op.source)
+            anchor = _nearest_existing(op.target.parent)
+            dst_dev = _device(anchor)
+        except OSError:
+            continue
+        if src_stat.st_dev == dst_dev:
+            continue
+        if _is_dir(op.source):
+            blocked[op.id] = "moving a folder across volumes is not supported"
+            continue
+        report.warnings.append(
+            f"{op.source.name}: copied across volumes ({src_stat.st_size} bytes), not renamed")
+        copies.setdefault(dst_dev, []).append((op, src_stat.st_size))
+    for dev, entries in copies.items():
+        total = sum(size for _, size in entries)
+        anchor = _nearest_existing(entries[0][0].target.parent)
+        try:
+            free = shutil.disk_usage(anchor).free
+        except OSError:
+            continue
+        if free < total + fsops.FREE_SPACE_MARGIN:
+            for op, _ in entries:
+                blocked[op.id] = (f"not enough free space on destination volume "
+                                  f"({free} free, {total} needed)")
+    report.blocking = list(blocked.items())
+    return report
+
+
+def _cancelled(cancel: threading.Event | None) -> bool:
+    return cancel is not None and cancel.is_set()
+
+
+def _rmdir_if_empty(path: Path, report: ExecutionReport) -> bool:
+    """Remove ``path`` when it is an empty directory; return True when removed."""
+    try:
+        if not _is_dir(path):
+            return False
+        if os.listdir(path):
+            report.warnings.append(f"folder not empty, kept: {path}")
+            return False
+        os.rmdir(path)
+        return True
+    except OSError as exc:
+        report.warnings.append(f"cannot remove folder {path}: {exc}")
+        return False
+
+
+def execute(
+    plan: OperationPlan, settings: Settings, *, history: HistoryStore,
+    kind: str = KIND_APPLY, undo_of: str | None = None,
+    progress: Callable[[int, int, Operation], None] | None = None,
+    cancel: threading.Event | None = None,
+) -> ExecutionReport:
+    """Execute the selected operations of ``plan``; ``op.state`` is updated in place."""
+    pre = preflight(plan, settings, kind=kind)
+    blocked = dict(pre.blocking)
+    # the journal is opened before any change: failure here raises and nothing is touched
+    journal = history.begin_batch(plan, kind=kind, undo_of=undo_of)
+    report = ExecutionReport(journal.batch_id, kind, datetime.now(timezone.utc),
+                             warnings=list(pre.warnings))
+    by_id = {op.id: op for op in plan.operations}
+    selected = plan.selected_ops()
+    total = len(selected)
+    verify = settings.execution.verify
+    try:
+        # c) folders needed by the executable operations, journaled as soon as created
+        mkdir_errors: dict[str, str] = {}
+        created: list[Path] = []
+        for op in selected:
+            if op.id in blocked or _cancelled(cancel):
+                continue
+            try:
+                fsops.make_dirs(op.target.parent, on_create=created.append)
+            except OSError as exc:
+                mkdir_errors[op.id] = f"cannot create target folder: {exc}"
+        journal.record_dirs_created(created)
+        report.created_dirs = list(created)
+
+        # d) main loop, in plan order
+        stop = False
+        for pos, op in enumerate(selected, start=1):
+            state, method, message = OpState.SKIPPED, "", ""
+            is_dir = False
+            signature: dict[str, int] | None = None
+            parent = by_id.get(op.depends_on) if op.depends_on else None
+            if op.id in blocked:
+                message = blocked[op.id]
+            elif stop or _cancelled(cancel):
+                stop, message = True, CANCELLED
+            elif parent is not None and parent.state is not OpState.DONE:
+                message = PARENT_FAILED
+            elif op.id in mkdir_errors:
+                state, message = OpState.FAILED, mkdir_errors[op.id]
+            else:
+                try:
+                    is_dir = _is_dir(op.source)
+                    if not os.path.lexists(op.source):
+                        raise FileNotFoundError(errno.ENOENT, "source no longer exists", str(op.source))
+                    if os.path.lexists(op.target) and not fsops.is_case_only(op.source, op.target):
+                        raise FileExistsError(errno.EEXIST, "target already exists", str(op.target))
+                    if is_dir:
+                        fsops.rename_no_replace(op.source, op.target)
+                        method = "rename"
+                    else:
+                        method = fsops.move_path(op.source, op.target, verify=verify, cancel=cancel)
+                    state = OpState.DONE
+                    if not is_dir:
+                        try:
+                            signature = fsops.stat_signature(op.target)
+                        except OSError:
+                            signature = None
+                except fsops.OperationCancelled:
+                    stop, message, method = True, CANCELLED, ""
+                except Exception as exc:  # noqa: BLE001 - reported per operation
+                    state = OpState.FAILED
+                    message = f"{type(exc).__name__}: {exc}"
+            op.state = state
+            journal.record_op(op, state=state, method=method, message=message,
+                              signature=signature, is_dir=is_dir)
+            report.results.append(OpResult(op.id, state, message, op.source, op.target, method))
+            if progress is not None:
+                progress(pos, total, op)
+        report.cancelled = stop or _cancelled(cancel)
+
+        # e) source folders emptied by moves (apply only)
+        removed: list[Path] = []
+        if settings.execution.remove_empty_source_dirs and kind == KIND_APPLY:
+            sources = {op.source.parent for op in selected
+                       if op.state is OpState.DONE and op.op_type is OpType.MOVE}
+            for folder in sorted(sources, key=lambda p: (-len(p.parts), str(p))):
+                if _rmdir_if_empty(folder, report):
+                    removed.append(folder)
+            journal.record_dirs_removed(removed)
+        # f) folders to clean up (undo of created folders)
+        cleaned: list[Path] = []
+        for folder in plan.cleanup_dirs:
+            if _rmdir_if_empty(folder, report):
+                cleaned.append(folder)
+        journal.record_dirs_removed(cleaned)
+        report.removed_dirs = removed + cleaned
+
+        # g) footer
+        journal.finish(cancelled=report.cancelled)
+    finally:
+        journal.close()
+    report.finished_at = datetime.now(timezone.utc)
+    return report

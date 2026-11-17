@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,6 +35,28 @@ from cleanname.core.normalize import (
     truncate_name,
 )
 from cleanname.core.parsing import ReleaseParser, get_parser
+from cleanname.core.tokens import is_strong_technical, protect_compounds, restore_compounds
+
+_WORD_SPLIT = re.compile(r"[\s._\[\]()]+")
+_YEAR_MARK = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+_EPISODE_MARK = re.compile(r"(?<![A-Za-z])S\d{1,3}\s?E\d{1,3}(?!\d)", re.I)
+_DATE_MARK = re.compile(r"(?<!\d)\d{4}[-. ]\d{2}[-. ]\d{2}(?!\d)")
+_DOTTED_WORDS = re.compile(r"[^\W_][._][^\W_]")
+
+
+def looks_like_release(stem: str) -> bool:
+    """True when ``stem`` carries release traits: a technical token, a year, an SxxEyy or date
+    marker, or a ``.`` / ``_`` separator between words. Plain human names return False."""
+    if _YEAR_MARK.search(stem) or _EPISODE_MARK.search(stem) or _DATE_MARK.search(stem):
+        return True
+    if _DOTTED_WORDS.search(stem):
+        return True
+    protected = protect_compounds(stem)
+    for raw in _WORD_SPLIT.split(protected):
+        token = restore_compounds(raw)
+        if token and any(is_strong_technical(t) for t in (token, *token.split("-"))):
+            return True
+    return False
 
 
 @dataclass(slots=True)
@@ -133,6 +156,9 @@ def _clean(
         mid = format_sidecar_name("", sidecar, "")
     if release is None:
         release = (parser or get_parser()).parse(parse_stem, is_dir=is_dir)
+    if not looks_like_release(parse_stem):
+        traces.append(RuleTrace("keep", name, name, "no release pattern: name kept"))
+        return _unchanged(name, release, traces, warnings, release.confidence)
     traces.extend(release.traces)
     warnings.extend(release.warnings)
     if not release.title:
