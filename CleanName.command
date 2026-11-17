@@ -31,5 +31,6 @@ if [ "$code" -ne 0 ]; then
   echo
   echo "CleanName s'est arrêté avec le code $code."
   echo "Journal : $LOG_FILE"
+  pause_and_exit "$code"
 fi
-pause_and_exit "$code"
+exit 0

@@ -271,7 +271,7 @@ class FileTreeModel(QAbstractItemModel):
         return [n.item for n in self._roots if n.children and problem(n)]
 
     def counts(self) -> dict[str, int]:
-        items = self.top_level_items()
+        items = [n.item for n in self._by_id.values()]  # every row, children included
         count = lambda *s: sum(1 for i in items if i.status in s)  # noqa: E731
         return {"total": len(items), "ready": count(ItemStatus.READY),
                 "review": count(ItemStatus.REVIEW),

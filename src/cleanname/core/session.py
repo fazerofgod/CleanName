@@ -494,8 +494,12 @@ class Session:
         batch = self.last_apply_batch(history)
         if batch is None:
             return None
-        plan = history.build_undo_plan(batch.id, self.settings)
-        report = execute(plan, self.settings, history=history, kind=KIND_UNDO, undo_of=batch.id)
+        return self.undo_batch(history, batch.id)
+
+    def undo_batch(self, history: HistoryStore, batch_id: str) -> ExecutionReport:
+        """Undo one given apply batch (blocked operations are skipped and reported)."""
+        plan = history.build_undo_plan(batch_id, self.settings)
+        report = execute(plan, self.settings, history=history, kind=KIND_UNDO, undo_of=batch_id)
         self.apply_report(report)
         return report
 

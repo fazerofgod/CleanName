@@ -42,6 +42,7 @@ class AnalysisWorker(QObject):
     _request_verify = Signal(object)
     _request_apply = Signal(object)
     _request_undo = Signal(object)
+    _request_undo_batch = Signal(object, str)
 
     def __init__(self, session: Session, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -53,6 +54,7 @@ class AnalysisWorker(QObject):
         self._request_verify.connect(self._run_verify)
         self._request_apply.connect(self._run_apply)
         self._request_undo.connect(self._run_undo)
+        self._request_undo_batch.connect(self._run_undo_batch)
 
     # -- UI-thread API -----------------------------------------------------------------------
     def add_paths(self, paths: list[Path], allow_exceed_limit: bool = False) -> None:
@@ -75,6 +77,10 @@ class AnalysisWorker(QObject):
     def undo(self, history: HistoryStore) -> None:
         self._cancel.clear()
         self._request_undo.emit(history)
+
+    def undo_batch(self, history: HistoryStore, batch_id: str) -> None:
+        self._cancel.clear()
+        self._request_undo_batch.emit(history, batch_id)
 
     def cancel(self) -> None:
         """Request cancellation of the running task (thread-safe)."""
@@ -165,6 +171,16 @@ class AnalysisWorker(QObject):
         try:
             self._emit_progress(0, 0, PHASE_UNDO, force=True)
             report = self.session.undo_last(history)
+            self.undo_finished.emit(report)
+            self.finished.emit(False)
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            self._fail("Undo", exc)
+
+    @Slot(object, str)
+    def _run_undo_batch(self, history: HistoryStore, batch_id: str) -> None:
+        try:
+            self._emit_progress(0, 0, PHASE_UNDO, force=True)
+            report = self.session.undo_batch(history, batch_id)
             self.undo_finished.emit(report)
             self.finished.emit(False)
         except Exception as exc:  # noqa: BLE001 - reported to the UI

@@ -1,3 +1,116 @@
 # CleanName
 
-CleanName — nettoyage, renommage et organisation Plex ; documentation complète à venir.
+CleanName nettoie et renomme des fichiers vidéo (et leurs sous-titres) **sur place**, selon les conventions de nommage de Plex. Vous déposez des dossiers ou des fichiers dans la fenêtre, vous vérifiez la colonne « Transformed », puis vous cliquez sur **Apply**. Rien n'est renommé avant ce clic, et tout renommage peut être annulé (⌘Z).
+
+L'application est en anglais ; cette documentation est en français.
+
+## Prérequis
+
+- macOS sur Apple Silicon (arm64).
+- Python ≥ 3.12 ; Homebrew `python3.15` recommandé (`brew install python@3.15`). `run.sh` cherche automatiquement un Python compatible.
+
+## Installation et lancement
+
+| Besoin | Commande |
+|---|---|
+| Double-clic depuis le Finder | `CleanName.command` (journal : `~/Library/Logs/CleanName/launcher.log`) |
+| Terminal | `./run.sh` |
+| Préparer l'environnement sans lancer | `./run.sh --setup-only` |
+| Lancer les tests | `./run.sh --test` |
+| Construire une application | `scripts/build_app.sh` → `dist/CleanName.app` |
+
+Au premier lancement, `run.sh` crée `.venv` et installe les dépendances (`pip install -e ".[dev]"`). `scripts/build_app.sh` construit l'application avec PyInstaller, puis exécute `dist/CleanName.app/Contents/MacOS/CleanName --self-test` et échoue si le code de sortie est non nul. Rien n'est copié dans `/Applications`.
+
+Le second avis optionnel `neurelease` s'installe à part : `.venv/bin/pip install -e ".[neural]"`. Il n'est pas inclus dans l'application empaquetée (voir « Limites »).
+
+## Utilisation
+
+- **Ajouter** : glisser-déposer des fichiers ou dossiers dans la fenêtre, ou File > Add Files… (⌘O) / Add Folder… (⇧⌘O).
+- **Shortcuts + Verify** : le panneau de gauche mémorise des dossiers (ex. Téléchargements). Verify (⌘R, ou double-clic sur un raccourci) les réanalyse et n'affiche que ce qui doit être renommé ; un badge indique le nombre d'éléments à traiter par dossier.
+- **Files / Folders** (⌘1 / ⌘2) : Files montre un arbre (un film ou un épisode avec ses extras et sous-titres en enfants) ; Folders liste les dossiers qui seront renommés ou créés.
+- **Colonne « Content type »** : change la nature d'un élément (film, épisode, type d'extra, ignorer). La colonne « Transformed » est éditable (F2) pour forcer un nom.
+- **Apply (N)** : renomme immédiatement les N opérations en attente (⌘↩). Les éléments en conflit sont ignorés et signalés.
+- **Undo** : ⌘Z annule le dernier Apply (menu Edit > Undo Last Apply), après confirmation.
+- **History** (Window > History…, ⇧⌘H) : liste des lots (Apply / Undo) avec leur statut Complete / Incomplete / Undone, détail des opérations, « Undo Selected Batch… » pour annuler un lot précis, « Reveal History Folder ».
+- **Settings** (CleanName > Settings…, ⌘,) : casse des titres, noms portables, remplacement du « : », tags d'édition ; extensions, profondeur de scan, motifs d'exclusion, plafond d'éléments ; vérification des copies entre volumes (Hash / Size) ; second avis neurelease. Une modification relance l'analyse de la liste ; les limites de scan s'appliquent aux fichiers ajoutés ensuite.
+
+## Exemples avant / après
+
+Film avec extras (le dossier et les fichiers sont renommés sur place) :
+
+```
+Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX-GRP/
+  Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX-GRP.mkv
+  Subs/English.srt
+  Featurettes/Making.Of.mkv
+→
+Dune Part Two (2024)/
+  Dune Part Two (2024).mkv
+  Dune Part Two (2024).en.srt
+  Making Of-featurette.mkv
+```
+
+Pack de saison :
+
+```
+Some.Show.2024.S01.COMPLETE.1080p.WEB-DL-GROUP/Some.Show.2024.S01E01.1080p.WEB-DL-GROUP.mkv
+→
+Some Show (2024)/Season 01/Some Show (2024) - S01E01.mkv
+```
+
+Film isolé (un dossier est créé) :
+
+```
+The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv  →  The Matrix (1999)/The Matrix (1999).mkv
+```
+
+## Garanties de sécurité
+
+- Rien n'est écrasé : un renommage ne remplace jamais une cible existante (conflit signalé, opération ignorée).
+- Tout reste dans le dossier analysé : aucun déplacement vers une autre bibliothèque.
+- Entre deux volumes, la copie est vérifiée (hash ou taille, au choix) avant la suppression de la source.
+- Les opérations sont revalidées juste avant exécution ; une modification du disque depuis l'analyse est détectée.
+- Chaque opération est écrite dans un journal (`history/`, un fichier JSONL par lot, synchronisé sur disque) : un lot interrompu reste annulable.
+- L'annulation refuse de toucher un fichier modifié depuis le lot, ou dont l'emplacement d'origine est occupé ; ces opérations sont annoncées avant confirmation puis ignorées.
+- La fenêtre ne peut pas être fermée pendant un renommage.
+
+## Emplacements des données
+
+| Donnée | Chemin |
+|---|---|
+| Réglages | `~/Library/Application Support/CleanName/settings.json` |
+| Historique | `~/Library/Application Support/CleanName/history/` |
+| État de la fenêtre | `~/Library/Application Support/CleanName/ui_state.json` |
+| Journaux | `~/Library/Logs/CleanName/` (dont `launcher.log`) |
+
+La variable d'environnement `CLEANNAME_HOME` redirige les réglages et l'historique vers `$CLEANNAME_HOME` et les journaux vers `$CLEANNAME_HOME/logs` (utilisée par les tests).
+
+## Ligne de commande (lecture seule)
+
+```
+.venv/bin/cleanname-cli plan <chemin> [<chemin> …] --mode plex --json
+```
+
+Affiche le plan d'opérations sans rien modifier. Options : `--mode {clean,organize,plex,rename}`, `--json`, `--depth`, `--movies-root`, `--tv-root`, `--rules`. L'interface graphique n'utilise que le mode `plex`. `python -m cleanname --self-test` vérifie le moteur sur des exemples, `--version` affiche la version.
+
+## Tests
+
+```
+./run.sh --test        # ou : .venv/bin/pytest -q
+```
+
+Les tests d'interface tournent en mode `offscreen` (aucune fenêtre affichée) et n'écrivent que dans des dossiers temporaires.
+
+## Limites connues
+
+- Séries par date (talk-shows…) sans numéro de saison : le classement en saison n'est pas déduit ; vérifiez ces éléments (statut « Needs review ») et corrigez-les à la main.
+- Numérotation absolue (anime) non convertie en saison/épisode.
+- Les fichiers NFO et images ne sont liés à une vidéo que s'ils portent le même nom.
+- neurelease (second avis optionnel) : le code est sous licence MIT mais la licence de ses poids n'est pas précisée ; il est donc exclu de l'application empaquetée. Voir `docs/PARSER_EVALUATION.md`.
+- L'application n'est pas notarisée : au premier lancement, clic droit > Ouvrir (Gatekeeper).
+
+## Documentation
+
+- `docs/ARCHITECTURE.md` : modules, flux, invariants, extension future.
+- `docs/PLEX_CONVENTIONS.md` : conventions Plex appliquées.
+- `docs/PARSER_EVALUATION.md` : évaluation des parseurs de noms.

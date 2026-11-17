@@ -6,6 +6,7 @@ through ``Session.apply`` / ``Session.undo_last`` (the executor), run in a worke
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import subprocess
 import sys
@@ -35,7 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from cleanname import __version__
-from cleanname.core.config import Settings, load_settings
+from cleanname.core.config import Settings, load_settings, save_settings
 from cleanname.core.executor import ExecutionReport
 from cleanname.core.history import HistoryStore
 from cleanname.core.models import MediaItem, OpState
@@ -43,7 +44,10 @@ from cleanname.core.scanner import ScanResult
 from cleanname.core.session import Session, VerifyResult
 from cleanname.logging_setup import setup_logging
 from cleanname.ui.delegates import ContentTypeDelegate
+from cleanname.ui.app_icon import load_app_icon
 from cleanname.ui.details_panel import DetailsPanel
+from cleanname.ui.history_dialog import HistoryDialog
+from cleanname.ui.preferences_dialog import PreferencesDialog
 from cleanname.ui.shortcuts_panel import ShortcutsPanel
 from cleanname.ui.table_model import (
     COL_CONFIDENCE,
@@ -115,8 +119,12 @@ class MainWindow(QMainWindow):
             if isinstance(v, int | float)}
         self._configuring_header = False
         self._closed = False
+        self._history_dialog: HistoryDialog | None = None
 
         self.setWindowTitle("CleanName")
+        icon = load_app_icon()
+        if icon is not None:
+            self.setWindowIcon(icon)
         self.setAcceptDrops(True)
         self.resize(1180, 720)
         if hasattr(self, "setUnifiedTitleAndToolBarOnMac"):
@@ -207,6 +215,9 @@ class MainWindow(QMainWindow):
         self.act_reanalyze = self._action("Re-analyze", self.reanalyze)
         self.act_close = self._action("Close", self.close, "Ctrl+W")
         self.act_about = self._action("About CleanName", self._about, role=QAction.MenuRole.AboutRole)
+        self.act_settings = self._action("Settings…", self.open_preferences, "Ctrl+,",
+                                         role=QAction.MenuRole.PreferencesRole)
+        self.act_history = self._action("History…", self.show_history, "Ctrl+Shift+H")
         self.act_quit = self._action("Quit CleanName", self._quit, "Ctrl+Q", role=QAction.MenuRole.QuitRole)
 
         self.view_group = QActionGroup(self)
@@ -286,6 +297,7 @@ class MainWindow(QMainWindow):
         bar = self.menuBar()
         app_menu = bar.addMenu("CleanName")
         app_menu.addAction(self.act_about)
+        app_menu.addAction(self.act_settings)
         app_menu.addAction(self.act_quit)
         file_menu = bar.addMenu("File")
         file_menu.addAction(self.act_add_files)
@@ -312,6 +324,8 @@ class MainWindow(QMainWindow):
         view_menu.addSeparator()
         view_menu.addAction(self.act_shortcuts)
         self.view_menu = view_menu
+        window_menu = bar.addMenu("Window")
+        window_menu.addAction(self.act_history)
         self._filter_actions: dict[QComboBox, list[QAction]] = {}
         view_menu.addSeparator()
         filter_menu = view_menu.addMenu("Filter")
@@ -570,7 +584,7 @@ class MainWindow(QMainWindow):
         can_apply = not busy and pending > 0
         self.apply_button.setEnabled(can_apply)
         self.act_apply.setEnabled(can_apply)
-        for action in (self.act_add_files, self.act_add_folder, self.act_undo):
+        for action in (self.act_add_files, self.act_add_folder, self.act_undo, self.act_settings):
             action.setEnabled(not busy)
         self.act_verify.setEnabled(not busy and bool(self.session.bookmarks))
         self.act_reanalyze.setEnabled(not busy and bool(self.session.items))
@@ -834,6 +848,8 @@ class MainWindow(QMainWindow):
         self.model.reset()
         self.folder_model.reset()
         self._on_model_changed()
+        if self._history_dialog is not None:
+            self._history_dialog.refresh()
         if self._rescan_paths is not None:
             paths, self._rescan_paths = self._rescan_paths, None
             self.add_paths(paths, allow_exceed=True)
@@ -907,6 +923,45 @@ class MainWindow(QMainWindow):
                 menu.addAction(action)
         menu.exec(view.viewport().mapToGlobal(pos))
 
+    # -- settings / history ------------------------------------------------------------------
+    def open_preferences(self) -> None:
+        """Show the settings dialog; an accepted change is saved and the list re-analysed."""
+        if self._busy:
+            return
+        dialog = PreferencesDialog(self.settings, self)
+        if dialog.exec() == PreferencesDialog.DialogCode.Accepted:
+            self.apply_preferences(dialog.result_settings())
+
+    def apply_preferences(self, new: Settings) -> None:
+        """Adopt ``new`` in place (the session shares the object), persist it, re-analyse."""
+        if new == self.settings:
+            return
+        for field in dataclasses.fields(Settings):
+            setattr(self.settings, field.name, getattr(new, field.name))
+        try:
+            save_settings(self.settings, self.session.settings_file)
+        except OSError as exc:
+            self._show_error(f"Could not save the settings: {exc}")
+        self.session.set_mode(self.session.mode)  # drop the cached analysis context
+        self.reanalyze()
+
+    def show_history(self) -> None:
+        if self._history_dialog is None:
+            self._history_dialog = HistoryDialog(self.history, self.settings, self)
+            self._history_dialog.undo_requested.connect(self.undo_batch)
+        else:
+            self._history_dialog.refresh()
+        self._history_dialog.show()
+        self._history_dialog.raise_()
+
+    def undo_batch(self, batch_id: str) -> None:
+        """Undo a confirmed batch in the worker (the confirmation is asked by the dialog)."""
+        if self._busy:
+            return
+        self._executing = True
+        self._begin_task("Undoing")
+        self.worker.undo_batch(self.history, batch_id)
+
     # -- misc --------------------------------------------------------------------------------
     def _about(self) -> None:
         QMessageBox.about(self, "About CleanName",
@@ -971,6 +1026,9 @@ def run_gui(argv: list[str]) -> int:
     app = QApplication.instance() or QApplication(["cleanname", *argv])
     app.setApplicationName("CleanName")
     app.setApplicationDisplayName("CleanName")
+    icon = load_app_icon()
+    if icon is not None:
+        app.setWindowIcon(icon)
     settings = load_settings()
     window = MainWindow(settings)
     window.show()
