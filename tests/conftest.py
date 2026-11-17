@@ -4,6 +4,8 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import logging  # noqa: E402
+from collections.abc import Iterator  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 import pytest  # noqa: E402
@@ -14,3 +16,21 @@ def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "cleanname_home"
     monkeypatch.setenv("CLEANNAME_HOME", str(home))
     return home
+
+
+@pytest.fixture(autouse=True)
+def _restore_app_logger() -> Iterator[None]:
+    """Save/restore handlers, level and propagate of the "cleanname" logger for every test."""
+    logger = logging.getLogger("cleanname")
+    saved_handlers = list(logger.handlers)
+    saved_level = logger.level
+    saved_propagate = logger.propagate
+    yield
+    for h in list(logger.handlers):
+        logger.removeHandler(h)
+        if h not in saved_handlers:
+            h.close()
+    for h in saved_handlers:
+        logger.addHandler(h)
+    logger.setLevel(saved_level)
+    logger.propagate = saved_propagate

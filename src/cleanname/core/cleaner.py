@@ -51,12 +51,19 @@ def _unchanged(name: str, release: ReleaseInfo | None, traces: list[RuleTrace],
     return CleanResult(name, release, traces, warnings, confidence, changed=False)
 
 
-def _apply_case(release: ReleaseInfo, policy: str, traces: list[RuleTrace]) -> ReleaseInfo:
-    """Apply the case policy to a copy-free release (title and episode title)."""
+def display_title(
+    release: ReleaseInfo, settings: Settings, traces: list[RuleTrace] | None = None
+) -> ReleaseInfo:
+    """Apply the case policy of ``settings`` to the title and episode title, in place.
+
+    Shared by the cleaner and the Plex path builder; returns ``release`` for chaining.
+    """
+    policy = settings.clean.title_case
     if release.title:
         cased = apply_title_case(release.title, policy)
         if cased != release.title:
-            traces.append(RuleTrace("title-case", release.title, cased, f"policy={policy}"))
+            if traces is not None:
+                traces.append(RuleTrace("title-case", release.title, cased, f"policy={policy}"))
             release.title = cased
     if release.episode_title:
         release.episode_title = apply_title_case(release.episode_title, policy)
@@ -133,7 +140,7 @@ def _clean(
         return _unchanged(name, release, traces, warnings, release.confidence)
 
     traces.append(RuleTrace("normalize", parse_stem, release.title, "separators normalised"))
-    release = _apply_case(release, settings.clean.title_case, traces)
+    release = display_title(release, settings, traces)
     core = _build_stem(release, is_dir, settings)
     if release.edition and not settings.clean.keep_edition_tags:
         traces.append(RuleTrace("edition", release.edition, "", "edition tag dropped by settings"))

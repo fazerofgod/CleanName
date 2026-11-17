@@ -20,7 +20,7 @@ from cleanname.core.models import (
 from cleanname.core.normalize import EXTRA_KNOWN_EXTENSIONS, split_extension
 from cleanname.core.parsing import ReleaseParser, get_parser
 
-_INLINE_EXTRA = re.compile(
+INLINE_EXTRA_RE = re.compile(
     r"-(behindthescenes|deleted|featurette|interview|scene|short|trailer|other)(\d+)?$", re.I
 )
 _SAMPLE_FOLDERS = frozenset({"sample", "samples"})
@@ -103,7 +103,7 @@ def detect_extra(path: Path, release: ReleaseInfo | None, settings: Settings) ->
     if not settings.extras.enabled:
         return None
     scope = _scope(release)
-    m = _INLINE_EXTRA.search(path.stem)
+    m = INLINE_EXTRA_RE.search(path.stem)
     if m:
         return ExtraInfo(ExtraCategory(m.group(1).lower()), scope, 0.95, f"plex suffix '-{m.group(1).lower()}'")
     folder = path.parent.name
