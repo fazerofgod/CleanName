@@ -1,0 +1,61 @@
+"""Parser protocol and helpers shared by the concrete parsers."""
+
+from __future__ import annotations
+
+import re
+from typing import Protocol
+
+from cleanname.core.models import MediaType, ReleaseInfo
+
+_ID_BRACES = re.compile(r"\{(tmdb|imdb|tvdb)-([A-Za-z0-9]+)\}", re.I)
+_ID_BRACKETS = re.compile(r"\[(tmdb|imdb|tvdb)id-([A-Za-z0-9]+)\]", re.I)
+_IMDB_BARE = re.compile(r"(?<![A-Za-z0-9])(tt\d{7,9})(?![A-Za-z0-9])")
+
+
+class ReleaseParser(Protocol):
+    """Extracts a :class:`ReleaseInfo` from a stem (no extension, no subtitle suffix)."""
+
+    name: str
+
+    def parse(self, stem: str, *, is_dir: bool = False) -> ReleaseInfo | None: ...
+
+
+def extract_provider_ids(text: str) -> tuple[str, dict[str, str]]:
+    """Remove ``{imdb-tt..}``, ``[tmdbid-..]`` and bare ``tt1234567`` ids; return the rest and the ids."""
+    ids: dict[str, str] = {}
+
+    def grab(m: re.Match[str]) -> str:
+        ids.setdefault(m.group(1).lower(), m.group(2))
+        return " "
+
+    out = _ID_BRACES.sub(grab, text)
+    out = _ID_BRACKETS.sub(grab, out)
+
+    def grab_bare(m: re.Match[str]) -> str:
+        ids.setdefault("imdb", m.group(1))
+        return " "
+
+    out = _IMDB_BARE.sub(grab_bare, out)
+    return re.sub(r"\s+", " ", out).strip(), ids
+
+
+def resolve_media_type(info: ReleaseInfo, is_dir: bool) -> bool:
+    """Set ``info.media_type`` (and warnings) from season/episode/date; return True if ambiguous."""
+    has_eps = bool(info.episodes)
+    if info.season is not None and has_eps:
+        info.media_type = MediaType.EPISODE
+    elif info.season is not None:
+        if is_dir:
+            info.media_type = MediaType.SEASON_PACK
+        else:
+            info.media_type = MediaType.EPISODE
+            info.warnings.append("season without episode number")
+            return True
+    elif info.air_date is not None:
+        info.media_type = MediaType.EPISODE
+    elif has_eps:
+        info.media_type = MediaType.EPISODE
+        info.warnings.append("absolute numbering: season unknown")
+    else:
+        info.media_type = MediaType.MOVIE
+    return False

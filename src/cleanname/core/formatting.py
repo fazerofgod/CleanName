@@ -1,0 +1,133 @@
+"""Plex-style name builders shared by the cleaner and the future organiser."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import date
+
+from cleanname.core.models import SidecarInfo
+
+MAX_EDITION_LENGTH = 32
+_ID_ORDER = ("imdb", "tmdb", "tvdb")
+
+
+def format_edition_tag(edition: str) -> tuple[str, bool]:
+    """Return ``({edition-X}, truncated)``; braces removed, name limited to 32 characters."""
+    name = " ".join(edition.replace("{", "").replace("}", "").split())
+    truncated = len(name) > MAX_EDITION_LENGTH
+    if truncated:
+        name = name[:MAX_EDITION_LENGTH].rstrip()
+    return "{edition-" + name + "}", truncated
+
+
+def format_provider_ids(ids: Mapping[str, str] | None) -> str:
+    """Return `` {imdb-tt1} {tmdb-2}`` (stable order: imdb, tmdb, tvdb, then others sorted)."""
+    if not ids:
+        return ""
+    keys = [k for k in _ID_ORDER if k in ids] + sorted(k for k in ids if k not in _ID_ORDER)
+    return "".join(f" {{{k}-{ids[k]}}}" for k in keys if ids[k])
+
+
+def _with_year(name: str, year: int | None) -> str:
+    return f"{name} ({year})" if year else name
+
+
+def format_movie_stem(
+    title: str,
+    year: int | None = None,
+    *,
+    edition: str | None = None,
+    part: str | None = None,
+    version: str | None = None,
+    provider_ids: Mapping[str, str] | None = None,
+) -> str:
+    """Build ``Title (Year) {ids} {edition-X} - pt1 - 1080p``.
+
+    ``provider_ids`` is an optional extension used to preserve existing ids.
+    """
+    out = _with_year(title, year) + format_provider_ids(provider_ids)
+    if edition:
+        out += " " + format_edition_tag(edition)[0]
+    if part:
+        out += " - " + (part if part.lower().startswith("pt") else f"pt{part}")
+    if version:
+        out += f" - {version}"
+    return out
+
+
+def format_movie_folder(
+    title: str, year: int | None = None, provider_ids: Mapping[str, str] | None = None
+) -> str:
+    """Build ``Title (Year) {imdb-...}``."""
+    return _with_year(title, year) + format_provider_ids(provider_ids)
+
+
+def format_show_folder(
+    show: str, year: int | None = None, provider_ids: Mapping[str, str] | None = None
+) -> str:
+    """Build ``Show (Year) {tvdb-...}``."""
+    return _with_year(show, year) + format_provider_ids(provider_ids)
+
+
+def format_season_folder(season: int) -> str:
+    """Build ``Season 02`` (``Season 00`` for specials)."""
+    return f"Season {season:02d}"
+
+
+def _num(value: int) -> str:
+    return f"{value:03d}" if value >= 100 else f"{value:02d}"
+
+
+def format_episode_code(season: int, episodes: list[int]) -> str:
+    """Build ``S02E03`` or ``S01E01-E02`` (2 digits, 3 from 100)."""
+    code = f"S{_num(season)}E{_num(episodes[0])}"
+    if len(episodes) > 1:
+        code += f"-E{_num(episodes[-1])}"
+    return code
+
+
+def format_episode_stem(
+    show: str,
+    year: int | None,
+    season: int | None,
+    episodes: list[int],
+    *,
+    episode_title: str | None = None,
+    air_date: date | None = None,
+    provider_ids: Mapping[str, str] | None = None,
+) -> str:
+    """Build ``Show (Year) - S02E03 - Title``, ``Show - 2011-11-15`` or ``Show - 01``."""
+    base = format_show_folder(show, year, provider_ids)
+    if season is not None and episodes:
+        out = f"{base} - {format_episode_code(season, episodes)}"
+    elif air_date is not None:
+        out = f"{base} - {air_date.isoformat()}"
+    elif episodes:
+        out = f"{base} - {_num(episodes[0])}"
+    else:
+        out = base
+    if episode_title:
+        out += f" - {episode_title}"
+    return out
+
+
+def format_season_pack_stem(
+    show: str,
+    year: int | None,
+    season: int,
+    provider_ids: Mapping[str, str] | None = None,
+) -> str:
+    """Build ``Show (Year) - Season 01``."""
+    return f"{format_show_folder(show, year, provider_ids)} - {format_season_folder(season)}"
+
+
+def format_sidecar_name(video_stem: str, sidecar: SidecarInfo | None, ext: str) -> str:
+    """Build ``stem.fr.forced.srt``; ``ext`` may be given with or without its dot."""
+    out = video_stem
+    if sidecar is not None:
+        if sidecar.lang:
+            out += f".{sidecar.lang}"
+        out += "".join(f".{flag}" for flag in sidecar.flags)
+    if ext:
+        out += ext if ext.startswith(".") else f".{ext}"
+    return out

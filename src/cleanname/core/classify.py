@@ -1,0 +1,167 @@
+"""File roles, sample and extra detection, and per-item classification (no disk access)."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from cleanname.core.associations import split_sidecar_suffix
+from cleanname.core.config import Settings
+from cleanname.core.models import (
+    ExtraCategory,
+    ExtraInfo,
+    ExtraScope,
+    FileRole,
+    ItemStatus,
+    MediaItem,
+    MediaType,
+    ReleaseInfo,
+)
+from cleanname.core.normalize import EXTRA_KNOWN_EXTENSIONS, split_extension
+from cleanname.core.parsing import ReleaseParser, get_parser
+
+_INLINE_EXTRA = re.compile(
+    r"-(behindthescenes|deleted|featurette|interview|scene|short|trailer|other)(\d+)?$", re.I
+)
+_SAMPLE_FOLDERS = frozenset({"sample", "samples"})
+
+_FOLDER_CATEGORIES: dict[str, ExtraCategory] = {
+    "behind the scenes": ExtraCategory.BEHINDTHESCENES,
+    "making of": ExtraCategory.BEHINDTHESCENES,
+    "deleted scenes": ExtraCategory.DELETED,
+    "featurettes": ExtraCategory.FEATURETTE,
+    "featurette": ExtraCategory.FEATURETTE,
+    "interviews": ExtraCategory.INTERVIEW,
+    "scenes": ExtraCategory.SCENE,
+    "shorts": ExtraCategory.SHORT,
+    "trailers": ExtraCategory.TRAILER,
+    "trailer": ExtraCategory.TRAILER,
+    "other": ExtraCategory.OTHER,
+    "extras": ExtraCategory.OTHER,
+    "extra": ExtraCategory.OTHER,
+    "bonus": ExtraCategory.OTHER,
+    "bonus features": ExtraCategory.OTHER,
+    "special features": ExtraCategory.OTHER,
+}
+_PLEX_FOLDER_NAMES: frozenset[str] = frozenset(c.folder_name for c in ExtraCategory)
+
+_KEYWORDS: tuple[tuple[str, ExtraCategory], ...] = (
+    ("trailer", ExtraCategory.TRAILER),
+    ("teaser", ExtraCategory.TRAILER),
+    ("featurette", ExtraCategory.FEATURETTE),
+    ("making of", ExtraCategory.BEHINDTHESCENES),
+    ("behind the scenes", ExtraCategory.BEHINDTHESCENES),
+    ("deleted scenes?", ExtraCategory.DELETED),
+    ("interview", ExtraCategory.INTERVIEW),
+    ("bloopers", ExtraCategory.OTHER),
+    ("gag reel", ExtraCategory.OTHER),
+    ("outtakes", ExtraCategory.OTHER),
+)
+
+
+def known_extensions(settings: Settings) -> frozenset[str]:
+    """All extensions (lower case, no dot) recognised by ``split_extension``."""
+    ext = settings.extensions
+    configured = {e.lower().lstrip(".") for e in (*ext.video, *ext.subtitle, *ext.metadata, *ext.image)}
+    return frozenset(configured | EXTRA_KNOWN_EXTENSIONS)
+
+
+def role_from_suffix(suffix: str, is_dir: bool, settings: Settings) -> FileRole:
+    """Role from an extension (with or without dot, any case)."""
+    if is_dir:
+        return FileRole.FOLDER
+    ext = suffix.lower().lstrip(".")
+    cfg = settings.extensions
+    for role, exts in (
+        (FileRole.VIDEO, cfg.video), (FileRole.SUBTITLE, cfg.subtitle),
+        (FileRole.METADATA, cfg.metadata), (FileRole.IMAGE, cfg.image),
+    ):
+        if ext in {e.lower().lstrip(".") for e in exts}:
+            return role
+    return FileRole.OTHER
+
+
+def file_role(path: Path, is_dir: bool, settings: Settings) -> FileRole:
+    """Role of ``path`` by its extension (case-insensitive)."""
+    return role_from_suffix(path.suffix, is_dir, settings)
+
+
+def is_sample(path: Path) -> bool:
+    """True for a lone "sample" token in the stem or a parent folder named Sample(s)."""
+    tokens = re.split(r"[\s._\-\[\]()]+", path.stem.lower())
+    return "sample" in tokens or path.parent.name.lower() in _SAMPLE_FOLDERS
+
+
+def _scope(release: ReleaseInfo | None) -> ExtraScope:
+    if release is not None and release.season is not None:
+        return ExtraScope.EPISODE if release.episodes else ExtraScope.SEASON
+    return ExtraScope.MOVIE
+
+
+def detect_extra(path: Path, release: ReleaseInfo | None, settings: Settings) -> ExtraInfo | None:
+    """Detect an extra from a Plex suffix, a parent folder or a (reviewed) keyword."""
+    if not settings.extras.enabled:
+        return None
+    scope = _scope(release)
+    m = _INLINE_EXTRA.search(path.stem)
+    if m:
+        return ExtraInfo(ExtraCategory(m.group(1).lower()), scope, 0.95, f"plex suffix '-{m.group(1).lower()}'")
+    folder = path.parent.name
+    category = _FOLDER_CATEGORIES.get(folder.lower())
+    if category is not None:
+        conf = 0.9 if folder in _PLEX_FOLDER_NAMES else 0.8
+        return ExtraInfo(category, scope, conf, f"parent folder '{folder}'")
+    text = re.sub(r"[._\-\[\]()]+", " ", path.stem.lower())
+    title = (release.title or "").lower() if release else ""
+    for keyword, category in _KEYWORDS:
+        pattern = rf"\b{keyword}\b"
+        if re.search(pattern, text) and not re.search(pattern, title):
+            return ExtraInfo(
+                category, scope, 0.5, f"keyword '{keyword}'",
+                needs_review=settings.extras.keyword_requires_review,
+            )
+    return None
+
+
+def classify_item(item: MediaItem, settings: Settings, parser: ReleaseParser | None = None) -> None:
+    """Fill role, sidecar, release, media type, extra, confidence, warnings and status."""
+    parser = parser or get_parser()
+    path = item.source
+    item.role = file_role(path, item.is_dir, settings)
+    stem, _ext = split_extension(path.name, item.is_dir, known_extensions(settings))
+    item.release = None
+    item.extra = None
+    item.warnings = []
+    release: ReleaseInfo | None = None
+
+    if item.role is FileRole.SUBTITLE:
+        base, item.sidecar = split_sidecar_suffix(stem)
+        release = parser.parse(base)
+    elif item.role in (FileRole.VIDEO, FileRole.FOLDER):
+        release = parser.parse(stem, is_dir=item.is_dir)
+    item.release = release
+
+    if release is None:  # metadata, images, unknown files: nothing to parse
+        item.media_type = MediaType.UNKNOWN
+        item.confidence = 1.0
+        item.status = ItemStatus.READY
+        return
+
+    item.media_type = release.media_type
+    item.confidence = release.confidence
+    item.warnings = list(release.warnings)
+    needs_review = False
+    if item.role is FileRole.VIDEO and is_sample(path):
+        item.media_type = MediaType.SAMPLE
+        item.included = False
+        item.status = ItemStatus.EXCLUDED
+        return
+    if item.role is FileRole.VIDEO:
+        extra = detect_extra(path, release, settings)
+        if extra is not None:
+            item.extra = extra
+            item.media_type = MediaType.EXTRA
+            item.confidence = extra.confidence
+            needs_review = extra.needs_review
+    low = item.confidence < settings.review_threshold
+    item.status = ItemStatus.REVIEW if (low or needs_review) else ItemStatus.READY
