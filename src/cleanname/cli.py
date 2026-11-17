@@ -11,7 +11,7 @@ from pathlib import Path
 from cleanname.core.analysis import analyze_items, make_context
 from cleanname.core.config import Settings, load_settings, settings_path
 from cleanname.core.models import Mode, Operation, OperationPlan, to_jsonable
-from cleanname.core.planner import build_plan
+from cleanname.core.planner import build_plan, protected_dirs_for
 from cleanname.core.rename_rules import Rule, rules_from_dicts
 from cleanname.core.scanner import scan
 
@@ -100,6 +100,8 @@ def main(argv: list[str] | None = None) -> int:
     ctx = make_context(settings, mode, rules)
     analyze_items(result.items, ctx)
     plan = build_plan(result.items, mode, settings)
+    plan.protected_dirs = protected_dirs_for([Path(p).expanduser().absolute() for p in args.paths],
+                                             settings)
     skipped = [f"{s.path} ({s.reason})" for s in result.skipped]
 
     if args.as_json:

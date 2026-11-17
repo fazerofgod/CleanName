@@ -130,9 +130,43 @@ def _cancelled(cancel: threading.Event | None) -> bool:
     return cancel is not None and cancel.is_set()
 
 
-def _rmdir_if_empty(path: Path, report: ExecutionReport) -> bool:
-    """Remove ``path`` when it is an empty directory; return True when removed."""
+def _real(path: Path | str) -> str:
+    return os.path.realpath(path)
+
+
+def _never_removable(settings: Settings) -> set[str]:
+    """Real paths of folders that are never removed, whatever the plan says."""
+    home = Path.home()
+    fixed = [home, home / "Downloads", home / "Desktop", home / "Documents", Path("/")]
+    roots = settings.roots
+    configured = [Path(r) for r in (roots.movies, roots.tv, roots.downloads, roots.staging) if r]
+    return {_real(p) for p in fixed + configured}
+
+
+def _is_volume_root(real: str) -> bool:
+    parts = Path(real).parts
+    return len(parts) == 3 and parts[1] == "Volumes"
+
+
+def is_protected_dir(path: Path, plan: OperationPlan, settings: Settings) -> bool:
+    """True when ``path`` must never be removed (protected dir or ancestor, root, home...)."""
+    real = _real(path)
+    if real in _never_removable(settings) or _is_volume_root(real):
+        return True
+    prefix = real.rstrip(os.sep) + os.sep
+    for protected in plan.protected_dirs:
+        p_real = _real(protected)
+        if p_real == real or (p_real + os.sep).startswith(prefix):
+            return True
+    return False
+
+
+def _rmdir_if_empty(path: Path, report: ExecutionReport, plan: OperationPlan,
+                    settings: Settings) -> bool:
+    """Remove ``path`` when it is an empty, unprotected directory; True when removed."""
     try:
+        if is_protected_dir(path, plan, settings):
+            return False
         if not _is_dir(path):
             return False
         if os.listdir(path):
@@ -228,13 +262,13 @@ def execute(
             sources = {op.source.parent for op in selected
                        if op.state is OpState.DONE and op.op_type is OpType.MOVE}
             for folder in sorted(sources, key=lambda p: (-len(p.parts), str(p))):
-                if _rmdir_if_empty(folder, report):
+                if _rmdir_if_empty(folder, report, plan, settings):
                     removed.append(folder)
             journal.record_dirs_removed(removed)
         # f) folders to clean up (undo of created folders)
         cleaned: list[Path] = []
         for folder in plan.cleanup_dirs:
-            if _rmdir_if_empty(folder, report):
+            if _rmdir_if_empty(folder, report, plan, settings):
                 cleaned.append(folder)
         journal.record_dirs_removed(cleaned)
         report.removed_dirs = removed + cleaned

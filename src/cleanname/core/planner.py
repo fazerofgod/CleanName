@@ -161,6 +161,13 @@ def build_plan(items: list[MediaItem], mode: Mode, settings: Settings) -> Operat
     return plan
 
 
+def protected_dirs_for(input_paths: list[Path], settings: Settings) -> list[Path]:
+    """Folders never to remove: user-provided inputs plus the configured roots."""
+    roots = settings.roots
+    configured = [Path(r) for r in (roots.movies, roots.tv, roots.downloads, roots.staging) if r]
+    return list(input_paths) + configured
+
+
 def _sidecar_op(video: MediaItem, sidecar: MediaItem, video_dest: Path | None,
                 parent_op: Operation | None, mode: Mode) -> Operation | None:
     if not sidecar_follows(video, sidecar, mode):

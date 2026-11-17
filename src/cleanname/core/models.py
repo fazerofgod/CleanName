@@ -268,6 +268,8 @@ class OperationPlan:
     dirs_to_create: list[Path] = field(default_factory=list)
     #: directories removed with ``rmdir`` when empty after execution, deepest first
     cleanup_dirs: list[Path] = field(default_factory=list)
+    #: folders (and their ancestors) that must never be removed: user inputs, library roots
+    protected_dirs: list[Path] = field(default_factory=list)
 
     def selected_ops(self) -> list[Operation]:
         return [op for op in self.operations if op.selected]
