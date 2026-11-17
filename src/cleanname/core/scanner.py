@@ -49,13 +49,14 @@ def _real(path: Path | str) -> str:
 class _Scanner:
     def __init__(self, settings: Settings, mode: Mode, existing: set[Path] | None,
                  cancel: threading.Event | None, progress: Callable[[int], None] | None,
-                 allow_exceed_limit: bool) -> None:
+                 allow_exceed_limit: bool, folder_behavior: str | None = None) -> None:
         self.settings = settings
         self.scan = settings.scan
         self.cancel = cancel
         self.progress = progress
         self.allow_exceed = allow_exceed_limit
-        self.behavior = self.scan.folder_drop_behavior.get(mode.value, "contents")
+        self.behavior = folder_behavior or self.scan.folder_drop_behavior.get(
+            mode.value, "both" if mode is Mode.PLEX else "contents")
         self.seen = {_real(p) for p in (existing or set())}
         self.result = ScanResult()
 
@@ -87,9 +88,19 @@ class _Scanner:
             self.result.limit_exceeded = True
             raise _Stop
         self.seen.add(real)
-        self.result.items.append(MediaItem(source=path, is_dir=is_dir))
+        self.result.items.append(MediaItem(source=path, is_dir=is_dir, size=self._size(path, is_dir)))
         if self.progress is not None:
             self.progress(len(self.result.items))
+
+    @staticmethod
+    def _size(path: Path, is_dir: bool) -> int | None:
+        """Size of a file via lstat (read-only); None for folders or unreadable entries."""
+        if is_dir:
+            return None
+        try:
+            return os.lstat(path).st_size
+        except OSError:
+            return None
 
     # -- traversal -------------------------------------------------------------------------
     def _lstat(self, path: Path) -> os.stat_result | None:
@@ -190,9 +201,14 @@ def scan(
     cancel: threading.Event | None = None,
     progress: Callable[[int], None] | None = None,
     allow_exceed_limit: bool = False,
+    folder_behavior: str | None = None,
 ) -> ScanResult:
-    """Scan dropped ``paths`` into items (read-only, deterministic, case-insensitive order)."""
-    return _Scanner(settings, mode, existing, cancel, progress, allow_exceed_limit).run(list(paths))
+    """Scan dropped ``paths`` into items (read-only, deterministic, case-insensitive order).
+
+    ``folder_behavior`` ("itself", "contents" or "both") overrides the configured one.
+    """
+    return _Scanner(settings, mode, existing, cancel, progress, allow_exceed_limit,
+                    folder_behavior).run(list(paths))
 
 
 def _blake2b(path: Path, cancel: threading.Event | None) -> str | None:

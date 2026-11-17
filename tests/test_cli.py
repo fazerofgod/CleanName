@@ -25,7 +25,7 @@ def _args(root: Path, *extra: str) -> list[str]:
 def test_plan_json_organize(root: Path, capsys: pytest.CaptureFixture[str],
                             _isolated_home: Path) -> None:
     before = snapshot_tree(root)
-    assert main(_args(root, "--mode", "plex", "--json")) == 0
+    assert main(_args(root, "--mode", "organize", "--json")) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["mode"] == "organize"
     targets = {Path(o["source"]).name: o["target"] for o in data["plan"]["operations"]}

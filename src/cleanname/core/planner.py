@@ -126,8 +126,99 @@ def _make_op(item: MediaItem, target: Path, reason: str, selected: bool,
     )
 
 
+def _forward(pairs: list[tuple[Path, Path]], path: Path) -> Path:
+    """Final location of ``path`` once the folder operations ``pairs`` (current, final) are done."""
+    best: tuple[Path, Path] | None = None
+    for current, final in pairs:
+        if path == current or path.is_relative_to(current):
+            if best is None or len(current.parts) > len(best[0].parts):
+                best = (current, final)
+    return path if best is None else best[1] / path.relative_to(best[0])
+
+
+def _plex_cleanup_dirs(plan: OperationPlan, dir_ops: list[Operation]) -> list[Path]:
+    """Folders emptied by the plan (final paths, deepest first), to be removed when empty."""
+    selected = plan.selected_ops()
+    dir_sources = {op.source for op in dir_ops}
+    moved_files = {op.source for op in selected
+                   if op not in dir_ops and op.target.parent != op.source.parent}
+    moved_dirs = {op.source for op in selected if op in dir_ops and op.target.parent != op.source.parent}
+    entered: set[Path] = set()  # folders (current tree) that receive something
+    for op in selected:
+        entered.update([op.target.parent, *op.target.parent.parents])
+    pairs: list[tuple[Path, Path]] = []
+    for op in sorted((o for o in dir_ops if o.selected), key=lambda o: len(o.source.parts)):
+        pairs.append((op.source, _forward(pairs, op.target.parent) / op.target.name))
+
+    memo: dict[Path, bool] = {}
+
+    def emptied(folder: Path) -> bool:
+        if folder not in memo:
+            memo[folder] = False
+            try:
+                with os.scandir(folder) as it:
+                    entries = list(it)
+            except OSError:
+                return False
+            result = folder not in entered
+            for entry in entries:
+                if not result:
+                    break
+                path = Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    result = path in moved_dirs or emptied(path)
+                else:
+                    result = path in moved_files
+            memo[folder] = result
+        return memo[folder]
+
+    found: set[Path] = set()
+    for op in selected:
+        if op not in dir_ops and op.source in moved_files and op.scope_root is not None:
+            folder = op.source.parent
+            while (folder != op.scope_root and folder.is_relative_to(op.scope_root)
+                   and folder not in dir_sources and emptied(folder)):
+                found.add(_forward(pairs, folder))
+                folder = folder.parent
+    return sorted(found, key=lambda p: (-len(p.parts), str(p)))
+
+
+def _build_plex_plan(items: list[MediaItem], settings: Settings) -> OperationPlan:
+    """PLEX mode: one operation per item that has a target (files, then folders deepest first)."""
+    by_id = {i.id: i for i in items}
+    plan = OperationPlan(Mode.PLEX)
+    op_of: dict[str, Operation] = {}
+    file_ops: list[Operation] = []
+    dir_ops: list[Operation] = []
+    linked = [i for i in items if i.parent_id in by_id and i.role in _SIDECAR_ROLES]
+    for item in [i for i in items if i not in linked] + linked:
+        target = item.target_path
+        if target is None or _nfc(str(target)) == _nfc(str(item.source)):
+            continue
+        kind = "folder" if item.is_dir else item.media_type.value
+        parent_op = op_of.get(item.parent_id or "") if item in linked else None
+        op = _make_op(item, target, f"Plex: {kind}", item.included,
+                      depends_on=parent_op.id if parent_op else None)
+        op.scope_root = item.scope_root or item.source.parent
+        if item.is_dir:
+            dir_ops.append(op)
+        else:
+            file_ops.append(op)
+        op_of[item.id] = op
+        if parent_op is not None:
+            parent_op.associated_op_ids.append(op.id)
+    dir_ops.sort(key=lambda op: -len(op.source.parts))
+    plan.operations = file_ops + dir_ops
+    _refresh_dirs(plan)
+    plan.cleanup_dirs = _plex_cleanup_dirs(plan, dir_ops)
+    revalidate(plan, settings)
+    return plan
+
+
 def build_plan(items: list[MediaItem], mode: Mode, settings: Settings) -> OperationPlan:
     """Build and validate the plan for analysed ``items`` (files first, then folders)."""
+    if mode is Mode.PLEX:
+        return _build_plex_plan(items, settings)
     by_id = {i.id: i for i in items}
     plan = OperationPlan(mode)
     file_ops: list[Operation] = []
@@ -259,7 +350,12 @@ def revalidate(plan: OperationPlan, settings: Settings, *, roots: LibraryRoots |
         if not _writable(source.parent) or not _writable(_nearest_existing(target.parent)):
             op.conflicts.append(Conflict(ConflictKind.PERMISSION, "no write permission on source or target folder"))
 
-        if plan.mode is Mode.ORGANIZE:
+        if plan.mode is Mode.PLEX:
+            if op.scope_root is not None and not _under(
+                    os.path.realpath(target), os.path.realpath(op.scope_root)):
+                op.conflicts.append(Conflict(
+                    ConflictKind.OUTSIDE_ROOT, "target is outside the analysed folder"))
+        elif plan.mode is Mode.ORGANIZE:
             anchor = os.path.realpath(_nearest_existing(target.parent))
             if not any(_under(anchor, r) for r in real_roots):
                 op.conflicts.append(Conflict(

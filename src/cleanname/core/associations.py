@@ -97,6 +97,11 @@ def _link(sidecar: MediaItem, video: MediaItem, info: SidecarInfo, rule: str, co
                                     f"rule {rule}, confidence={conf}"))
 
 
+def link_sidecar(sidecar: MediaItem, video: MediaItem, info: SidecarInfo, rule: str, conf: float) -> None:
+    """Public wrapper: link a sidecar to a video (used for in-place Plex analysis)."""
+    _link(sidecar, video, info, rule, conf)
+
+
 def associate(items: list[MediaItem]) -> None:
     """Link subtitles/NFO/images to their video. Only the given list is considered."""
     videos = [i for i in items if i.role is FileRole.VIDEO and not i.is_dir]

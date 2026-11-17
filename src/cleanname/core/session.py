@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import unicodedata
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from cleanname.core.analysis import AnalysisContext, analyze_items, make_context, refresh_item_proposal
-from cleanname.core.config import Settings
-from cleanname.core.models import ItemStatus, MediaItem, Mode, OperationPlan
+from cleanname.core.config import Settings, save_settings
+from cleanname.core.executor import ExecutionReport, execute
+from cleanname.core.history import KIND_APPLY, KIND_UNDO, HistoryStore
+from cleanname.core.inplace import CONTENT_TYPES, IGNORE, analyze_plex
+from cleanname.core.models import (
+    ItemStatus,
+    MediaItem,
+    MediaType,
+    Mode,
+    Operation,
+    OperationPlan,
+    OpState,
+)
 from cleanname.core.normalize import sanitize_component
 from cleanname.core.planner import build_plan, protected_dirs_for
 from cleanname.core.rename_rules import Rule
@@ -22,11 +35,49 @@ def _nfc(text: str) -> str:
     return unicodedata.normalize("NFC", text)
 
 
+@dataclass(slots=True)
+class VerifyResult:
+    """Outcome of :meth:`Session.verify`."""
+
+    added: list[MediaItem] = field(default_factory=list)
+    compliant: int = 0  # groups already in Plex form
+    skipped: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class RowNode:
+    """A row of the list: a main video (or orphan file) with its extras and sidecars."""
+
+    item: MediaItem
+    children: list[RowNode] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class FolderRow:
+    """A folder with a target, or a virtual row for a folder that will be created."""
+
+    path: Path
+    target: Path | None = None
+    item: MediaItem | None = None
+    virtual: bool = False
+
+
+def _changes(item: MediaItem) -> bool:
+    return item.target_path is not None and _nfc(str(item.target_path)) != _nfc(str(item.source))
+
+
 class Session:
     """Items being worked on, with manual overrides that survive re-analysis."""
 
-    def __init__(self, settings: Settings, mode: Mode, rename_rules: list[Rule] | None = None) -> None:
+    def __init__(self, settings: Settings, mode: Mode = Mode.PLEX,
+                 rename_rules: list[Rule] | None = None, *, settings_file: Path | None = None) -> None:
         self.settings = settings
+        self.settings_file = settings_file  # None: default settings path
+        self.plan: OperationPlan | None = None
+        self.pending_count = 0
+        self._conflicts: dict[str, tuple[ItemStatus, str]] = {}
+        self._reported: set[str] = set()
         self.mode = mode
         self.rename_rules: list[Rule] = list(rename_rules or [])
         self.items: list[MediaItem] = []
@@ -75,6 +126,10 @@ class Session:
         """Analyse every item; keep user names and inclusion overrides. False if cancelled."""
         self._ctx = None
         self._previous_status.clear()
+        self._conflicts.clear()
+        if self.mode is Mode.PLEX:
+            return analyze_plex(self.items, self.settings, self._context().parser,
+                                cancel=cancel, progress=progress)
         if not analyze_items(self.items, self._context(), cancel=cancel, progress=progress):
             return False
         self._reapply_overrides(self.items)
@@ -108,6 +163,7 @@ class Session:
                 targets.update(item.linked_ids)
         for item_id in targets:
             by_id[item_id].user_name = None
+            by_id[item_id].content_override = None
             self.inclusion_overrides.pop(item_id, None)
 
     def clear(self) -> None:
@@ -215,5 +271,227 @@ class Session:
     # -- plan --------------------------------------------------------------------------------
     def build_plan(self) -> OperationPlan:
         plan = build_plan(self.items, self.mode, self.settings)
-        plan.protected_dirs = protected_dirs_for(self.input_paths, self.settings)
+        plan.protected_dirs = protected_dirs_for(
+            self._scope_roots() if self.mode is Mode.PLEX else self.input_paths, self.settings)
         return plan
+
+    # -- PLEX mode: scope, bookmarks, verify -------------------------------------------------
+    def _scope_roots(self) -> list[Path]:
+        roots: list[Path] = []
+        for item in self.items:
+            root = item.scope_root or item.source.parent
+            if root not in roots:
+                roots.append(root)
+        return roots
+
+    @property
+    def bookmarks(self) -> list[str]:
+        return list(self.settings.bookmarks)
+
+    def set_bookmarks(self, bookmarks: Iterable[str | Path]) -> None:
+        """Replace the bookmarks (absolute, de-duplicated) and persist the settings."""
+        out: list[str] = []
+        for b in bookmarks:
+            text = str(Path(b).expanduser().absolute())
+            if text not in out:
+                out.append(text)
+        self.settings.bookmarks = out
+        save_settings(self.settings, self.settings_file)
+
+    def add_bookmark(self, path: str | Path) -> None:
+        self.set_bookmarks([*self.settings.bookmarks, str(path)])
+
+    def remove_bookmark(self, path: str | Path) -> None:
+        target = str(Path(path).expanduser().absolute())
+        self.set_bookmarks([b for b in self.settings.bookmarks if b != target])
+
+    def add_paths(
+        self, paths: Iterable[str | Path], *, cancel: threading.Event | None = None,
+        progress: Callable[[int], None] | None = None,
+    ) -> ScanResult:
+        """Scan dropped files/folders (scope = their parent) and add them; analysis is up to the caller."""
+        total = ScanResult()
+        for raw in paths:
+            path = Path(raw).expanduser().absolute()
+            known = {i.source for i in self.items} | {i.source for i in total.items}
+            result = scan([path], self.settings, Mode.PLEX, existing=known, cancel=cancel,
+                          progress=progress)
+            for item in result.items:
+                item.scope_root = path.parent
+            total.items.extend(result.items)
+            total.skipped.extend(result.skipped)
+            total.duplicates.extend(result.duplicates)
+            total.warnings.extend(result.warnings)
+            total.limit_exceeded = total.limit_exceeded or result.limit_exceeded
+            if result.items:
+                self.add_items(result.items, [path])
+        return total
+
+    def verify(self, bookmarks: Iterable[str | Path] | None = None, *,
+               cancel: threading.Event | None = None) -> VerifyResult:
+        """Scan the bookmarks and add the media groups where something has to change."""
+        out = VerifyResult()
+        parser = self._context().parser
+        known = {os.path.realpath(i.source) for i in self.items}
+        for raw in (self.settings.bookmarks if bookmarks is None else bookmarks):
+            folder = Path(raw).expanduser().absolute()
+            if not folder.is_dir():
+                out.skipped.append(f"{folder}: not a folder")
+                continue
+            result = scan([folder], self.settings, Mode.PLEX, cancel=cancel, folder_behavior="contents")
+            out.warnings.extend(result.warnings)
+            out.skipped.extend(f"{s.path} ({s.reason})" for s in result.skipped)
+            for item in result.items:
+                item.scope_root = folder
+            if not analyze_plex(result.items, self.settings, parser, cancel=cancel):
+                break
+            groups: dict[str, list[MediaItem]] = {}
+            for item in result.items:
+                if item.group_id is not None:
+                    groups.setdefault(item.group_id, []).append(item)
+            for members in groups.values():
+                if not any(_changes(m) or m.status is ItemStatus.ERROR for m in members):
+                    out.compliant += 1
+                    continue
+                for m in members:
+                    real = os.path.realpath(m.source)
+                    if real not in known:
+                        known.add(real)
+                        out.added.append(m)
+        if out.added:
+            self.add_items(out.added, [])
+            if self.mode is Mode.PLEX:
+                self.analyze()
+        return out
+
+    def set_content_type(self, item_id: str, value: str | None) -> list[MediaItem]:
+        """Set (or clear with None) the content type of a video and re-analyse its group."""
+        item = next((i for i in self.items if i.id == item_id), None)
+        if item is None:
+            return []
+        if value is not None and value not in CONTENT_TYPES:
+            raise ValueError(f"unknown content type: {value!r}")
+        before = {i.id: self._fingerprint(i) for i in self.items}
+        item.content_override = value
+        if self.mode is Mode.PLEX:
+            group = [i for i in self.items if item.group_id is not None and i.group_id == item.group_id]
+            analyze_plex(group or [item], self.settings, self._context().parser)
+        return [i for i in self.items if self._fingerprint(i) != before[i.id]]
+
+    # -- PLEX mode: plan, apply, undo --------------------------------------------------------
+    def _clear_conflicts(self) -> None:
+        by_id = {i.id: i for i in self.items}
+        for item_id, (status, message) in self._conflicts.items():
+            item = by_id.get(item_id)
+            if item is not None:
+                item.status = status
+                item.errors = [e for e in item.errors if e != message]
+        self._conflicts.clear()
+
+    def refresh_plan(self) -> OperationPlan:
+        """Rebuild the plan (read-only), flag conflicting items and cache ``pending_count``."""
+        self._clear_conflicts()
+        plan = self.build_plan()
+        by_id = {i.id: i for i in self.items}
+        for op in plan.operations:
+            item = by_id.get(op.item_id or "")
+            if item is None or not op.selected or not op.is_blocked or item.id in self._conflicts:
+                continue
+            message = "; ".join([*op.errors, *(c.message for c in op.conflicts if c.blocking)])
+            self._conflicts[item.id] = (item.status, message)
+            item.status = ItemStatus.CONFLICT
+            item.errors = [*item.errors, message]
+        self.pending_count = sum(1 for op in plan.operations if op.selected and not op.is_blocked)
+        self.plan = plan
+        return plan
+
+    def apply(
+        self, history: HistoryStore, *, progress: Callable[[int, int, Operation], None] | None = None,
+        cancel: threading.Event | None = None,
+    ) -> ExecutionReport:
+        """Execute the plan (conflicts are skipped and reported), then update the session."""
+        plan = self.refresh_plan()
+        report = execute(plan, self.settings, history=history, progress=progress, cancel=cancel)
+        self.apply_report(report)
+        return report
+
+    def undo_last(self, history: HistoryStore) -> ExecutionReport | None:
+        """Undo the most recent apply batch that is not undone yet; None when there is none."""
+        batch = next((b for b in history.list_batches() if b.kind == KIND_APPLY and not b.undone), None)
+        if batch is None:
+            return None
+        plan = history.build_undo_plan(batch.id, self.settings)
+        report = execute(plan, self.settings, history=history, kind=KIND_UNDO, undo_of=batch.id)
+        self.apply_report(report)
+        return report
+
+    def apply_report(self, report: ExecutionReport) -> None:
+        """Move the sources of the done operations to their new paths, then re-analyse (idempotent)."""
+        if report.batch_id in self._reported:
+            return
+        self._reported.add(report.batch_id)
+        for result in report.results:
+            if result.state is OpState.DONE:
+                self._remap(result.source, result.target)
+        gone = set(report.removed_dirs)
+        self.items = [i for i in self.items if i.source not in gone and os.path.lexists(i.source)]
+        ids = {i.id for i in self.items}
+        for item in self.items:
+            item.linked_ids = [s for s in item.linked_ids if s in ids]
+            if item.parent_id not in ids:
+                item.parent_id = None
+        self._conflicts.clear()
+        self.analyze()
+        self.refresh_plan()
+
+    def _remap(self, source: Path, target: Path) -> None:
+        for item in self.items:
+            if item.source == source:
+                item.source = target
+            elif source in item.source.parents:
+                item.source = target / item.source.relative_to(source)
+
+    # -- PLEX mode: views --------------------------------------------------------------------
+    def tree(self) -> list[RowNode]:
+        """Rows: main videos, episodes and orphan files, with extras and sidecars as children."""
+        files = [i for i in self.items if not i.is_dir]
+        nodes = {i.id: RowNode(i) for i in files}
+
+        def is_extra(i: MediaItem) -> bool:
+            return i.media_type is MediaType.EXTRA and i.content_override != IGNORE and (
+                i.status is not ItemStatus.EXCLUDED)
+
+        def is_main(i: MediaItem) -> bool:
+            return (i.media_type in (MediaType.MOVIE, MediaType.EPISODE) and i.parent_id is None
+                    and i.content_override != IGNORE and i.status is not ItemStatus.EXCLUDED
+                    and i.role.value == "video")
+
+        mains: dict[str | None, list[MediaItem]] = {}
+        for i in files:
+            if is_main(i):
+                mains.setdefault(i.group_id, []).append(i)
+        roots: list[RowNode] = []
+        for i in files:
+            node = nodes[i.id]
+            if i.parent_id in nodes:
+                nodes[i.parent_id].children.append(node)
+            elif is_extra(i) and mains.get(i.group_id):
+                key = (i.release.season, tuple(i.release.episodes)) if i.release else None
+                group = sorted(mains[i.group_id], key=lambda m: str(m.source))
+                owner = next((m for m in group if m.release is not None
+                              and (m.release.season, tuple(m.release.episodes)) == key
+                              and key is not None and key != (None, ())), group[0])
+                nodes[owner.id].children.append(node)
+            else:
+                roots.append(node)
+        for node in nodes.values():
+            node.children.sort(key=lambda n: (n.item.parent_id is None, str(n.item.source).casefold()))
+        return roots
+
+    def folder_rows(self) -> list[FolderRow]:
+        """Folders that change, then virtual rows for the folders the plan will create."""
+        rows = [FolderRow(i.source, i.target_path, i, False) for i in self.items
+                if i.is_dir and _changes(i)]
+        plan = self.plan or self.refresh_plan()
+        rows.extend(FolderRow(d, d, None, True) for d in plan.dirs_to_create)
+        return rows

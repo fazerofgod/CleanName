@@ -239,6 +239,13 @@ def _descriptive_name(
     return apply_title_case(text, settings.clean.title_case)
 
 
+def descriptive_extra_name(
+    original_stem: str, context: ReleaseInfo, extra: ExtraInfo, settings: Settings
+) -> str:
+    """Public alias of the descriptive name of an extra (title, year, tokens removed)."""
+    return _descriptive_name(original_stem, _cased(context, settings), extra, settings)
+
+
 def build_extra_target(
     release: ReleaseInfo, extra: ExtraInfo, ext: str, original_stem: str, *,
     context: ReleaseInfo, roots: LibraryRoots, library: LibraryIndex, settings: Settings,

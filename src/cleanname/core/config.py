@@ -123,6 +123,7 @@ class Settings:
     execution: ExecutionSettings = field(default_factory=ExecutionSettings)
     metadata: MetadataSettings = field(default_factory=MetadataSettings)
     rename_presets: dict[str, list[dict]] = field(default_factory=dict)
+    bookmarks: list[str] = field(default_factory=list)  # folders re-scanned by "Verify"
 
 
 def _type_ok(value: Any, tp: Any) -> bool:

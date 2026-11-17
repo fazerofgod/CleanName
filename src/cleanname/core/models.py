@@ -15,6 +15,7 @@ class Mode(str, Enum):
     CLEAN = "clean"
     RENAME = "rename"
     ORGANIZE = "organize"
+    PLEX = "plex"  # in-place Plex organisation: nothing leaves the analysed folder
 
 
 class FileRole(str, Enum):
@@ -216,6 +217,14 @@ class MediaItem:
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     traces: list[RuleTrace] = field(default_factory=list)
+    #: analysis boundary (PLEX mode): no target may leave this folder
+    scope_root: Path | None = None
+    #: user-chosen content type: movie, episode, a Plex extra category or "ignore"
+    content_override: str | None = None
+    #: media group (a movie or a series) the item belongs to (PLEX mode)
+    group_id: str | None = None
+    #: size in bytes of a file, read with lstat by the scanner
+    size: int | None = None
 
     @property
     def final_name(self) -> str:
@@ -251,6 +260,8 @@ class Operation:
     state: OpState = OpState.PENDING
     selected: bool = True
     reason: str = ""
+    #: PLEX mode: the target must stay under this folder (checked on real paths)
+    scope_root: Path | None = None
 
     @property
     def is_blocked(self) -> bool:

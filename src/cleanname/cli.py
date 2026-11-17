@@ -9,14 +9,16 @@ import sys
 from pathlib import Path
 
 from cleanname.core.analysis import analyze_items, make_context
+from cleanname.core.inplace import analyze_plex
 from cleanname.core.config import Settings, load_settings, settings_path
 from cleanname.core.models import Mode, Operation, OperationPlan, to_jsonable
+from cleanname.core.parsing import get_parser
 from cleanname.core.planner import build_plan, protected_dirs_for
 from cleanname.core.rename_rules import Rule, rules_from_dicts
-from cleanname.core.scanner import scan
+from cleanname.core.scanner import ScanResult, scan
 
 log = logging.getLogger("cleanname.cli")
-_MODES = {"clean": Mode.CLEAN, "rename": Mode.RENAME, "organize": Mode.ORGANIZE, "plex": Mode.ORGANIZE}
+_MODES = {"clean": Mode.CLEAN, "rename": Mode.RENAME, "organize": Mode.ORGANIZE, "plex": Mode.PLEX}
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -92,16 +94,32 @@ def main(argv: list[str] | None = None) -> int:
     if mode is Mode.RENAME and not rules:
         log.warning("rename mode without --rules: nothing will change")
 
-    result = scan([Path(p).expanduser().absolute() for p in args.paths], settings, mode)
+    paths = [Path(p).expanduser().absolute() for p in args.paths]
+    if mode is Mode.PLEX:  # in place: every dropped path is analysed within its parent folder
+        result = ScanResult()
+        for path in paths:
+            part = scan([path], settings, mode, existing={i.source for i in result.items})
+            for item in part.items:
+                item.scope_root = path.parent
+            result.items.extend(part.items)
+            result.skipped.extend(part.skipped)
+            result.duplicates.extend(part.duplicates)
+            result.warnings.extend(part.warnings)
+            result.limit_exceeded = result.limit_exceeded or part.limit_exceeded
+    else:
+        result = scan(paths, settings, mode)
     for warning in result.warnings:
         log.warning("%s", warning)
     if result.limit_exceeded:
         log.warning("item limit (%d) reached: scan truncated", settings.scan.max_items)
-    ctx = make_context(settings, mode, rules)
-    analyze_items(result.items, ctx)
+    if mode is Mode.PLEX:
+        analyze_plex(result.items, settings, get_parser())
+    else:
+        analyze_items(result.items, make_context(settings, mode, rules))
     plan = build_plan(result.items, mode, settings)
-    plan.protected_dirs = protected_dirs_for([Path(p).expanduser().absolute() for p in args.paths],
-                                             settings)
+    plan.protected_dirs = protected_dirs_for(
+        sorted({i.scope_root for i in result.items if i.scope_root}, key=str) if mode is Mode.PLEX
+        else paths, settings)
     skipped = [f"{s.path} ({s.reason})" for s in result.skipped]
 
     if args.as_json:
