@@ -1,0 +1,209 @@
+"""Application settings and standard locations (no directory is created on lookup)."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import logging
+import os
+import tempfile
+import types
+import typing
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+ENV_HOME = "CLEANNAME_HOME"
+
+
+def app_support_dir() -> Path:
+    env = os.environ.get(ENV_HOME)
+    if env:
+        return Path(env)
+    return Path.home() / "Library" / "Application Support" / "CleanName"
+
+
+def logs_dir() -> Path:
+    env = os.environ.get(ENV_HOME)
+    if env:
+        return Path(env) / "logs"
+    return Path.home() / "Library" / "Logs" / "CleanName"
+
+
+def settings_path() -> Path:
+    return app_support_dir() / "settings.json"
+
+
+def history_dir() -> Path:
+    return app_support_dir() / "history"
+
+
+@dataclass(slots=True)
+class LibraryRoots:
+    movies: str = ""
+    tv: str = ""
+    downloads: str = ""
+    staging: str = ""
+
+
+def _default_excludes() -> list[str]:
+    return [
+        ".DS_Store", "._*", ".AppleDouble", "@eaDir", "#recycle", "$RECYCLE.BIN",
+        "*.part", "*.!qB", "*.crdownload", "*.tmp", "*.partial", ".cleanname-partial-*",
+    ]
+
+
+@dataclass(slots=True)
+class ScanSettings:
+    max_depth: int = 3
+    max_items: int = 2000
+    follow_symlinks: bool = False
+    include_hidden: bool = False
+    exclude_patterns: list[str] = field(default_factory=_default_excludes)
+    duplicate_check: str = "path"  # path | content
+    folder_drop_behavior: dict[str, str] = field(
+        default_factory=lambda: {"clean": "both", "rename": "both", "organize": "contents"}
+    )
+
+
+@dataclass(slots=True)
+class ExtensionSettings:
+    video: list[str] = field(default_factory=lambda: [
+        "mkv", "mp4", "m4v", "avi", "mov", "wmv", "ts", "m2ts",
+        "mpg", "mpeg", "webm", "flv", "ogm", "divx",
+    ])
+    subtitle: list[str] = field(default_factory=lambda: [
+        "srt", "ass", "ssa", "vtt", "sub", "idx", "smi", "sup",
+    ])
+    metadata: list[str] = field(default_factory=lambda: ["nfo"])
+    image: list[str] = field(default_factory=lambda: ["jpg", "jpeg", "png", "webp", "tbn"])
+
+
+@dataclass(slots=True)
+class CleanSettings:
+    title_case: str = "auto"  # auto | preserve | title
+    portable_names: bool = True
+    colon_replacement: str = " - "
+    keep_edition_tags: bool = True
+    keep_quality_suffix: bool = False
+    clean_unknown_files: bool = False
+
+
+@dataclass(slots=True)
+class ExtrasSettings:
+    enabled: bool = True
+    keyword_requires_review: bool = True
+
+
+@dataclass(slots=True)
+class ExecutionSettings:
+    verify: str = "hash"  # size | hash
+    remove_empty_source_dirs: bool = False
+
+
+@dataclass(slots=True)
+class MetadataSettings:
+    online_enabled: bool = False
+
+
+@dataclass(slots=True)
+class Settings:
+    version: int = 1
+    default_mode: str = "clean"
+    review_threshold: float = 0.6
+    ambiguous_behavior: str = "ask"  # ask | skip | include
+    roots: LibraryRoots = field(default_factory=LibraryRoots)
+    scan: ScanSettings = field(default_factory=ScanSettings)
+    extensions: ExtensionSettings = field(default_factory=ExtensionSettings)
+    clean: CleanSettings = field(default_factory=CleanSettings)
+    extras: ExtrasSettings = field(default_factory=ExtrasSettings)
+    execution: ExecutionSettings = field(default_factory=ExecutionSettings)
+    metadata: MetadataSettings = field(default_factory=MetadataSettings)
+    rename_presets: dict[str, list[dict]] = field(default_factory=dict)
+
+
+def _type_ok(value: Any, tp: Any) -> bool:
+    """Shallow runtime check of a JSON value against a resolved annotation."""
+    origin = typing.get_origin(tp)
+    if tp is Any:
+        return True
+    if tp is float:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if tp is int:
+        return isinstance(value, int) and not isinstance(value, bool)
+    if tp in (str, bool):
+        return isinstance(value, tp)
+    if origin is list:
+        (arg,) = typing.get_args(tp)
+        return isinstance(value, list) and all(_type_ok(v, arg) for v in value)
+    if origin is dict:
+        key_t, val_t = typing.get_args(tp)
+        return isinstance(value, dict) and all(
+            _type_ok(k, key_t) and _type_ok(v, val_t) for k, v in value.items()
+        )
+    if origin in (typing.Union, types.UnionType):
+        return any(_type_ok(value, a) for a in typing.get_args(tp))
+    return True
+
+
+def _merge(instance: Any, data: Any, where: str = "") -> None:
+    """Merge a JSON mapping into a dataclass instance in place (unknown keys ignored)."""
+    if not isinstance(data, dict):
+        log.warning("Settings section %r is not an object; using defaults", where or "<root>")
+        return
+    hints = typing.get_type_hints(type(instance))
+    for f in dataclasses.fields(instance):
+        if f.name not in data:
+            continue
+        value = data[f.name]
+        current = getattr(instance, f.name)
+        path = f"{where}.{f.name}" if where else f.name
+        if dataclasses.is_dataclass(current):
+            _merge(current, value, path)
+        elif _type_ok(value, hints[f.name]):
+            if isinstance(current, float) and isinstance(value, int):
+                value = float(value)
+            setattr(instance, f.name, value)
+        else:
+            log.warning("Invalid type for setting %r (%r); using default", path, value)
+
+
+def load_settings(path: Path | None = None) -> Settings:
+    """Load settings, falling back to defaults on any problem."""
+    path = path or settings_path()
+    settings = Settings()
+    if not path.exists():
+        return settings
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        backup = path.with_name(f"{path.name}.corrupt-{stamp}")
+        log.warning("Corrupt settings file %s (%s); moved to %s", path, exc, backup)
+        try:
+            path.rename(backup)
+        except OSError as err:
+            log.warning("Could not rename corrupt settings file: %s", err)
+        return Settings()
+    _merge(settings, data)
+    return settings
+
+
+def save_settings(settings: Settings, path: Path | None = None) -> None:
+    """Atomically write settings as indented UTF-8 JSON."""
+    path = path or settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(dataclasses.asdict(settings), indent=2, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
