@@ -1,0 +1,1170 @@
+{
+ "description": "Release-name corpus. A key absent from a case is not scored (e.g. no year for date-based shows). Expected values are the correct reading of the name, not any parser's output.",
+ "cases": [
+  {
+   "name": "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+   "is_dir": false,
+   "title": "The Matrix",
+   "year": 1999,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.HEVC.TrueHD.7.1-GROUP",
+   "is_dir": false,
+   "title": "Dune Part Two",
+   "year": 2024,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "2001.A.Space.Odyssey.1968.1080p.BluRay.x264-GROUP",
+   "is_dir": false,
+   "title": "2001 A Space Odyssey",
+   "year": 1968,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "1917.2019.2160p.UHD.BluRay.x265-GROUP",
+   "is_dir": false,
+   "title": "1917",
+   "year": 2019,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "Blade.Runner.2049.2017.1080p.WEB-DL.DD5.1.H264-GROUP",
+   "is_dir": false,
+   "title": "Blade Runner 2049",
+   "year": 2017,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "Blade.Runner.1982.Directors.Cut.1080p.BluRay.x264-GROUP",
+   "is_dir": false,
+   "title": "Blade Runner",
+   "year": 1982,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "Avatar.2009.Extended.1080p.BluRay.x264-GROUP",
+   "is_dir": false,
+   "title": "Avatar",
+   "year": 2009,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "Le.Fabuleux.Destin.d'Amélie.Poulain.2001.MULTi.1080p.BluRay.x264-GROUP",
+   "is_dir": false,
+   "title": "Le Fabuleux Destin d'Amélie Poulain",
+   "year": 2001,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "the.dark.knight.2008.720p.bluray.x264-group",
+   "is_dir": false,
+   "title": "The Dark Knight",
+   "year": 2008,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "INCEPTION.2010.1080p.BLURAY.X264-GROUP",
+   "is_dir": false,
+   "title": "Inception",
+   "year": 2010,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "Interview.with.the.Vampire.1994.1080p.BluRay.x264-GROUP",
+   "is_dir": false,
+   "title": "Interview with the Vampire",
+   "year": 1994,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "Mission.Impossible.Dead.Reckoning.Part.One.2023.1080p.WEB-DL.DDP5.1.H.264-GROUP",
+   "is_dir": false,
+   "title": "Mission Impossible Dead Reckoning Part One",
+   "year": 2023,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "Star.Wars.Episode.IV.A.New.Hope.1977.1080p.BluRay.x264-GROUP",
+   "is_dir": false,
+   "title": "Star Wars Episode IV A New Hope",
+   "year": 1977,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "Spider-Man.No.Way.Home.2021.1080p.WEB-DL.DDP5.1.H.264-GROUP",
+   "is_dir": false,
+   "title": "Spider-Man No Way Home",
+   "year": 2021,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "Guardians.of.the.Galaxy.Vol.2.2017.1080p.BluRay.x264-GROUP",
+   "is_dir": false,
+   "title": "Guardians of the Galaxy Vol 2",
+   "year": 2017,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "The.Dark.Knight.2008.CD1",
+   "is_dir": false,
+   "title": "The Dark Knight",
+   "year": 2008,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "Movie.Without.Year.1080p.WEB-DL.x264-GROUP",
+   "is_dir": false,
+   "title": "Movie Without Year",
+   "year": null,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "Some.Movie.2010.LIMITED.1080p.BluRay.x264-GROUP",
+   "is_dir": false,
+   "title": "Some Movie",
+   "year": 2010,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "Movie.Name.2010.1080p.BluRay.x264-GROUP",
+   "is_dir": false,
+   "title": "Movie Name",
+   "year": 2010,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "Batman Begins (2005) {imdb-tt0372784} {tmdb-272}",
+   "is_dir": false,
+   "title": "Batman Begins",
+   "year": 2005,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "Breaking.Bad.S02E03.720p.BluRay.x264-GROUP",
+   "is_dir": false,
+   "title": "Breaking Bad",
+   "year": null,
+   "season": 2,
+   "episodes": [
+    3
+   ],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "breaking.bad.s02e03.720p.bluray.x264-group",
+   "is_dir": false,
+   "title": "Breaking Bad",
+   "year": null,
+   "season": 2,
+   "episodes": [
+    3
+   ],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "Breaking.Bad.2x03.720p.HDTV.x264-GROUP",
+   "is_dir": false,
+   "title": "Breaking Bad",
+   "year": null,
+   "season": 2,
+   "episodes": [
+    3
+   ],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "Breaking.Bad.S02E03.Bit.by.a.Dead.Bee.720p.BluRay.x264-GROUP",
+   "is_dir": false,
+   "title": "Breaking Bad",
+   "year": null,
+   "season": 2,
+   "episodes": [
+    3
+   ],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "House.of.the.Dragon.S01E01.1080p.WEB-DL.DDP5.1.H.264-GROUP",
+   "is_dir": false,
+   "title": "House of the Dragon",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    1
+   ],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "The.Office.US.S01E01.720p.WEB-DL.x264-GROUP",
+   "is_dir": false,
+   "title": "The Office (US)",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    1
+   ],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "Doctor.Who.2005.S01E01.720p.BluRay.x264-GROUP",
+   "is_dir": false,
+   "title": "Doctor Who",
+   "year": 2005,
+   "season": 1,
+   "episodes": [
+    1
+   ],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "Show.Name.S01E01-E02.1080p.WEB-DL-GROUP",
+   "is_dir": false,
+   "title": "Show Name",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    1,
+    2
+   ],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "Show.Name.S01E01E02.1080p.WEB-DL-GROUP",
+   "is_dir": false,
+   "title": "Show Name",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    1,
+    2
+   ],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "Show.Name.S00E05.1080p.WEB-DL-GROUP",
+   "is_dir": false,
+   "title": "Show Name",
+   "year": null,
+   "season": 0,
+   "episodes": [
+    5
+   ],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "The.Daily.Show.2011.11.15.720p.WEB.h264-GROUP",
+   "is_dir": false,
+   "title": "The Daily Show",
+   "season": null,
+   "episodes": [],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "Marvels.Agents.of.S.H.I.E.L.D.S01E01.720p.HDTV.x264-GROUP",
+   "is_dir": false,
+   "title": "Marvels Agents of S.H.I.E.L.D.",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    1
+   ],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "9-1-1.S01E01.720p.HDTV.x264-GROUP",
+   "is_dir": false,
+   "title": "9-1-1",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    1
+   ],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "The.4400.S01E01.DVDRip.XviD-GROUP",
+   "is_dir": false,
+   "title": "The 4400",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    1
+   ],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "24.S01E01.DVDRip.XviD-GROUP",
+   "is_dir": false,
+   "title": "24",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    1
+   ],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "Les.Revenants.S01E01.FRENCH.720p.HDTV.x264-GROUP",
+   "is_dir": false,
+   "title": "Les Revenants",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    1
+   ],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "[SubsPlease] Frieren - 01 (1080p) [ABCD1234]",
+   "is_dir": false,
+   "title": "Frieren",
+   "year": null,
+   "season": null,
+   "episodes": [
+    1
+   ],
+   "media_type": "episode",
+   "source": "test"
+  },
+  {
+   "name": "Some.Show.2024.S01.COMPLETE.1080p.WEB-DL-GROUP",
+   "is_dir": true,
+   "title": "Some Show",
+   "year": 2024,
+   "season": 1,
+   "episodes": [],
+   "media_type": "season_pack",
+   "source": "test"
+  },
+  {
+   "name": "Breaking.Bad.Season.2.Complete.720p.BluRay.x264-GROUP",
+   "is_dir": true,
+   "title": "Breaking Bad",
+   "year": null,
+   "season": 2,
+   "episodes": [],
+   "media_type": "season_pack",
+   "source": "test"
+  },
+  {
+   "name": "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+   "is_dir": true,
+   "title": "The Matrix",
+   "year": 1999,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "test"
+  },
+  {
+   "name": "Se7en.1995.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Se7en",
+   "year": 1995,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "2012.2009.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "2012",
+   "year": 2009,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "300.2006.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "300",
+   "year": 2006,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Apollo.13.1995.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Apollo 13",
+   "year": 1995,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Terminator.2.Judgment.Day.1991.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Terminator 2 Judgment Day",
+   "year": 1991,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Kill.Bill.Vol.1.2003.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Kill Bill Vol 1",
+   "year": 2003,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Toy.Story.3.2010.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Toy Story 3",
+   "year": 2010,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "10.Cloverfield.Lane.2016.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "10 Cloverfield Lane",
+   "year": 2016,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Ocean's.Eleven.2001.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Ocean's Eleven",
+   "year": 2001,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Mission.Impossible.Fallout.2018.2160p.UHD.BluRay.x265-GRP",
+   "is_dir": false,
+   "title": "Mission Impossible Fallout",
+   "year": 2018,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Rogue.One.A.Star.Wars.Story.2016.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Rogue One A Star Wars Story",
+   "year": 2016,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Mad.Max.Fury.Road.2015.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Mad Max Fury Road",
+   "year": 2015,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Dr.Strangelove.or.How.I.Learned.to.Stop.Worrying.and.Love.the.Bomb.1964.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Dr Strangelove or How I Learned to Stop Worrying and Love the Bomb",
+   "year": 1964,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Jimmy.Kimmel.Live.2023.05.10.720p.WEB.h264-GRP",
+   "is_dir": false,
+   "title": "Jimmy Kimmel Live",
+   "season": null,
+   "episodes": [],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "Late.Show.with.Stephen.Colbert.2022.03.01.1080p.WEB.h264-GRP",
+   "is_dir": false,
+   "title": "Late Show with Stephen Colbert",
+   "season": null,
+   "episodes": [],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "Real.Time.with.Bill.Maher.2021.09.17.720p.HDTV.x264-GRP",
+   "is_dir": false,
+   "title": "Real Time with Bill Maher",
+   "season": null,
+   "episodes": [],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "[Erai-raws] Jujutsu Kaisen - 12 [1080p][Multiple Subtitle]",
+   "is_dir": false,
+   "title": "Jujutsu Kaisen",
+   "year": null,
+   "season": null,
+   "episodes": [
+    12
+   ],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "[SubsPlease] Spy x Family - 05 (1080p) [A1B2C3D4]",
+   "is_dir": false,
+   "title": "Spy x Family",
+   "year": null,
+   "season": null,
+   "episodes": [
+    5
+   ],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "[HorribleSubs] One Piece - 1015 [720p]",
+   "is_dir": false,
+   "title": "One Piece",
+   "year": null,
+   "season": null,
+   "episodes": [
+    1015
+   ],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "[Judas] Attack on Titan - S04E05 [1080p][HEVC]",
+   "is_dir": false,
+   "title": "Attack on Titan",
+   "year": null,
+   "season": 4,
+   "episodes": [
+    5
+   ],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "Demon.Slayer.Kimetsu.no.Yaiba.S03E05.1080p.WEB.H264-GRP",
+   "is_dir": false,
+   "title": "Demon Slayer Kimetsu no Yaiba",
+   "year": null,
+   "season": 3,
+   "episodes": [
+    5
+   ],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "Intouchables.2011.MULTi.TRUEFRENCH.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Intouchables",
+   "year": 2011,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Le.Dîner.de.Cons.1998.TRUEFRENCH.720p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Le Dîner de Cons",
+   "year": 1998,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Astérix.et.Obélix.Mission.Cléopâtre.2002.VFF.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Astérix et Obélix Mission Cléopâtre",
+   "year": 2002,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Taxi.2.2000.FRENCH.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Taxi 2",
+   "year": 2000,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Les.Visiteurs.1993.TRUEFRENCH.DVDRip.XviD-GRP",
+   "is_dir": false,
+   "title": "Les Visiteurs",
+   "year": 1993,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Dune.Part.Two.2024.MULTi.VFF.2160p.WEB-DL.HDR.HEVC-GRP",
+   "is_dir": false,
+   "title": "Dune Part Two",
+   "year": 2024,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Dix.Pour.Cent.S02E03.FRENCH.720p.WEB.H264-GRP",
+   "is_dir": false,
+   "title": "Dix Pour Cent",
+   "year": null,
+   "season": 2,
+   "episodes": [
+    3
+   ],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "Lupin.S01E01.MULTi.1080p.WEB.H264-GRP",
+   "is_dir": false,
+   "title": "Lupin",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    1
+   ],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "Plan.Coeur.S01.MULTi.1080p.WEB.x264-GRP",
+   "is_dir": true,
+   "title": "Plan Coeur",
+   "year": null,
+   "season": 1,
+   "episodes": [],
+   "media_type": "season_pack",
+   "source": "new"
+  },
+  {
+   "name": "Friends.S05.1080p.BluRay.x264-GRP",
+   "is_dir": true,
+   "title": "Friends",
+   "year": null,
+   "season": 5,
+   "episodes": [],
+   "media_type": "season_pack",
+   "source": "new"
+  },
+  {
+   "name": "The.Wire.Season.3.720p.BluRay.x264-GRP",
+   "is_dir": true,
+   "title": "The Wire",
+   "year": null,
+   "season": 3,
+   "episodes": [],
+   "media_type": "season_pack",
+   "source": "new"
+  },
+  {
+   "name": "Game.of.Thrones.S08.COMPLETE.2160p.WEB-DL.x265-GRP",
+   "is_dir": true,
+   "title": "Game of Thrones",
+   "year": null,
+   "season": 8,
+   "episodes": [],
+   "media_type": "season_pack",
+   "source": "new"
+  },
+  {
+   "name": "Stranger.Things.2016.S04.1080p.NF.WEB-DL.DDP5.1.x264-GRP",
+   "is_dir": true,
+   "title": "Stranger Things",
+   "year": 2016,
+   "season": 4,
+   "episodes": [],
+   "media_type": "season_pack",
+   "source": "new"
+  },
+  {
+   "name": "Apocalypse.Now.1979.Final.Cut.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Apocalypse Now",
+   "year": 1979,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Kingdom.of.Heaven.2005.Directors.Cut.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Kingdom of Heaven",
+   "year": 2005,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "The.Lord.of.the.Rings.The.Return.of.the.King.2003.Extended.Edition.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "The Lord of the Rings The Return of the King",
+   "year": 2003,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Watchmen.2009.Ultimate.Cut.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Watchmen",
+   "year": 2009,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Blade.Runner.1982.The.Final.Cut.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Blade Runner",
+   "year": 1982,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "new"
+  },
+  {
+   "name": "Better.Call.Saul.S06E13.Saul.Gone.1080p.AMZN.WEB-DL.DDP5.1.H.264-GRP",
+   "is_dir": false,
+   "title": "Better Call Saul",
+   "year": null,
+   "season": 6,
+   "episodes": [
+    13
+   ],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "Dark.2017.S01E01.1080p.NF.WEB-DL.DDP5.1.x264-GRP",
+   "is_dir": false,
+   "title": "Dark",
+   "year": 2017,
+   "season": 1,
+   "episodes": [
+    1
+   ],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "Chernobyl.2019.S01E05.1080p.WEB-DL.DD5.1.H264-GRP",
+   "is_dir": false,
+   "title": "Chernobyl",
+   "year": 2019,
+   "season": 1,
+   "episodes": [
+    5
+   ],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "Love.Death.and.Robots.S01E01.1080p.WEB-DL.DDP5.1.x264-GRP",
+   "is_dir": false,
+   "title": "Love Death and Robots",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    1
+   ],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "Wonder.Woman.1984.2020.1080p.WEB-DL.DD5.1.H264-GRP",
+   "is_dir": false,
+   "title": "Wonder Woman 1984",
+   "year": 2020,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "hard"
+  },
+  {
+   "name": "Mission.Impossible.III.2006.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Mission Impossible III",
+   "year": 2006,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "hard"
+  },
+  {
+   "name": "Rocky.IV.1985.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Rocky IV",
+   "year": 1985,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "hard"
+  },
+  {
+   "name": "Fast.and.Furious.7.2015.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Fast and Furious 7",
+   "year": 2015,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "hard"
+  },
+  {
+   "name": "The.Hunger.Games.Mockingjay.Part.1.2014.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "The Hunger Games Mockingjay Part 1",
+   "year": 2014,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "hard"
+  },
+  {
+   "name": "Hotel.Transylvania.3.Summer.Vacation.2018.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Hotel Transylvania 3 Summer Vacation",
+   "year": 2018,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "hard"
+  },
+  {
+   "name": "Spider-Man.Into.the.Spider-Verse.2018.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Spider-Man Into the Spider-Verse",
+   "year": 2018,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "hard"
+  },
+  {
+   "name": "Pirates.of.the.Caribbean.Dead.Men.Tell.No.Tales.2017.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Pirates of the Caribbean Dead Men Tell No Tales",
+   "year": 2017,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "hard"
+  },
+  {
+   "name": "Ghost.in.the.Shell.1995.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Ghost in the Shell",
+   "year": 1995,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "hard"
+  },
+  {
+   "name": "Ex.Machina.2014.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Ex Machina",
+   "year": 2014,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "hard"
+  },
+  {
+   "name": "Up.2009.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Up",
+   "year": 2009,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "hard"
+  },
+  {
+   "name": "It.2017.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "It",
+   "year": 2017,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "hard"
+  },
+  {
+   "name": "Us.2019.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Us",
+   "year": 2019,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "hard"
+  },
+  {
+   "name": "Her.2013.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Her",
+   "year": 2013,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "hard"
+  },
+  {
+   "name": "Tenet.2020.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Tenet",
+   "year": 2020,
+   "season": null,
+   "episodes": [],
+   "media_type": "movie",
+   "source": "hard"
+  },
+  {
+   "name": "How.I.Met.Your.Mother.S09E24.720p.HDTV.x264-GRP",
+   "is_dir": false,
+   "title": "How I Met Your Mother",
+   "year": null,
+   "season": 9,
+   "episodes": [
+    24
+   ],
+   "media_type": "episode",
+   "source": "hard"
+  },
+  {
+   "name": "Sherlock.S01E01.A.Study.in.Pink.720p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Sherlock",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    1
+   ],
+   "media_type": "episode",
+   "source": "hard"
+  },
+  {
+   "name": "Sex.and.the.City.S01E01.DVDRip.XviD-GRP",
+   "is_dir": false,
+   "title": "Sex and the City",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    1
+   ],
+   "media_type": "episode",
+   "source": "hard"
+  },
+  {
+   "name": "Star.Trek.Deep.Space.Nine.S03E05.720p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Star Trek Deep Space Nine",
+   "year": null,
+   "season": 3,
+   "episodes": [
+    5
+   ],
+   "media_type": "episode",
+   "source": "hard"
+  },
+  {
+   "name": "The.Expanse.S05E10.1080p.AMZN.WEB-DL.DDP5.1.H.264-GRP",
+   "is_dir": false,
+   "title": "The Expanse",
+   "year": null,
+   "season": 5,
+   "episodes": [
+    10
+   ],
+   "media_type": "episode",
+   "source": "hard"
+  },
+  {
+   "name": "Black.Mirror.S02E01.Be.Right.Back.720p.HDTV.x264-GRP",
+   "is_dir": false,
+   "title": "Black Mirror",
+   "year": null,
+   "season": 2,
+   "episodes": [
+    1
+   ],
+   "media_type": "episode",
+   "source": "hard"
+  },
+  {
+   "name": "Peaky.Blinders.S06E06.1080p.NF.WEB-DL.DDP5.1.x264-GRP",
+   "is_dir": false,
+   "title": "Peaky Blinders",
+   "year": null,
+   "season": 6,
+   "episodes": [
+    6
+   ],
+   "media_type": "episode",
+   "source": "hard"
+  },
+  {
+   "name": "Cosmos.A.Spacetime.Odyssey.S01E01.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Cosmos A Spacetime Odyssey",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    1
+   ],
+   "media_type": "episode",
+   "source": "hard"
+  },
+  {
+   "name": "Fullmetal.Alchemist.Brotherhood.S01E64.1080p.BluRay.x264-GRP",
+   "is_dir": false,
+   "title": "Fullmetal Alchemist Brotherhood",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    64
+   ],
+   "media_type": "episode",
+   "source": "hard"
+  },
+  {
+   "name": "Seinfeld.S03E01E02.720p.HDTV.x264-GRP",
+   "is_dir": false,
+   "title": "Seinfeld",
+   "year": null,
+   "season": 3,
+   "episodes": [
+    1,
+    2
+   ],
+   "media_type": "episode",
+   "source": "hard"
+  },
+  {
+   "name": "[Commie] Steins;Gate - 23 [1080p]",
+   "is_dir": false,
+   "title": "Steins;Gate",
+   "year": null,
+   "season": null,
+   "episodes": [
+    23
+   ],
+   "media_type": "episode",
+   "source": "hard"
+  }
+ ]
+}

@@ -66,7 +66,7 @@ class AnalysisContext:
 def make_context(settings: Settings, mode: Mode, rename_rules: list[Rule] | None = None) -> AnalysisContext:
     """Build a context; the library index is only loaded (read-only) in ORGANIZE mode."""
     library = LibraryIndex.load(settings.roots) if mode is Mode.ORGANIZE else None
-    return AnalysisContext(settings, mode, get_parser(), library, list(rename_rules or []))
+    return AnalysisContext(settings, mode, get_parser(settings.parsing.second_opinion), library, list(rename_rules or []))
 
 
 def _nfc(text: str) -> str:

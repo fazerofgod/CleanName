@@ -113,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
     if result.limit_exceeded:
         log.warning("item limit (%d) reached: scan truncated", settings.scan.max_items)
     if mode is Mode.PLEX:
-        analyze_plex(result.items, settings, get_parser())
+        analyze_plex(result.items, settings, get_parser(settings.parsing.second_opinion))
     else:
         analyze_items(result.items, make_context(settings, mode, rules))
     plan = build_plan(result.items, mode, settings)

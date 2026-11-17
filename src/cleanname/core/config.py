@@ -110,6 +110,11 @@ class MetadataSettings:
 
 
 @dataclass(slots=True)
+class ParsingSettings:
+    second_opinion: bool = True  # neurelease cross-check (no effect when it is not installed)
+
+
+@dataclass(slots=True)
 class Settings:
     version: int = 1
     default_mode: str = "clean"
@@ -122,6 +127,7 @@ class Settings:
     extras: ExtrasSettings = field(default_factory=ExtrasSettings)
     execution: ExecutionSettings = field(default_factory=ExecutionSettings)
     metadata: MetadataSettings = field(default_factory=MetadataSettings)
+    parsing: ParsingSettings = field(default_factory=ParsingSettings)
     rename_presets: dict[str, list[dict]] = field(default_factory=dict)
     bookmarks: list[str] = field(default_factory=list)  # folders re-scanned by "Verify"
 

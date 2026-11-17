@@ -19,6 +19,12 @@ def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture(autouse=True)
+def _no_second_opinion(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the shared parser deterministic: the optional neurelease cross-check is tested explicitly."""
+    monkeypatch.setattr("cleanname.core.parsing._make_second_opinion", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def _restore_app_logger() -> Iterator[None]:
     """Save/restore handlers, level and propagate of the "cleanname" logger for every test."""
     logger = logging.getLogger("cleanname")

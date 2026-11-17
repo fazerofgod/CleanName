@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Protocol
 
 from cleanname.core.models import MediaType, ReleaseInfo
@@ -59,3 +60,13 @@ def resolve_media_type(info: ReleaseInfo, is_dir: bool) -> bool:
     else:
         info.media_type = MediaType.MOVIE
     return False
+
+
+def reading_key(info: ReleaseInfo) -> tuple[str, int | None, int | None, tuple[int, ...]]:
+    """Loose identity of a reading (title, year, season, episodes) to compare two parsers.
+
+    The title is reduced to its letters and digits (casefolded, ``&`` read as ``and``), so
+    ``The Office (US)`` and ``The Office US`` agree.
+    """
+    text = unicodedata.normalize("NFC", info.title or "").casefold().replace("&", "and")
+    return re.sub(r"[\W_]+", "", text), info.year, info.season, tuple(info.episodes)

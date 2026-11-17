@@ -1,26 +1,59 @@
-"""Release-name parsers: guessit primary, native rules as fallback."""
+"""Release-name parsers: guessit primary, native rules as fallback, optional neural second opinion."""
 
 from __future__ import annotations
 
 from cleanname.core.models import ReleaseInfo
-from cleanname.core.parsing.base import ReleaseParser
+from cleanname.core.parsing.base import ReleaseParser, reading_key
 from cleanname.core.parsing.guessit_adapter import GuessitParser
+from cleanname.core.parsing.neurelease_adapter import NeureleaseParser
 from cleanname.core.parsing.rules_parser import RulesParser
 
-__all__ = ["CompositeParser", "GuessitParser", "ReleaseParser", "RulesParser", "get_parser"]
+__all__ = [
+    "CompositeParser", "GuessitParser", "NeureleaseParser", "ReleaseParser", "RulesParser", "get_parser",
+]
+
+#: Confidence ceiling when the second opinion disagrees (below the 0.6 review threshold).
+DISAGREEMENT_CAP = 0.59
+#: Confidence bonus when the second opinion agrees.
+AGREEMENT_BONUS = 0.05
+MAX_CONFIDENCE = 0.99
+
+
+def describe_reading(info: ReleaseInfo) -> str:
+    """Short human form of a reading: ``Title (Year) S01E02``."""
+    text = info.title or "?"
+    if info.year is not None:
+        text += f" ({info.year})"
+    if info.season is not None:
+        text += f" S{info.season:02d}"
+    if info.episodes:
+        text += "".join(f"E{e:02d}" for e in info.episodes)
+    elif info.air_date is not None:
+        text += f" {info.air_date.isoformat()}"
+    return text
 
 
 class CompositeParser:
     """Try ``primary``; use ``fallback`` when it returns None or an empty title.
 
-    Never returns None. Not thread-safe by design: use it from a single worker thread.
+    An optional ``second_opinion`` parser reads the same name when ``primary`` succeeded: it never
+    changes the reading, only the confidence (and a warning on disagreement). Never returns None.
+    Not thread-safe by design: use it from a single worker thread.
     """
 
     name = "composite"
 
-    def __init__(self, primary: ReleaseParser, fallback: ReleaseParser) -> None:
+    def __init__(
+        self,
+        primary: ReleaseParser,
+        fallback: ReleaseParser,
+        second_opinion: ReleaseParser | None = None,
+        second_opinion_enabled: bool = True,
+    ) -> None:
         self.primary = primary
         self.fallback = fallback
+        self.second_opinion = second_opinion
+        self.second_opinion_enabled = second_opinion_enabled
 
     def parse(self, stem: str, *, is_dir: bool = False) -> ReleaseInfo:
         for parser in (self.primary, self.fallback):
@@ -29,16 +62,45 @@ class CompositeParser:
             except Exception:  # a broken parser must not break the pipeline
                 info = None
             if info is not None and info.title:
+                if parser is self.primary:
+                    self._apply_second_opinion(info, stem, is_dir)
                 return info
         return ReleaseInfo(title=None, confidence=0.0, warnings=["unrecognized name"])
+
+    def _apply_second_opinion(self, info: ReleaseInfo, stem: str, is_dir: bool) -> None:
+        if self.second_opinion is None or not self.second_opinion_enabled:
+            return
+        try:
+            other = self.second_opinion.parse(stem, is_dir=is_dir)
+        except Exception:  # the second opinion is optional: ignore its failures
+            return
+        if other is None or not other.title:
+            return
+        if reading_key(info) == reading_key(other):
+            info.confidence = round(min(MAX_CONFIDENCE, info.confidence + AGREEMENT_BONUS), 2)
+        else:
+            info.warnings.append(
+                f"second opinion ({self.second_opinion.name}) reads: {describe_reading(other)}"
+            )
+            info.confidence = min(info.confidence, DISAGREEMENT_CAP)
 
 
 _PARSER: CompositeParser | None = None
 
 
-def get_parser() -> CompositeParser:
-    """Lazy singleton (guessit's first call is slow). Use from a single worker thread."""
+def _make_second_opinion() -> ReleaseParser | None:
+    """The neural second opinion, or None when ``neurelease`` is not installed."""
+    return NeureleaseParser() if NeureleaseParser.is_available() else None
+
+
+def get_parser(second_opinion: bool = True) -> CompositeParser:
+    """Lazy singleton (guessit's first call is slow). Use from a single worker thread.
+
+    ``second_opinion`` (``Settings.parsing.second_opinion``) switches the optional neurelease
+    second opinion on or off; it has no effect when neurelease is not installed.
+    """
     global _PARSER
     if _PARSER is None:
-        _PARSER = CompositeParser(GuessitParser(), RulesParser())
+        _PARSER = CompositeParser(GuessitParser(), RulesParser(), _make_second_opinion())
+    _PARSER.second_opinion_enabled = second_opinion
     return _PARSER

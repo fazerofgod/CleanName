@@ -155,7 +155,7 @@ def _clean(
         sidecar = sidecar or split_info
         mid = format_sidecar_name("", sidecar, "")
     if release is None:
-        release = (parser or get_parser()).parse(parse_stem, is_dir=is_dir)
+        release = (parser or get_parser(settings.parsing.second_opinion)).parse(parse_stem, is_dir=is_dir)
     if not looks_like_release(parse_stem):
         traces.append(RuleTrace("keep", name, name, "no release pattern: name kept"))
         return _unchanged(name, release, traces, warnings, release.confidence)
