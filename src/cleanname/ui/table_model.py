@@ -1,6 +1,6 @@
-"""Qt table model over a Session's primary items, and its filter proxy.
+"""Qt models over a Session (files tree, folders list) and their filter proxies.
 
-The model only presents and forwards edits to the Session: no business logic lives here.
+The models only present the Session and forward edits to it: no business logic lives here.
 """
 
 from __future__ import annotations
@@ -8,40 +8,42 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import (
+    QAbstractItemModel,
     QAbstractTableModel,
     QModelIndex,
     QPersistentModelIndex,
     QSortFilterProxyModel,
     Qt,
+    QTimer,
+    Signal,
 )
 from PySide6.QtGui import QFont, QGuiApplication
 
-from cleanname.core.models import ExtraCategory, FileRole, ItemStatus, MediaItem, MediaType, Mode
-from cleanname.core.session import Session
+from cleanname.core.inplace import CONTENT_TYPES
+from cleanname.core.models import ExtraCategory, FileRole, ItemStatus, MediaItem, MediaType
+from cleanname.core.session import FolderRow, RowNode, Session
 from cleanname.ui import style
 
 ItemRole = Qt.ItemDataRole.UserRole + 1
 SortRole = Qt.ItemDataRole.UserRole + 2
+ContentKeyRole = Qt.ItemDataRole.UserRole + 3  # content-type key of a video (None otherwise)
+EditableTypeRole = Qt.ItemDataRole.UserRole + 4  # True when the content type can be chosen
 
-COL_INCLUDE = "include"
 COL_ORIGINAL = "original"
 COL_TRANSFORMED = "transformed"
-COL_TYPE = "type"
+COL_CONTENT = "content"
 COL_STATUS = "status"
 COL_CONFIDENCE = "confidence"
-COL_DESTINATION = "destination"
-COL_LINKED = "linked"
 COL_WARNINGS = "warnings"
 
+FILE_COLUMNS = [COL_ORIGINAL, COL_TRANSFORMED, COL_CONTENT, COL_STATUS, COL_CONFIDENCE, COL_WARNINGS]
+
 HEADERS = {
-    COL_INCLUDE: "",
     COL_ORIGINAL: "Original name",
     COL_TRANSFORMED: "Transformed name",
-    COL_TYPE: "Type",
+    COL_CONTENT: "Content type",
     COL_STATUS: "Status",
     COL_CONFIDENCE: "Confidence",
-    COL_DESTINATION: "Destination",
-    COL_LINKED: "Linked",
     COL_WARNINGS: "Warnings",
 }
 
@@ -57,17 +59,26 @@ STATUS_LABELS = {
     ItemStatus.FAILED: "Failed",
 }
 _STATUS_ORDER = {s: n for n, s in enumerate(STATUS_LABELS)}
+_PROBLEMS = (ItemStatus.REVIEW, ItemStatus.CONFLICT, ItemStatus.ERROR, ItemStatus.FAILED)
 
-_CATEGORY_LABELS = {
-    ExtraCategory.BEHINDTHESCENES: "Behind the scenes",
-    ExtraCategory.DELETED: "Deleted scene",
-    ExtraCategory.FEATURETTE: "Featurette",
-    ExtraCategory.INTERVIEW: "Interview",
-    ExtraCategory.SCENE: "Scene",
-    ExtraCategory.SHORT: "Short",
-    ExtraCategory.TRAILER: "Trailer",
-    ExtraCategory.OTHER: "Other",
-}
+#: (key, label) of the content types offered for a video, in display order
+CONTENT_CHOICES: list[tuple[str, str]] = [
+    ("movie", "Movie"),
+    ("episode", "Episode"),
+    ("trailer", "Trailer"),
+    ("behindthescenes", "Behind The Scenes"),
+    ("deleted", "Deleted Scene"),
+    ("featurette", "Featurette"),
+    ("interview", "Interview"),
+    ("scene", "Scene"),
+    ("short", "Short"),
+    ("other", "Other"),
+    ("ignore", "Ignore"),
+]
+CONTENT_LABELS = dict(CONTENT_CHOICES)
+assert set(CONTENT_LABELS) == set(CONTENT_TYPES)  # keep in step with inplace.CONTENT_TYPES
+
+_CATEGORY_LABELS = {c: CONTENT_LABELS[c.value] for c in ExtraCategory}
 _MEDIA_LABELS = {
     MediaType.MOVIE: "Movie",
     MediaType.EPISODE: "Episode",
@@ -106,6 +117,7 @@ def status_label(status: ItemStatus) -> str:
 
 
 def type_label(item: MediaItem) -> str:
+    """Descriptive kind of an item (details panel)."""
     if item.media_type is MediaType.EXTRA:
         category = item.extra.category if item.extra is not None else ExtraCategory.OTHER
         return f"Extra ({_CATEGORY_LABELS[category]})"
@@ -131,159 +143,286 @@ def confidence_label(value: float) -> str:
     return "Medium" if value >= 0.6 else "Low"
 
 
-def destination_path(item: MediaItem, mode: Mode) -> Path:
-    """Full path the item would end up at (its source path when nothing changes)."""
-    if mode is Mode.ORGANIZE:
-        if item.target_path is None:
-            return item.source
-        return item.target_path.parent / item.final_name
-    return item.source.parent / item.final_name
+def is_video(item: MediaItem) -> bool:
+    return item.role is FileRole.VIDEO and not item.is_dir
 
 
-class ItemTableModel(QAbstractTableModel):
-    """Rows are ``session.primary_items()``; sidecars are shown through the Linked column."""
+def content_key(item: MediaItem) -> str | None:
+    """Current content type of a video: the user's choice, else the analysed one."""
+    if not is_video(item):
+        return None
+    if item.content_override in CONTENT_LABELS:
+        return item.content_override
+    if item.media_type is MediaType.MOVIE:
+        return "movie"
+    if item.media_type is MediaType.EPISODE:
+        return "episode"
+    if item.media_type is MediaType.EXTRA:
+        return (item.extra.category if item.extra is not None else ExtraCategory.OTHER).value
+    return None
+
+
+def content_label(item: MediaItem) -> str:
+    """Text of the Content type column: the type of a video, or a fixed label otherwise."""
+    if is_video(item):
+        key = content_key(item)
+        if key is not None:
+            return CONTENT_LABELS[key]
+        return "Sample" if item.media_type is MediaType.SAMPLE else "Unknown"
+    if item.is_dir:
+        return "Folder"
+    if item.role is FileRole.SUBTITLE:
+        lang = item.sidecar.lang if item.sidecar is not None else None
+        return f"Subtitle ({lang})" if lang else "Subtitle"
+    return _ROLE_LABELS.get(item.role, "File")
+
+
+def target_path_of(item: MediaItem) -> Path:
+    """Full path the item ends up at (its source path when nothing changes)."""
+    return item.target_path or item.source
+
+
+def relative_label(path: Path, base: Path) -> str:
+    try:
+        return path.relative_to(base).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+# -- files tree ------------------------------------------------------------------------------
+
+class _Node:
+    __slots__ = ("item", "parent", "children", "row")
+
+    def __init__(self, item: MediaItem, parent: _Node | None, row: int) -> None:
+        self.item = item
+        self.parent = parent
+        self.children: list[_Node] = []
+        self.row = row
+
+
+class FileTreeModel(QAbstractItemModel):
+    """One parent row per movie, episode or orphan file; extras and sidecars are its children."""
+
+    #: emitted after a manual edit was applied to the session and the plan recomputed
+    edited = Signal()
 
     def __init__(self, session: Session, parent=None) -> None:
         super().__init__(parent)
         self.session = session
-        self._rows: list[MediaItem] = []
-        self._row_of: dict[str, int] = {}
+        self._roots: list[_Node] = []
+        self._by_id: dict[str, _Node] = {}
+        self._signature: tuple = ()
         self._editable = True
-        self._columns: list[str] = []
         self.reset()
 
     # -- structure ---------------------------------------------------------------------------
-    def _compute_columns(self) -> list[str]:
-        cols = [COL_INCLUDE, COL_ORIGINAL, COL_TRANSFORMED, COL_TYPE, COL_STATUS, COL_CONFIDENCE]
-        if self.session.mode is Mode.ORGANIZE:
-            cols.append(COL_DESTINATION)
-        return cols + [COL_LINKED, COL_WARNINGS]
+    @staticmethod
+    def columns() -> list[str]:
+        return list(FILE_COLUMNS)
 
-    def columns(self) -> list[str]:
-        return list(self._columns)
+    @staticmethod
+    def column_key(column: int) -> str:
+        return FILE_COLUMNS[column]
 
-    def column_key(self, column: int) -> str:
-        return self._columns[column]
+    @staticmethod
+    def column_of(key: str) -> int:
+        return FILE_COLUMNS.index(key) if key in FILE_COLUMNS else -1
 
-    def column_of(self, key: str) -> int:
-        return self._columns.index(key) if key in self._columns else -1
-
-    def rowCount(self, parent: QModelIndex | QPersistentModelIndex = QModelIndex()) -> int:  # noqa: B008
-        return 0 if parent.isValid() else len(self._rows)
-
-    def columnCount(self, parent: QModelIndex | QPersistentModelIndex = QModelIndex()) -> int:  # noqa: B008
-        return 0 if parent.isValid() else len(self._columns)
-
-    def item_at(self, row: int) -> MediaItem:
-        return self._rows[row]
-
-    def row_of(self, item: MediaItem) -> int:
-        """Row of the item, or of its parent when it is a linked sidecar; -1 if absent."""
-        return self._row_of.get(item.parent_id or item.id, self._row_of.get(item.id, -1))
-
-    def set_editable(self, editable: bool) -> None:
-        """Enable/disable editing and checking (disabled while an analysis runs)."""
-        if editable != self._editable:
-            self._editable = editable
-            if self._rows:
-                self.dataChanged.emit(self.index(0, 0), self.index(len(self._rows) - 1,
-                                      len(self._columns) - 1), [Qt.ItemDataRole.CheckStateRole])
-
-    # -- refresh -----------------------------------------------------------------------------
     def reset(self) -> None:
-        """Rebuild rows and columns from the session."""
+        """Rebuild the tree from ``session.tree()``."""
+        rows = self.session.tree()
         self.beginResetModel()
-        self._rows = self.session.primary_items()
-        self._row_of = {item.id: n for n, item in enumerate(self._rows)}
-        self._columns = self._compute_columns()
+        self._by_id = {}
+        self._roots = [self._build(n, None, r) for r, n in enumerate(rows)]
+        self._signature = self._compute_signature(rows)
         self.endResetModel()
 
+    def _build(self, row_node: RowNode, parent: _Node | None, row: int) -> _Node:
+        node = _Node(row_node.item, parent, row)
+        self._by_id[row_node.item.id] = node
+        node.children = [self._build(c, node, r) for r, c in enumerate(row_node.children)]
+        return node
+
+    @staticmethod
+    def _compute_signature(rows: list[RowNode]) -> tuple:
+        return tuple((n.item.id, tuple(c.item.id for c in n.children)) for n in rows)
+
+    def set_editable(self, editable: bool) -> None:
+        """Enable/disable editing (disabled while a task runs)."""
+        self._editable = editable
+
+    def node_item(self, index: QModelIndex | QPersistentModelIndex) -> MediaItem | None:
+        node = index.internalPointer() if index.isValid() else None
+        return node.item if node is not None else None
+
+    def index_of(self, item: MediaItem, column: int = 0) -> QModelIndex:
+        node = self._by_id.get(item.id)
+        return self.createIndex(node.row, column, node) if node is not None else QModelIndex()
+
+    def top_level_items(self) -> list[MediaItem]:
+        return [n.item for n in self._roots]
+
+    def problem_roots(self) -> list[MediaItem]:
+        """Parent rows that must be shown expanded (a child or itself needs review or has a conflict)."""
+        def problem(node: _Node) -> bool:
+            return node.item.status in _PROBLEMS or any(problem(c) for c in node.children)
+
+        return [n.item for n in self._roots if n.children and problem(n)]
+
+    def counts(self) -> dict[str, int]:
+        items = self.top_level_items()
+        count = lambda *s: sum(1 for i in items if i.status in s)  # noqa: E731
+        return {"total": len(items), "ready": count(ItemStatus.READY),
+                "review": count(ItemStatus.REVIEW),
+                "error": count(ItemStatus.ERROR, ItemStatus.CONFLICT),
+                "unchanged": count(ItemStatus.UNCHANGED), "excluded": count(ItemStatus.EXCLUDED)}
+
+    def subtree_items(self, items: list[MediaItem]) -> list[MediaItem]:
+        """``items`` with the rows nested below them, without duplicates."""
+        out: dict[str, MediaItem] = {}
+
+        def walk(node: _Node) -> None:
+            out[node.item.id] = node.item
+            for child in node.children:
+                walk(child)
+
+        for item in items:
+            node = self._by_id.get(item.id)
+            if node is not None:
+                walk(node)
+        return list(out.values())
+
+    # -- refresh -----------------------------------------------------------------------------
     def refresh_items(self, items: list[MediaItem]) -> None:
-        """Emit dataChanged for the rows of ``items`` (sidecars map to their video's row)."""
-        last = len(self._columns) - 1
-        for row in sorted({self.row_of(i) for i in items} - {-1}):
-            self.dataChanged.emit(self.index(row, 0), self.index(row, last))
+        """Emit dataChanged for the rows of ``items`` (a sidecar of an item is not a row of its own)."""
+        last = len(FILE_COLUMNS) - 1
+        for item in items:
+            node = self._by_id.get(item.id)
+            if node is None:
+                continue
+            parent = self.createIndex(node.parent.row, 0, node.parent) if node.parent else QModelIndex()
+            self.dataChanged.emit(self.index(node.row, 0, parent), self.index(node.row, last, parent))
+
+    def refresh_all(self) -> None:
+        """One dataChanged per sibling group (cheap, whatever the number of rows)."""
+        last = len(FILE_COLUMNS) - 1
+        if self._roots:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self._roots) - 1, last))
+        for node in self._roots:
+            if node.children:
+                parent = self.createIndex(node.row, 0, node)
+                self.dataChanged.emit(self.index(0, 0, parent),
+                                      self.index(len(node.children) - 1, last, parent))
+
+    def _after_edit(self, changed: list[MediaItem]) -> None:
+        self.session.refresh_plan()
+        self.refresh_all()
+        if self._compute_signature(self.session.tree()) != self._signature:
+            QTimer.singleShot(0, self.reset)  # structure changed: rebuild once the editor is closed
+        self.edited.emit()
 
     # -- edits -------------------------------------------------------------------------------
     def set_user_name(self, item: MediaItem, name: str | None) -> bool:
         if not self._editable:
             return False
-        self.refresh_items(self.session.set_user_name(item.id, name))
+        self._after_edit(self.session.set_user_name(item.id, name))
         return True
 
-    def set_included(self, item: MediaItem, value: bool) -> bool:
-        if not self._editable:
+    def set_content_type(self, item: MediaItem, key: str | None) -> bool:
+        if not self._editable or not is_video(item) or key == content_key(item):
             return False
-        self.session.set_included(item.id, value)
-        self.refresh_items([item, *self.session.linked(item)])
+        self._after_edit(self.session.set_content_type(item.id, key))
         return True
 
     def remove_items(self, items: list[MediaItem]) -> None:
-        self.session.remove([i.id for i in items])
+        self.session.remove([i.id for i in self.subtree_items(items)])
         if not self.session.items:
             self.session.clear()
+        self.session.refresh_plan()
         self.reset()
+        self.edited.emit()
 
     # -- QAbstractItemModel API --------------------------------------------------------------
+    def index(self, row: int, column: int, parent: QModelIndex | QPersistentModelIndex = QModelIndex()  # noqa: B008
+              ) -> QModelIndex:
+        siblings = self._roots if not parent.isValid() else parent.internalPointer().children
+        if row < 0 or column < 0 or column >= len(FILE_COLUMNS) or row >= len(siblings):
+            return QModelIndex()
+        return self.createIndex(row, column, siblings[row])
+
+    def parent(self, index: QModelIndex | QPersistentModelIndex = QModelIndex()) -> QModelIndex:  # noqa: B008
+        node = index.internalPointer() if index.isValid() else None
+        if node is None or node.parent is None:
+            return QModelIndex()
+        return self.createIndex(node.parent.row, 0, node.parent)
+
+    def rowCount(self, parent: QModelIndex | QPersistentModelIndex = QModelIndex()) -> int:  # noqa: B008
+        if not parent.isValid():
+            return len(self._roots)
+        return len(parent.internalPointer().children) if parent.column() == 0 else 0
+
+    def columnCount(self, parent: QModelIndex | QPersistentModelIndex = QModelIndex()) -> int:  # noqa: B008
+        return len(FILE_COLUMNS)
+
     def headerData(self, section: int, orientation: Qt.Orientation,
                    role: int = Qt.ItemDataRole.DisplayRole):
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
-            return HEADERS[self._columns[section]]
+            return HEADERS[FILE_COLUMNS[section]]
         return None
 
     def flags(self, index: QModelIndex | QPersistentModelIndex) -> Qt.ItemFlag:
         if not index.isValid():
             return Qt.ItemFlag.NoItemFlags
         flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-        key = self._columns[index.column()]
-        if self._editable and key == COL_INCLUDE:
-            flags |= Qt.ItemFlag.ItemIsUserCheckable
-        elif self._editable and key == COL_TRANSFORMED:
+        key = FILE_COLUMNS[index.column()]
+        item = index.internalPointer().item
+        if self._editable and (key == COL_TRANSFORMED or (key == COL_CONTENT and is_video(item))):
             flags |= Qt.ItemFlag.ItemIsEditable
         return flags
 
-    def setData(self, index: QModelIndex | QPersistentModelIndex, value, role: int = Qt.ItemDataRole.EditRole) -> bool:
-        if not index.isValid():
+    def setData(self, index: QModelIndex | QPersistentModelIndex, value,
+                role: int = Qt.ItemDataRole.EditRole) -> bool:
+        if not index.isValid() or role != Qt.ItemDataRole.EditRole:
             return False
-        item = self._rows[index.row()]
-        key = self._columns[index.column()]
-        if key == COL_TRANSFORMED and role == Qt.ItemDataRole.EditRole:
+        item = index.internalPointer().item
+        key = FILE_COLUMNS[index.column()]
+        if key == COL_TRANSFORMED:
             text = str(value or "")
             if text.strip() == item.final_name:
                 return False
             return self.set_user_name(item, text)
-        if key == COL_INCLUDE and role == Qt.ItemDataRole.CheckStateRole:
-            checked = getattr(value, "value", value) == Qt.CheckState.Checked.value
-            return self.set_included(item, checked)
+        if key == COL_CONTENT:
+            return self.set_content_type(item, value if value in CONTENT_LABELS else None)
         return False
 
     # -- data --------------------------------------------------------------------------------
-    def _dimmed(self, item: MediaItem) -> bool:
+    @staticmethod
+    def _dimmed(item: MediaItem) -> bool:
         return item.status in (ItemStatus.UNCHANGED, ItemStatus.EXCLUDED)
 
     def data(self, index: QModelIndex | QPersistentModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
-        if not index.isValid() or not (0 <= index.row() < len(self._rows)):
+        if not index.isValid():
             return None
-        item = self._rows[index.row()]
-        key = self._columns[index.column()]
+        item: MediaItem = index.internalPointer().item
+        key = FILE_COLUMNS[index.column()]
         if role == ItemRole:
             return item
         if role == SortRole:
             return self._sort_value(item, key)
+        if role == ContentKeyRole:
+            return content_key(item) if key == COL_CONTENT else None
+        if role == EditableTypeRole:
+            return key == COL_CONTENT and is_video(item) and self._editable
         if role == Qt.ItemDataRole.DisplayRole:
             return self._display(item, key)
         if role == Qt.ItemDataRole.EditRole:
             return item.final_name if key == COL_TRANSFORMED else None
-        if role == Qt.ItemDataRole.CheckStateRole:
-            if key != COL_INCLUDE:
-                return None
-            return Qt.CheckState.Checked if item.included else Qt.CheckState.Unchecked
         if role == Qt.ItemDataRole.ToolTipRole:
             return self._tooltip(item, key)
         palette = QGuiApplication.palette()
         if role == Qt.ItemDataRole.ForegroundRole:
-            if key == COL_STATUS and item.status in (ItemStatus.REVIEW, ItemStatus.CONFLICT,
-                                                     ItemStatus.ERROR, ItemStatus.FAILED):
+            if key == COL_STATUS and item.status in _PROBLEMS:
                 return style.status_color(item.status, palette)
             return style.dim_color(palette) if self._dimmed(item) else None
         if role == Qt.ItemDataRole.FontRole:
@@ -293,66 +432,56 @@ class ItemTableModel(QAbstractTableModel):
                 return font
             return None
         if role == Qt.ItemDataRole.DecorationRole and key == COL_STATUS:
-            ratio = QGuiApplication.primaryScreen().devicePixelRatio() if QGuiApplication.primaryScreen() else 2.0
+            screen = QGuiApplication.primaryScreen()
+            ratio = screen.devicePixelRatio() if screen else 2.0
             return style.status_pixmap(style.status_color(item.status, palette), ratio)
         return None
 
-    def _display(self, item: MediaItem, key: str) -> str | None:
+    @staticmethod
+    def _display(item: MediaItem, key: str) -> str | None:
         if key == COL_ORIGINAL:
             return item.source.name
         if key == COL_TRANSFORMED:
             return item.final_name
-        if key == COL_TYPE:
-            return type_label(item)
+        if key == COL_CONTENT:
+            return content_label(item)
         if key == COL_STATUS:
             return status_label(item.status)
         if key == COL_CONFIDENCE:
             return confidence_label(item.confidence)
-        if key == COL_DESTINATION:
-            return str(destination_path(item, self.session.mode)) if item.target_path else ""
-        if key == COL_LINKED:
-            return f"+{len(item.linked_ids)}" if item.linked_ids else ""
         if key == COL_WARNINGS:
             count = len(item.warnings) + len(item.errors)
             return str(count) if count else ""
         return None
 
-    def _tooltip(self, item: MediaItem, key: str) -> str | None:
+    @staticmethod
+    def _tooltip(item: MediaItem, key: str) -> str | None:
         if key == COL_CONFIDENCE:
             return f"{round(item.confidence * 100)}%"
-        if key == COL_LINKED:
-            names = [s.source.name for s in self.session.linked(item)]
-            return "\n".join(names) or None
         if key == COL_WARNINGS:
             lines = [f"Error: {e}" for e in item.errors] + [f"Warning: {w}" for w in item.warnings]
             return "\n".join(lines) or None
-        if key in (COL_ORIGINAL, COL_TRANSFORMED, COL_DESTINATION):
-            return (f"Source: {item.source}\n"
-                    f"Target: {destination_path(item, self.session.mode)}")
+        if key in (COL_ORIGINAL, COL_TRANSFORMED):
+            return f"Source: {item.source}\nTarget: {target_path_of(item)}"
         return None
 
-    def _sort_value(self, item: MediaItem, key: str):
-        if key == COL_INCLUDE:
-            return int(item.included)
+    @staticmethod
+    def _sort_value(item: MediaItem, key: str):
         if key == COL_ORIGINAL:
             return item.source.name.casefold()
         if key == COL_TRANSFORMED:
             return item.final_name.casefold()
-        if key == COL_TYPE:
-            return type_label(item).casefold()
+        if key == COL_CONTENT:
+            return content_label(item).casefold()
         if key == COL_STATUS:
             return _STATUS_ORDER.get(item.status, len(_STATUS_ORDER))
         if key == COL_CONFIDENCE:
             return item.confidence
-        if key == COL_DESTINATION:
-            return str(destination_path(item, self.session.mode)).casefold() if item.target_path else ""
-        if key == COL_LINKED:
-            return len(item.linked_ids)
         return len(item.warnings) + len(item.errors)
 
 
 class ItemFilterProxy(QSortFilterProxyModel):
-    """Filters by text (original or transformed name), type bucket and status bucket."""
+    """Filters the tree by text (own or an ancestor's name), type bucket and status bucket."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -361,6 +490,7 @@ class ItemFilterProxy(QSortFilterProxyModel):
         self._status = "all"
         self.setSortRole(SortRole)
         self.setDynamicSortFilter(True)
+        self.setRecursiveFilteringEnabled(True)  # a parent stays when one of its children matches
 
     def set_text_filter(self, text: str) -> None:
         self.beginFilterChange()
@@ -377,16 +507,153 @@ class ItemFilterProxy(QSortFilterProxyModel):
         self._status = key
         self.endFilterChange()
 
+    def _text_matches(self, item: MediaItem) -> bool:
+        return self._text in item.source.name.casefold() or self._text in item.final_name.casefold()
+
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex | QPersistentModelIndex) -> bool:
         model = self.sourceModel()
-        if not isinstance(model, ItemTableModel) or source_row >= model.rowCount():
+        index = model.index(source_row, 0, source_parent)
+        item = model.node_item(index) if isinstance(model, FileTreeModel) else None
+        if item is None:
             return True
-        item = model.item_at(source_row)
-        if self._text and self._text not in item.source.name.casefold() \
-                and self._text not in item.final_name.casefold():
-            return False
+        if self._text:
+            chain, probe = [item], source_parent
+            while probe.isValid():
+                chain.append(model.node_item(probe))
+                probe = probe.parent()
+            if not any(self._text_matches(i) for i in chain):
+                return False
         if self._type != "all" and type_filter_key(item) != self._type:
             return False
-        if self._status != "all" and item.status not in _STATUS_FILTER_SETS.get(self._status, set()):
+        return not (self._status != "all"
+                    and item.status not in _STATUS_FILTER_SETS.get(self._status, set()))
+
+
+# -- folders list ----------------------------------------------------------------------------
+
+FOLDER_COLUMNS = [COL_ORIGINAL, COL_TRANSFORMED]
+_DASH = "—"
+
+
+class FolderTableModel(QAbstractTableModel):
+    """Folders that will be renamed, then the folders that will be created (virtual rows)."""
+
+    edited = Signal()
+
+    def __init__(self, session: Session, parent=None) -> None:
+        super().__init__(parent)
+        self.session = session
+        self._rows: list[FolderRow] = []
+        self._editable = True
+        self.reset()
+
+    @staticmethod
+    def columns() -> list[str]:
+        return list(FOLDER_COLUMNS)
+
+    def reset(self) -> None:
+        self.beginResetModel()
+        self._rows = self.session.folder_rows()
+        self.endResetModel()
+
+    def set_editable(self, editable: bool) -> None:
+        self._editable = editable
+
+    def row_at(self, row: int) -> FolderRow:
+        return self._rows[row]
+
+    def transformed_text(self, row: FolderRow) -> str:
+        """Target path relative to the parent folder (virtual rows: below the nearest existing folder)."""
+        if row.virtual:
+            base = row.path.parent
+            while not base.exists() and base != base.parent:
+                base = base.parent
+            return relative_label(row.path, base)
+        return relative_label(row.target or row.path, row.path.parent)
+
+    def rowCount(self, parent: QModelIndex | QPersistentModelIndex = QModelIndex()) -> int:  # noqa: B008
+        return 0 if parent.isValid() else len(self._rows)
+
+    def columnCount(self, parent: QModelIndex | QPersistentModelIndex = QModelIndex()) -> int:  # noqa: B008
+        return 0 if parent.isValid() else len(FOLDER_COLUMNS)
+
+    def headerData(self, section: int, orientation: Qt.Orientation,
+                   role: int = Qt.ItemDataRole.DisplayRole):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+            return HEADERS[FOLDER_COLUMNS[section]]
+        return None
+
+    def flags(self, index: QModelIndex | QPersistentModelIndex) -> Qt.ItemFlag:
+        if not index.isValid():
+            return Qt.ItemFlag.NoItemFlags
+        flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        row = self._rows[index.row()]
+        if self._editable and FOLDER_COLUMNS[index.column()] == COL_TRANSFORMED and not row.virtual \
+                and row.item is not None:
+            flags |= Qt.ItemFlag.ItemIsEditable
+        return flags
+
+    def setData(self, index: QModelIndex | QPersistentModelIndex, value,
+                role: int = Qt.ItemDataRole.EditRole) -> bool:
+        if not index.isValid() or role != Qt.ItemDataRole.EditRole:
             return False
+        if not self.flags(index) & Qt.ItemFlag.ItemIsEditable:
+            return False
+        row = self._rows[index.row()]
+        text = str(value or "").strip()
+        if text == self.transformed_text(row):
+            return False
+        self.set_user_name(row.item, text or None)
         return True
+
+    def set_user_name(self, item: MediaItem, name: str | None) -> bool:
+        if not self._editable:
+            return False
+        self.session.set_user_name(item.id, name)
+        self.session.refresh_plan()
+        QTimer.singleShot(0, self.reset)  # the list of folders may have changed
+        self.edited.emit()
+        return True
+
+    def data(self, index: QModelIndex | QPersistentModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        row = self._rows[index.row()]
+        key = FOLDER_COLUMNS[index.column()]
+        if role == ItemRole:
+            return row
+        if role in (Qt.ItemDataRole.DisplayRole, SortRole):
+            text = (row.path.name if not row.virtual else _DASH) if key == COL_ORIGINAL \
+                else self.transformed_text(row)
+            return text.casefold() if role == SortRole else text
+        if role == Qt.ItemDataRole.EditRole and key == COL_TRANSFORMED:
+            return self.transformed_text(row)
+        if role == Qt.ItemDataRole.ToolTipRole:
+            if row.virtual:
+                return f"New folder: {row.path}"
+            return f"Source: {row.path}\nTarget: {row.target}"
+        if role == Qt.ItemDataRole.ForegroundRole and row.virtual:
+            return style.dim_color(QGuiApplication.palette())
+        return None
+
+
+class FolderFilterProxy(QSortFilterProxyModel):
+    """Text filter over the folders list."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._text = ""
+        self.setSortRole(SortRole)
+        self.setDynamicSortFilter(True)
+
+    def set_text_filter(self, text: str) -> None:
+        self.beginFilterChange()
+        self._text = text.strip().casefold()
+        self.endFilterChange()
+
+    def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex | QPersistentModelIndex) -> bool:
+        if not self._text:
+            return True
+        model = self.sourceModel()
+        return any(self._text in str(model.index(source_row, c).data(SortRole) or "")
+                   for c in range(model.columnCount()))

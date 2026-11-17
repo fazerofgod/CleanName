@@ -1,4 +1,4 @@
-"""Small reusable widgets: segmented control, item table view and drop-aware central area."""
+"""Small reusable widgets: segmented control, item tree view and drop-aware central area."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QPushButton,
     QStackedWidget,
-    QTableView,
+    QTreeView,
     QWidget,
 )
 
@@ -87,39 +87,45 @@ class CentralArea(QStackedWidget):
         self._overlay.setGeometry(self.rect())
 
 
-class ItemTableView(QTableView):
-    """Compact multi-selection table; forwards Return/Space to the window."""
+class ItemTreeView(QTreeView):
+    """Compact multi-selection tree/list; Return starts editing the name."""
 
     edit_requested = Signal()
-    toggle_requested = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, nested: bool = True) -> None:
         super().__init__(parent)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setAlternatingRowColors(True)
         self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.setWordWrap(False)
-        self.setShowGrid(False)
+        self.setUniformRowHeights(True)
+        self.setAllColumnsShowFocus(True)
+        self.setRootIsDecorated(nested)
+        self.setExpandsOnDoubleClick(False)
+        self.setIndentation(18 if nested else 0)
         self.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked
                              | QAbstractItemView.EditTrigger.EditKeyPressed)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        vheader = self.verticalHeader()
-        vheader.setVisible(False)
-        vheader.setSectionResizeMode(vheader.ResizeMode.Fixed)
-        vheader.setDefaultSectionSize(style.ROW_HEIGHT)
-        hheader = self.horizontalHeader()
-        hheader.setStretchLastSection(False)
-        hheader.setSectionsMovable(False)
-        hheader.setHighlightSections(False)
+        self.setSortingEnabled(True)
+        header = self.header()
+        header.setStretchLastSection(False)
+        header.setSectionsMovable(False)
+        header.setHighlightSections(False)
+        header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+
+    def is_editing(self) -> bool:
+        return self.state() == QAbstractItemView.State.EditingState
+
+    def sizeHintForRow(self, row: int) -> int:  # noqa: N802
+        return style.ROW_HEIGHT
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
-        if self.state() != QAbstractItemView.State.EditingState:
-            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                self.edit_requested.emit()
-                return
-            if event.key() == Qt.Key.Key_Space and not event.modifiers():
-                self.toggle_requested.emit()
-                return
+        command = (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier
+                   | Qt.KeyboardModifier.MetaModifier | Qt.KeyboardModifier.ShiftModifier)
+        if not self.is_editing() and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) \
+                and not event.modifiers() & command:
+            self.edit_requested.emit()
+            return
         super().keyPressEvent(event)

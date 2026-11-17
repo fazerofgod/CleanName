@@ -1,4 +1,8 @@
-"""Main window of CleanName: toolbar, table, drag and drop, details dock and status bar."""
+"""Main window of CleanName: shortcuts panel, files/folders views, toolbar, details and status bar.
+
+The window only presents the Session and forwards user intents to it; every disk write goes
+through ``Session.apply`` / ``Session.undo_last`` (the executor), run in a worker thread.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QItemSelectionModel, QMimeData, QPoint, Qt, QThread, Slot
+from PySide6.QtCore import QByteArray, QItemSelectionModel, QMimeData, QModelIndex, QPoint, Qt, QThread, Slot
 from PySide6.QtGui import QAction, QActionGroup, QGuiApplication
 from PySide6.QtWidgets import (
     QApplication,
@@ -23,6 +27,8 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSizePolicy,
+    QSplitter,
+    QStackedWidget,
     QToolBar,
     QVBoxLayout,
     QWidget,
@@ -30,38 +36,43 @@ from PySide6.QtWidgets import (
 
 from cleanname import __version__
 from cleanname.core.config import Settings, load_settings
-from cleanname.core.models import MediaItem, Mode
+from cleanname.core.executor import ExecutionReport
+from cleanname.core.history import HistoryStore
+from cleanname.core.models import MediaItem, OpState
 from cleanname.core.scanner import ScanResult
-from cleanname.core.session import Session
+from cleanname.core.session import Session, VerifyResult
 from cleanname.logging_setup import setup_logging
-from cleanname.ui import style
+from cleanname.ui.delegates import ContentTypeDelegate
 from cleanname.ui.details_panel import DetailsPanel
+from cleanname.ui.shortcuts_panel import ShortcutsPanel
 from cleanname.ui.table_model import (
     COL_CONFIDENCE,
-    COL_DESTINATION,
-    COL_INCLUDE,
-    COL_LINKED,
+    COL_CONTENT,
     COL_ORIGINAL,
     COL_STATUS,
     COL_TRANSFORMED,
-    COL_TYPE,
     COL_WARNINGS,
     STATUS_FILTERS,
     TYPE_FILTERS,
+    FileTreeModel,
+    FolderFilterProxy,
+    FolderTableModel,
     ItemFilterProxy,
-    ItemTableModel,
-    destination_path,
+    target_path_of,
 )
 from cleanname.ui.ui_state import load_ui_state, save_ui_state, ui_state_path
-from cleanname.ui.widgets import CentralArea, ItemTableView, SegmentedControl
-from cleanname.ui.workers import AnalysisWorker, needs_confirmation
+from cleanname.ui.widgets import CentralArea, ItemTreeView, SegmentedControl
+from cleanname.ui.workers import AnalysisWorker
 
 log = logging.getLogger(__name__)
 
-MODES = [Mode.CLEAN, Mode.RENAME, Mode.ORGANIZE]
-MODE_LABELS = {Mode.CLEAN: "Clean", Mode.RENAME: "Rename", Mode.ORGANIZE: "Organize for Plex"}
-_DEFAULT_WIDTHS = {COL_TYPE: 130, COL_STATUS: 120, COL_CONFIDENCE: 90, COL_DESTINATION: 320,
-                   COL_LINKED: 64, COL_WARNINGS: 80}
+VIEW_FILES = "files"
+VIEW_FOLDERS = "folders"
+VIEWS = [VIEW_FILES, VIEW_FOLDERS]
+_VIEW_LABELS = {VIEW_FILES: "Files", VIEW_FOLDERS: "Folders"}
+_DEFAULT_WIDTHS = {COL_CONTENT: 150, COL_STATUS: 120, COL_CONFIDENCE: 90, COL_WARNINGS: 80}
+_STRETCHED = (COL_ORIGINAL, COL_TRANSFORMED)
+_SIDEBAR_WIDTH = 230
 
 
 def paths_from_mime(mime: QMimeData) -> list[Path]:
@@ -71,20 +82,34 @@ def paths_from_mime(mime: QMimeData) -> list[Path]:
     return [Path(url.toLocalFile()) for url in mime.urls() if url.isLocalFile() and url.toLocalFile()]
 
 
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word}" if count == 1 else f"{count} {word}s"
+
+
 class MainWindow(QMainWindow):
     """Top-level window. It only presents the Session and forwards user intents to it."""
 
-    def __init__(self, settings: Settings, *, state_path: Path | None = None) -> None:
+    def __init__(self, settings: Settings, *, state_path: Path | None = None,
+                 history: HistoryStore | None = None, settings_file: Path | None = None) -> None:
         super().__init__()
         self.settings = settings
         self._state_path = state_path or ui_state_path()
         self._state = load_ui_state(self._state_path)
-        self.session = Session(settings, self._initial_mode())
+        self.session = Session(settings, settings_file=settings_file)
+        self.history = history or HistoryStore()
         self._busy = False
+        self._executing = False  # Apply or Undo running: the window cannot be closed
         self._allow_exceed = False
         self._current_paths: list[Path] = []
         self._rescan_paths: list[Path] | None = None
         self._pending_message = ""
+        self._pending_report: tuple[str, ExecutionReport | None] | None = None
+        self._verify_targets: list[str] = []
+        self._badges: dict[str, int] = {}
+        self._expanded: set[str] = set()
+        self._auto_seen: set[str] = set()
+        self._restoring = False
+        self._view = self._initial_view()
         self._col_widths: dict[str, int] = {
             k: int(v) for k, v in (self._state.get("columns") or {}).items()
             if isinstance(v, int | float)}
@@ -97,9 +122,12 @@ class MainWindow(QMainWindow):
         if hasattr(self, "setUnifiedTitleAndToolBarOnMac"):
             self.setUnifiedTitleAndToolBarOnMac(True)
 
-        self.model = ItemTableModel(self.session, self)
+        self.model = FileTreeModel(self.session, self)
         self.proxy = ItemFilterProxy(self)
         self.proxy.setSourceModel(self.model)
+        self.folder_model = FolderTableModel(self.session, self)
+        self.folder_proxy = FolderFilterProxy(self)
+        self.folder_proxy.setSourceModel(self.folder_model)
         self._build_central()
         self._build_actions()
         self._build_toolbar()
@@ -109,18 +137,15 @@ class MainWindow(QMainWindow):
         self._start_worker()
         self._wire()
         self._restore_state()
-        self._sync_mode_widgets()
+        self._sync_view_widgets()
+        self._refresh_shortcuts()
+        self._after_reset()
         self._on_model_changed()
-        self._update_actions()
 
     # -- construction ------------------------------------------------------------------------
-    def _initial_mode(self) -> Mode:
-        for candidate in (self._state.get("mode"), self.settings.default_mode):
-            try:
-                return Mode(candidate)
-            except ValueError:
-                continue
-        return Mode.CLEAN
+    def _initial_view(self) -> str:
+        saved = self._state.get("view")
+        return saved if saved in VIEWS else VIEW_FILES
 
     def _build_central(self) -> None:
         self.central = CentralArea(self)
@@ -132,21 +157,36 @@ class MainWindow(QMainWindow):
         font.setPointSize(font.pointSize() + 8)
         title.setFont(font)
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        subtitle = QLabel("or use Add Files… / Add Folder…")
+        subtitle = QLabel("or use Add Files… / Add Folder…, or Verify your shortcuts")
         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         subtitle.setEnabled(False)
         box.addWidget(title)
         box.addWidget(subtitle)
         box.addStretch(1)
         self.empty_state = empty
-        self.table = ItemTableView()
-        self.table.setModel(self.proxy)
-        self.table.setSortingEnabled(True)
-        self.table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        self.tree = ItemTreeView()
+        self.tree.setModel(self.proxy)
+        self.tree.setItemDelegateForColumn(self.model.column_of(COL_CONTENT),
+                                           ContentTypeDelegate(self.tree))
+        self.folder_view = ItemTreeView(nested=False)
+        self.folder_view.setModel(self.folder_proxy)
+        self.views = QStackedWidget()
+        self.views.addWidget(self.tree)
+        self.views.addWidget(self.folder_view)
         self.central.addWidget(self.empty_state)
-        self.central.addWidget(self.table)
-        self.setCentralWidget(self.central)
-        self._configure_header()
+        self.central.addWidget(self.views)
+
+        self.shortcuts = ShortcutsPanel()
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.addWidget(self.shortcuts)
+        self.splitter.addWidget(self.central)
+        self.splitter.setCollapsible(0, True)
+        self.splitter.setCollapsible(1, False)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([_SIDEBAR_WIDTH, 950])
+        self.setCentralWidget(self.splitter)
+        self._configure_headers()
 
     def _action(self, text: str, slot, shortcut: str | list[str] | None = None, *,
                 role: QAction.MenuRole | None = None) -> QAction:
@@ -162,42 +202,44 @@ class MainWindow(QMainWindow):
     def _build_actions(self) -> None:
         self.act_add_files = self._action("Add Files…", self.add_files_dialog, "Ctrl+O")
         self.act_add_folder = self._action("Add Folder…", self.add_folder_dialog, "Ctrl+Shift+O")
-        self.act_reanalyze = self._action("Re-analyze", self.reanalyze, "Ctrl+R")
+        self.act_verify = self._action("Verify Shortcuts", self.verify, "Ctrl+R")
+        self.act_apply = self._action("Apply", self.apply, ["Ctrl+Return", "Ctrl+Enter"])
+        self.act_reanalyze = self._action("Re-analyze", self.reanalyze)
         self.act_close = self._action("Close", self.close, "Ctrl+W")
         self.act_about = self._action("About CleanName", self._about, role=QAction.MenuRole.AboutRole)
         self.act_quit = self._action("Quit CleanName", self._quit, "Ctrl+Q", role=QAction.MenuRole.QuitRole)
 
-        self.mode_group = QActionGroup(self)
-        self.mode_group.setExclusive(True)
-        self.mode_actions: dict[Mode, QAction] = {}
-        for number, mode in enumerate(MODES, start=1):
-            action = QAction(MODE_LABELS[mode], self)
+        self.view_group = QActionGroup(self)
+        self.view_group.setExclusive(True)
+        self.view_actions: dict[str, QAction] = {}
+        for number, view in enumerate(VIEWS, start=1):
+            action = QAction(_VIEW_LABELS[view], self)
             action.setCheckable(True)
             action.setShortcut(f"Ctrl+{number}")
-            action.triggered.connect(lambda _c=False, m=mode: self.set_mode(m))
-            self.mode_group.addAction(action)
-            self.mode_actions[mode] = action
+            action.triggered.connect(lambda _c=False, v=view: self.set_view(v))
+            self.view_group.addAction(action)
+            self.view_actions[view] = action
 
+        self.act_undo = self._action("Undo Last Apply", self.undo_last, "Ctrl+Z")
         self.act_edit = self._action("Edit Name", self.edit_name, "F2")
         self.act_reset = self._action("Reset Name", self.reset_names)
-        self.act_toggle = self._action("Include/Exclude", self.toggle_included)
         self.act_remove = self._action("Remove from List", self.remove_selected,
                                        ["Backspace", "Delete"])
-        for action in (self.act_edit, self.act_remove):
+        for action in (self.act_undo, self.act_edit, self.act_remove):
             action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-            self.table.addAction(action)
-        self.act_copy_original = self._action("Copy Original Name", lambda: self._copy(
-            lambda i: i.source.name))
-        self.act_copy_new = self._action("Copy New Name", lambda: self._copy(
-            lambda i: i.final_name), "Ctrl+C")
-        self.act_copy_source = self._action("Copy Source Path", lambda: self._copy(
-            lambda i: str(i.source)), "Ctrl+Alt+C")
-        self.act_copy_dest = self._action("Copy Destination Path", lambda: self._copy(
-            lambda i: str(destination_path(i, self.session.mode))))
+            self.tree.addAction(action)
+            self.folder_view.addAction(action)
+        self.act_copy_original = self._action("Copy Original Name", lambda: self._copy(0))
+        self.act_copy_new = self._action("Copy New Name", lambda: self._copy(1), "Ctrl+C")
+        self.act_copy_source = self._action("Copy Source Path", lambda: self._copy(2), "Ctrl+Alt+C")
+        self.act_copy_dest = self._action("Copy Destination Path", lambda: self._copy(3))
         self.act_reveal = self._action("Reveal in Finder", self.reveal_in_finder)
         self.act_reanalyze_selected = self._action("Re-analyze Selected", self.reanalyze_selected)
         self.act_find = self._action("Find", lambda: (self.search.setFocus(), self.search.selectAll()),
                                      "Ctrl+F")
+        self.act_shortcuts = self._action("Show Shortcuts", self.toggle_shortcuts, "Ctrl+Alt+S")
+        self.act_shortcuts.setCheckable(True)
+        self.act_shortcuts.setChecked(True)
 
     def _build_toolbar(self) -> None:
         bar = QToolBar("Main", self)
@@ -205,15 +247,15 @@ class MainWindow(QMainWindow):
         bar.setFloatable(False)
         self.addToolBar(bar)
         self.toolbar = bar
-        self.segmented = SegmentedControl([MODE_LABELS[m] for m in MODES])
-        for button, mode in zip(self.segmented.buttons, MODES, strict=True):
-            button.setToolTip(f"{MODE_LABELS[mode]} ({self.mode_actions[mode].shortcut().toString()})")
-        self.segmented.selected.connect(lambda i: self.mode_actions[MODES[i]].trigger())
+        self.segmented = SegmentedControl([_VIEW_LABELS[v] for v in VIEWS])
+        for button, view in zip(self.segmented.buttons, VIEWS, strict=True):
+            button.setToolTip(f"{_VIEW_LABELS[view]} ({self.view_actions[view].shortcut().toString()})")
+        self.segmented.selected.connect(lambda i: self.view_actions[VIEWS[i]].trigger())
         bar.addWidget(self.segmented)
         bar.addSeparator()
         bar.addAction(self.act_add_files)
         bar.addAction(self.act_add_folder)
-        bar.addAction(self.act_reanalyze)
+        bar.addAction(self.act_verify)
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         bar.addWidget(spacer)
@@ -234,6 +276,11 @@ class MainWindow(QMainWindow):
         self.search.setClearButtonEnabled(True)
         self.search.setMaximumWidth(220)
         bar.addWidget(self.search)
+        self.apply_button = QPushButton("Apply (0)")
+        self.apply_button.setToolTip("Rename everything now (⌘↩)")
+        self.apply_button.setDefault(True)
+        self.apply_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        bar.addWidget(self.apply_button)
 
     def _build_menus(self) -> None:
         bar = self.menuBar()
@@ -244,8 +291,14 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.act_add_files)
         file_menu.addAction(self.act_add_folder)
         file_menu.addSeparator()
+        file_menu.addAction(self.act_verify)
+        file_menu.addAction(self.act_reanalyze)
+        file_menu.addAction(self.act_apply)
+        file_menu.addSeparator()
         file_menu.addAction(self.act_close)
         edit_menu = bar.addMenu("Edit")
+        edit_menu.addAction(self.act_undo)
+        edit_menu.addSeparator()
         for action in self._edit_actions():
             if action is None:
                 edit_menu.addSeparator()
@@ -254,17 +307,19 @@ class MainWindow(QMainWindow):
         edit_menu.addSeparator()
         edit_menu.addAction(self.act_find)
         view_menu = bar.addMenu("View")
-        for mode in MODES:
-            view_menu.addAction(self.mode_actions[mode])
+        for view in VIEWS:
+            view_menu.addAction(self.view_actions[view])
         view_menu.addSeparator()
+        view_menu.addAction(self.act_shortcuts)
         self.view_menu = view_menu
         self._filter_actions: dict[QComboBox, list[QAction]] = {}
+        view_menu.addSeparator()
         filter_menu = view_menu.addMenu("Filter")
         self._add_filter_submenu(filter_menu, "Type", TYPE_FILTERS, self.type_combo)
         self._add_filter_submenu(filter_menu, "Status", STATUS_FILTERS, self.status_combo)
 
     def _edit_actions(self) -> list[QAction | None]:
-        return [self.act_edit, self.act_reset, self.act_toggle, self.act_remove, None,
+        return [self.act_edit, self.act_reset, self.act_remove, None,
                 self.act_copy_original, self.act_copy_new, self.act_copy_source,
                 self.act_copy_dest, None, self.act_reveal, self.act_reanalyze_selected]
 
@@ -296,7 +351,7 @@ class MainWindow(QMainWindow):
         self.act_details = self.dock.toggleViewAction()
         self.act_details.setText("Show Details")
         self.act_details.setShortcut("Ctrl+I")
-        self.view_menu.insertAction(self.view_menu.actions()[-1], self.act_details)
+        self.view_menu.insertAction(self.view_menu.actions()[-2], self.act_details)
 
     def _build_status_bar(self) -> None:
         bar = self.statusBar()
@@ -314,36 +369,49 @@ class MainWindow(QMainWindow):
 
     def _start_worker(self) -> None:
         self._thread = QThread(self)
-        self._thread.setObjectName("cleanname-analysis")
+        self._thread.setObjectName("cleanname-worker")
         self.worker = AnalysisWorker(self.session)
         self.worker.moveToThread(self._thread)
         self.worker.progress.connect(self._on_progress)
         self.worker.scan_finished.connect(self._on_scan_finished)
+        self.worker.verify_finished.connect(self._on_verify_finished)
+        self.worker.apply_finished.connect(self._on_apply_finished)
+        self.worker.undo_finished.connect(self._on_undo_finished)
         self.worker.finished.connect(self._on_finished)
         self.worker.failed.connect(self._on_failed)
         self._thread.start()
 
     def _wire(self) -> None:
         self.search.textChanged.connect(self.proxy.set_text_filter)
+        self.search.textChanged.connect(self.folder_proxy.set_text_filter)
         self.type_combo.currentIndexChanged.connect(
             lambda _i: self.proxy.set_type_filter(self.type_combo.currentData()))
         self.status_combo.currentIndexChanged.connect(
             lambda _i: self.proxy.set_status_filter(self.status_combo.currentData()))
         self.cancel_button.clicked.connect(self.worker.cancel)
-        self.table.edit_requested.connect(self.edit_name)
-        self.table.toggle_requested.connect(self.toggle_included)
-        self.table.customContextMenuRequested.connect(self._context_menu)
-        selection = self.table.selectionModel()
-        selection.selectionChanged.connect(lambda *_: self._on_selection_changed())
-        selection.currentChanged.connect(lambda *_: self._on_selection_changed())
-        self.proxy.modelReset.connect(self._configure_header)
-        for signal in (self.model.dataChanged, self.model.modelReset, self.proxy.rowsInserted,
-                       self.proxy.rowsRemoved):
-            signal.connect(lambda *_: self._on_model_changed())
+        self.apply_button.clicked.connect(self.apply)
+        for view in (self.tree, self.folder_view):
+            view.edit_requested.connect(self.edit_name)
+            view.customContextMenuRequested.connect(lambda pos, v=view: self._context_menu(v, pos))
+            selection = view.selectionModel()
+            selection.selectionChanged.connect(lambda *_: self._on_selection_changed())
+            selection.currentChanged.connect(lambda *_: self._on_selection_changed())
+            view.header().sectionResized.connect(
+                lambda col, old, new, v=view: self._on_section_resized(v, col, old, new))
+        self.proxy.modelAboutToBeReset.connect(self._remember_expanded)
+        self.proxy.modelReset.connect(self._after_reset)
+        self.folder_proxy.modelReset.connect(self._configure_headers)
+        self.tree.expanded.connect(lambda idx: self._track_expansion(idx, True))
+        self.tree.collapsed.connect(lambda idx: self._track_expansion(idx, False))
+        self.model.edited.connect(self._on_files_edited)
+        self.folder_model.edited.connect(self._on_folders_edited)
         self.dock.visibilityChanged.connect(lambda _v: self._refresh_details())
-        self.details.linked_include_toggled.connect(self._on_linked_toggled)
-        header = self.table.horizontalHeader()
-        header.sectionResized.connect(self._on_section_resized)
+        self.splitter.splitterMoved.connect(lambda *_: self._sync_sidebar_action())
+        self.shortcuts.add_requested.connect(self.add_shortcut_dialog)
+        self.shortcuts.remove_requested.connect(self.remove_shortcuts)
+        self.shortcuts.verify_requested.connect(lambda paths: self.verify(paths or None))
+        self.shortcuts.folders_dropped.connect(self.add_shortcuts)
+        self.shortcuts.list.itemSelectionChanged.connect(self._update_actions)
 
     # -- state -------------------------------------------------------------------------------
     def _restore_state(self) -> None:
@@ -351,13 +419,20 @@ class MainWindow(QMainWindow):
         if isinstance(geometry, str):
             self.restoreGeometry(QByteArray.fromBase64(geometry.encode("ascii")))
         self.dock.setVisible(bool(self._state.get("details_visible", False)))
+        sizes = self._state.get("splitter")
+        if isinstance(sizes, list) and len(sizes) == 2 and all(isinstance(s, int) for s in sizes):
+            self.splitter.setSizes(sizes)
+        self.shortcuts.setVisible(bool(self._state.get("shortcuts_visible", True)))
+        self.act_shortcuts.setChecked(self.shortcuts.isVisibleTo(self))
 
     def _save_state(self) -> None:
         self._state.update({
             "geometry": bytes(self.saveGeometry().toBase64()).decode("ascii"),
             "columns": dict(self._col_widths),
             "details_visible": self.dock.isVisibleTo(self),
-            "mode": self.session.mode.value,
+            "view": self._view,
+            "splitter": [int(s) for s in self.splitter.sizes()],
+            "shortcuts_visible": self.shortcuts.isVisibleTo(self),
         })
         save_ui_state(self._state, self._state_path)
 
@@ -372,40 +447,104 @@ class MainWindow(QMainWindow):
         folder = path if path.is_dir() else path.parent
         self._state["last_dir"] = str(folder)
 
-    # -- header ------------------------------------------------------------------------------
-    def _configure_header(self) -> None:
-        header = self.table.horizontalHeader()
+    # -- headers -----------------------------------------------------------------------------
+    def _configure_headers(self) -> None:
         self._configuring_header = True
         try:
-            for col, key in enumerate(self.model.columns()):
-                if key in (COL_ORIGINAL, COL_TRANSFORMED):
-                    header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
-                elif key == COL_INCLUDE:
-                    header.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
-                    header.resizeSection(col, 30)
-                else:
-                    header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
-                    header.resizeSection(col, self._col_widths.get(key, _DEFAULT_WIDTHS.get(key, 100)))
+            for view, columns in ((self.tree, self.model.columns()),
+                                  (self.folder_view, self.folder_model.columns())):
+                header = view.header()
+                for col, key in enumerate(columns):
+                    if key in _STRETCHED:
+                        header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
+                    else:
+                        header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+                        header.resizeSection(col, self._col_widths.get(key, _DEFAULT_WIDTHS.get(key, 100)))
         finally:
             self._configuring_header = False
 
-    def _on_section_resized(self, col: int, _old: int, new: int) -> None:
-        if self._configuring_header or col >= len(self.model.columns()):
+    def _on_section_resized(self, view: ItemTreeView, col: int, _old: int, new: int) -> None:
+        if self._configuring_header or view is not self.tree or col >= len(self.model.columns()):
             return
         key = self.model.column_key(col)
-        if key not in (COL_INCLUDE, COL_ORIGINAL, COL_TRANSFORMED):
+        if key not in _STRETCHED:
             self._col_widths[key] = new
 
+    # -- expansion of the files tree -----------------------------------------------------------
+    def _top_level_items(self) -> list[tuple[QModelIndex, MediaItem]]:
+        out = []
+        for row in range(self.proxy.rowCount()):
+            index = self.proxy.index(row, 0)
+            item = self.model.node_item(self.proxy.mapToSource(index))
+            if item is not None:
+                out.append((index, item))
+        return out
+
+    def _track_expansion(self, index: QModelIndex, expanded: bool) -> None:
+        if self._restoring or index.parent().isValid():
+            return
+        item = self.model.node_item(self.proxy.mapToSource(index))
+        if item is not None:
+            (self._expanded.add if expanded else self._expanded.discard)(item.id)
+
+    def _remember_expanded(self) -> None:
+        for index, item in self._top_level_items():
+            (self._expanded.add if self.tree.isExpanded(index) else self._expanded.discard)(item.id)
+
+    def _after_reset(self) -> None:
+        """Re-expand what was open, and open the groups that need a look (once per group)."""
+        self._configure_headers()
+        for item in self.model.problem_roots():
+            if item.id not in self._auto_seen:
+                self._auto_seen.add(item.id)
+                self._expanded.add(item.id)
+        self._restoring = True
+        try:
+            for index, item in self._top_level_items():
+                if item.id in self._expanded and self.proxy.hasChildren(index):
+                    self.tree.expand(index)
+        finally:
+            self._restoring = False
+
     # -- selection helpers -------------------------------------------------------------------
+    @property
+    def active_view(self) -> ItemTreeView:
+        return self.tree if self._view == VIEW_FILES else self.folder_view
+
     def selected_items(self) -> list[MediaItem]:
-        rows = self.table.selectionModel().selectedRows()
-        return [self.model.item_at(self.proxy.mapToSource(i).row())
-                for i in sorted(rows, key=lambda i: i.row())]
+        """Items of the selected rows (folders view: the real folders only)."""
+        view = self.active_view
+        rows = sorted(view.selectionModel().selectedRows(0), key=lambda i: (i.parent().row(), i.row()))
+        items: list[MediaItem] = []
+        for index in rows:
+            if view is self.tree:
+                item = self.model.node_item(self.proxy.mapToSource(index))
+            else:
+                item = self.folder_model.row_at(self.folder_proxy.mapToSource(index).row()).item
+            if item is not None:
+                items.append(item)
+        return items
+
+    def _selected_rows(self) -> list[tuple[Path, str, str, Path]]:
+        """(source, original name, transformed name, destination) of the selected rows."""
+        view = self.active_view
+        out = []
+        for index in view.selectionModel().selectedRows(0):
+            if view is self.tree:
+                item = self.model.node_item(self.proxy.mapToSource(index))
+                if item is not None:
+                    out.append((item.source, item.source.name, item.final_name, target_path_of(item)))
+            else:
+                row = self.folder_model.row_at(self.folder_proxy.mapToSource(index).row())
+                name = self.folder_model.transformed_text(row)
+                out.append((row.path, "" if row.virtual else row.path.name, name,
+                            row.target or row.path))
+        return out
 
     def _current_item(self) -> MediaItem | None:
-        index = self.table.currentIndex()
-        if index.isValid():
-            return self.model.item_at(self.proxy.mapToSource(index).row())
+        index = self.active_view.currentIndex()
+        if index.isValid() and self._view == VIEW_FILES:
+            return self.model.node_item(self.proxy.mapToSource(index))
         selected = self.selected_items()
         return selected[0] if selected else None
 
@@ -417,20 +556,27 @@ class MainWindow(QMainWindow):
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
         self.model.set_editable(not busy)
+        self.folder_model.set_editable(not busy)
         for widget in (self.progress_label, self.progress_bar, self.cancel_button):
             widget.setVisible(busy)
-        self.segmented.setEnabled(not busy)
+        self.shortcuts.set_enabled_actions(not busy)
         self._update_actions()
 
     def _update_actions(self) -> None:
         busy = self._busy
-        selected = bool(self.table.selectionModel().selectedRows()) if hasattr(self, "table") else False
-        for action in (self.act_add_files, self.act_add_folder, *self.mode_actions.values()):
+        selected = bool(self.active_view.selectionModel().selectedRows()) if hasattr(self, "tree") else False
+        pending = self.session.pending_count
+        self.apply_button.setText(f"Apply ({pending})")
+        can_apply = not busy and pending > 0
+        self.apply_button.setEnabled(can_apply)
+        self.act_apply.setEnabled(can_apply)
+        for action in (self.act_add_files, self.act_add_folder, self.act_undo):
             action.setEnabled(not busy)
+        self.act_verify.setEnabled(not busy and bool(self.session.bookmarks))
         self.act_reanalyze.setEnabled(not busy and bool(self.session.items))
-        for action in (self.act_edit, self.act_reset, self.act_toggle, self.act_remove,
-                       self.act_reanalyze_selected):
+        for action in (self.act_edit, self.act_reset, self.act_reanalyze_selected):
             action.setEnabled(not busy and selected)
+        self.act_remove.setEnabled(not busy and selected and self._view == VIEW_FILES)
         for action in (self.act_copy_original, self.act_copy_new, self.act_copy_source,
                        self.act_copy_dest, self.act_reveal):
             action.setEnabled(selected)
@@ -441,12 +587,20 @@ class MainWindow(QMainWindow):
 
     def _on_model_changed(self) -> None:
         self.central.setCurrentIndex(1 if self.session.items else 0)
-        c = self.session.counts()
+        c = self.model.counts()
         self.counts_label.setText(
             f"{c['total']} items · {c['ready']} ready · {c['review']} need review "
             f"· {c['error']} errors · {c['unchanged']} unchanged · {c['excluded']} excluded")
         self._update_actions()
         self._refresh_details()
+
+    def _on_files_edited(self) -> None:
+        self.folder_model.reset()
+        self._on_model_changed()
+
+    def _on_folders_edited(self) -> None:
+        self.model.refresh_all()
+        self._on_model_changed()
 
     def _refresh_details(self) -> None:
         if not hasattr(self, "dock") or not self.dock.isVisibleTo(self):
@@ -455,24 +609,79 @@ class MainWindow(QMainWindow):
         item = self._current_item() if selected else None
         self.details.show_item(item, self.session.linked(item) if item else [], len(selected))
 
-    # -- modes -------------------------------------------------------------------------------
-    def _sync_mode_widgets(self) -> None:
-        mode = self.session.mode
-        self.mode_actions[mode].setChecked(True)
-        self.segmented.set_current(MODES.index(mode))
+    # -- views -------------------------------------------------------------------------------
+    def _sync_view_widgets(self) -> None:
+        index = VIEWS.index(self._view)
+        self.view_actions[self._view].setChecked(True)
+        self.segmented.set_current(index)
+        self.views.setCurrentIndex(index)
 
-    def set_mode(self, mode: Mode) -> None:
-        """Switch mode, update the session and re-run the analysis."""
-        if self._busy or mode is self.session.mode:
-            self._sync_mode_widgets()
+    def set_view(self, view: str) -> None:
+        """Switch between the files tree and the folders list."""
+        if view not in VIEWS:
             return
-        self.session.set_mode(mode)
-        self._sync_mode_widgets()
-        self.proxy.sort(-1)
-        self.table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
-        self.model.reset()
-        self._state["mode"] = mode.value
-        self.reanalyze()
+        self._view = view
+        self._state["view"] = view
+        self._sync_view_widgets()
+        self._on_selection_changed()
+
+    # -- shortcuts (bookmarks) ---------------------------------------------------------------
+    def _refresh_shortcuts(self) -> None:
+        paths = self.session.bookmarks
+        self.shortcuts.set_bookmarks(paths, {p: n for p, n in self._badges.items() if n > 0})
+        self._update_actions()
+
+    def toggle_shortcuts(self) -> None:
+        self.shortcuts.setVisible(not self.shortcuts.isVisibleTo(self))
+        self._sync_sidebar_action()
+
+    def _sync_sidebar_action(self) -> None:
+        visible = self.shortcuts.isVisibleTo(self)
+        if visible and self.isVisible():
+            visible = self.splitter.sizes()[0] > 0  # dragged shut counts as hidden
+        self.act_shortcuts.setChecked(visible)
+
+    def add_shortcut_dialog(self) -> None:
+        name = QFileDialog.getExistingDirectory(self, "Add Shortcut", self._last_dir())
+        if name:
+            self._remember_dir(Path(name))
+            self.add_shortcuts([Path(name)])
+
+    def add_shortcuts(self, folders: list[Path]) -> None:
+        """Save folders as shortcuts (persisted in the settings)."""
+        for folder in folders:
+            if Path(folder).is_dir():
+                self.session.add_bookmark(folder)
+        self._refresh_shortcuts()
+
+    def remove_shortcuts(self, paths: list[str]) -> None:
+        for path in paths:
+            self.session.remove_bookmark(path)
+            self._badges.pop(path, None)
+        self._refresh_shortcuts()
+
+    def verify(self, bookmarks: list[str] | None = None) -> None:
+        """Scan the given shortcuts (the selected ones, else all) and list what must be renamed."""
+        if self._busy or not self.session.bookmarks:
+            return
+        if bookmarks is None:
+            bookmarks = self.shortcuts.selected_paths() or None
+        self._verify_targets = list(bookmarks if bookmarks is not None else self.session.bookmarks)
+        self._pending_message = ""
+        self._begin_task("Verifying")
+        self.worker.verify(bookmarks)
+
+    @Slot(object)
+    def _on_verify_finished(self, result: VerifyResult) -> None:
+        for path in self._verify_targets:
+            self._badges[path] = result.to_rename.get(path, 0)
+        to_rename = sum(result.to_rename.values())
+        text = (f"Verified {_plural(result.folders, 'folder')}: {to_rename} to rename, "
+                f"{result.compliant} already compliant")
+        if result.skipped:
+            text += f" · {len(result.skipped)} skipped"
+        self._pending_message = text
+        self._refresh_shortcuts()
 
     # -- adding / analysing ------------------------------------------------------------------
     def add_files_dialog(self) -> None:
@@ -536,6 +745,11 @@ class MainWindow(QMainWindow):
     def _show_error(self, text: str) -> None:
         QMessageBox.critical(self, "CleanName", text)
 
+    def _show_problems(self, title: str, text: str, details: str) -> None:
+        box = QMessageBox(QMessageBox.Icon.Warning, title, text, QMessageBox.StandardButton.Ok, self)
+        box.setDetailedText(details)
+        box.exec()
+
     @Slot(object)
     def _on_scan_finished(self, result: ScanResult) -> None:
         notes = []
@@ -543,91 +757,147 @@ class MainWindow(QMainWindow):
             notes.append(f"{len(result.duplicates)} already in the list")
         if result.skipped:
             notes.append(f"{len(result.skipped)} skipped")
-        self._pending_message = ", ".join(notes)
-        if not needs_confirmation(result, self._allow_exceed):
-            return
+        text = ", ".join(notes)
+        self._pending_message = text[:1].upper() + text[1:] + "." if text else ""
         if result.limit_exceeded and not self._allow_exceed:
             limit = self.settings.scan.max_items
             if self._ask("Large folder", f"This folder contains more than {limit} items. Continue?"):
                 self._rescan_paths = list(self._current_paths)
-            self.worker.proceed(False)
+
+    # -- apply / undo ------------------------------------------------------------------------
+    def apply(self) -> None:
+        """Rename everything that is pending, without any preview."""
+        if self._busy or self.session.pending_count == 0:
             return
-        text = "\n\n".join(result.warnings) + "\n\nContinue?"
-        self.worker.proceed(self._ask("Library folder", text))
+        self._executing = True
+        self._begin_task("Renaming")
+        self.worker.apply(self.history)
+
+    def undo_last(self) -> None:
+        """Undo the last Apply after a confirmation."""
+        if self._busy or self.active_view.is_editing():
+            return
+        batch = self.session.last_apply_batch(self.history)
+        if batch is None:
+            self.statusBar().showMessage("Nothing to undo.", 6000)
+            return
+        count = batch.counts.get("done", 0)
+        if not self._ask("Undo Last Apply", f"Undo the last Apply ({_plural(count, 'operation')})?"):
+            return
+        self._executing = True
+        self._begin_task("Undoing")
+        self.worker.undo(self.history)
+
+    @staticmethod
+    def _problem_lines(report: ExecutionReport) -> list[str]:
+        lines = []
+        for r in report.results:
+            if r.state in (OpState.FAILED, OpState.SKIPPED):
+                lines.append(f"{r.state.value.upper()}: {r.source}\n    -> {r.target}\n    {r.message}")
+        return lines
+
+    @Slot(object)
+    def _on_apply_finished(self, report: ExecutionReport) -> None:
+        self._pending_report = ("apply", report)
+
+    @Slot(object)
+    def _on_undo_finished(self, report: ExecutionReport | None) -> None:
+        self._pending_report = ("undo", report)
+
+    def _present_report(self) -> None:
+        kind, report = self._pending_report or ("", None)
+        self._pending_report = None
+        if not kind:
+            return
+        if report is None:
+            self.statusBar().showMessage("Nothing to undo.", 6000)
+            return
+        summary = report.summary()
+        done = summary["done"]
+        if kind == "apply":
+            text = f"Renamed {_plural(done, 'item')} · Undo ⌘Z"
+            if report.cancelled:
+                text = "Cancelled · " + text
+        else:
+            text = f"Undid {_plural(done, 'operation')}"
+        self.statusBar().showMessage(text)
+        problems = self._problem_lines(report)
+        if problems:
+            title = "Apply finished with issues" if kind == "apply" else "Undo finished with issues"
+            head = (f"{done} done, {summary['failed']} failed, {summary['skipped']} skipped.")
+            self._show_problems(title, head, "\n\n".join(problems))
 
     @Slot(bool)
     def _on_finished(self, cancelled: bool) -> None:
+        self._executing = False
         self._set_busy(False)
         self.model.reset()
+        self.folder_model.reset()
+        self._on_model_changed()
         if self._rescan_paths is not None:
             paths, self._rescan_paths = self._rescan_paths, None
             self.add_paths(paths, allow_exceed=True)
             return
-        if cancelled:
-            self.statusBar().showMessage("Analysis cancelled.", 6000)
+        if self._pending_report is not None:
+            self._present_report()
+        elif cancelled:
+            self.statusBar().showMessage("Cancelled.", 6000)
         elif self._pending_message:
-            self.statusBar().showMessage(self._pending_message.capitalize() + ".", 8000)
+            self.statusBar().showMessage(self._pending_message)
 
     @Slot(str)
     def _on_failed(self, message: str) -> None:
-        self._show_error(f"The analysis failed: {message}")
+        self._show_error(f"{message}")
 
     # -- editing actions ---------------------------------------------------------------------
     def edit_name(self) -> None:
         if self._busy:
             return
-        current = self._current_item()
-        if current is None:
+        view = self.active_view
+        index = view.currentIndex()
+        if not index.isValid():
             return
-        row = self.model.row_of(current)
-        index = self.proxy.mapFromSource(self.model.index(row, self.model.column_of(COL_TRANSFORMED)))
-        if index.isValid():
-            self.table.setCurrentIndex(index)
-            self.table.edit(index)
+        column = (self.model.column_of(COL_TRANSFORMED) if view is self.tree
+                  else self.folder_model.columns().index(COL_TRANSFORMED))
+        target = index.sibling(index.row(), column)
+        if target.isValid():
+            view.setCurrentIndex(target)
+            view.edit(target)
 
     def reset_names(self) -> None:
         if self._busy:
             return
+        model = self.model if self._view == VIEW_FILES else self.folder_model
         for item in self.selected_items():
             if item.user_name is not None:
-                self.model.set_user_name(item, None)
-
-    def toggle_included(self) -> None:
-        items = self.selected_items()
-        if self._busy or not items:
-            return
-        value = not all(i.included for i in items)
-        for item in items:
-            self.model.set_included(item, value)
+                model.set_user_name(item, None)
 
     def remove_selected(self) -> None:
         items = self.selected_items()
-        if self._busy or not items or self.table.state() == self.table.State.EditingState:
+        if self._busy or not items or self._view != VIEW_FILES or self.tree.is_editing():
             return
         self.model.remove_items(items)
 
-    def _copy(self, getter) -> None:
-        items = self.selected_items()
-        if items:
-            QGuiApplication.clipboard().setText("\n".join(getter(i) for i in items))
+    def _copy(self, field: int) -> None:
+        rows = self._selected_rows()
+        if rows:
+            values = {0: lambda r: r[1], 1: lambda r: r[2], 2: lambda r: str(r[0]),
+                      3: lambda r: str(r[3])}[field]
+            QGuiApplication.clipboard().setText("\n".join(values(r) for r in rows))
 
     def reveal_in_finder(self) -> None:
-        for item in self.selected_items():
-            subprocess.run(["open", "-R", str(item.source)], check=False)
+        for source, *_rest in self._selected_rows():
+            if source.exists():
+                subprocess.run(["open", "-R", str(source)], check=False)
 
-    def _on_linked_toggled(self, item_id: str, checked: bool) -> None:
-        sidecar = next((i for i in self.session.items if i.id == item_id), None)
-        if sidecar is not None and not self._busy:
-            self.model.set_included(sidecar, checked)
-
-    def _context_menu(self, pos: QPoint) -> None:
-        index = self.table.indexAt(pos)
-        if index.isValid() and not self.table.selectionModel().isSelected(index):
-            self.table.selectionModel().select(
+    def _context_menu(self, view: ItemTreeView, pos: QPoint) -> None:
+        index = view.indexAt(pos)
+        if index.isValid() and not view.selectionModel().isSelected(index):
+            view.selectionModel().select(
                 index, QItemSelectionModel.SelectionFlag.ClearAndSelect
                 | QItemSelectionModel.SelectionFlag.Rows)
-            self.table.setCurrentIndex(index)
-        if not self.selected_items():
+            view.setCurrentIndex(index)
+        if not view.selectionModel().selectedRows():
             return
         menu = QMenu(self)
         for action in self._edit_actions():
@@ -635,12 +905,12 @@ class MainWindow(QMainWindow):
                 menu.addSeparator()
             else:
                 menu.addAction(action)
-        menu.exec(self.table.viewport().mapToGlobal(pos))
+        menu.exec(view.viewport().mapToGlobal(pos))
 
     # -- misc --------------------------------------------------------------------------------
     def _about(self) -> None:
         QMessageBox.about(self, "About CleanName",
-                          f"CleanName {__version__}\nCleaning, renaming and Plex organisation of media files.")
+                          f"CleanName {__version__}\nIn-place Plex organisation of media files.")
 
     def _quit(self) -> None:
         QApplication.closeAllWindows()
@@ -679,12 +949,15 @@ class MainWindow(QMainWindow):
     def shutdown(self) -> None:
         """Cancel running work and stop the worker thread (idempotent)."""
         self.worker.cancel()
-        self.worker.proceed(False)
         self._thread.quit()
         if not self._thread.wait(10000):
-            log.warning("analysis thread did not stop in time")
+            log.warning("worker thread did not stop in time")
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self._executing:
+            self.statusBar().showMessage("Renaming in progress: please wait.", 4000)
+            event.ignore()
+            return
         if not self._closed:
             self._closed = True
             self._save_state()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 import unicodedata
 from collections.abc import Callable, Iterable
@@ -12,7 +13,7 @@ from pathlib import Path
 from cleanname.core.analysis import AnalysisContext, analyze_items, make_context, refresh_item_proposal
 from cleanname.core.config import Settings, save_settings
 from cleanname.core.executor import ExecutionReport, execute
-from cleanname.core.history import KIND_APPLY, KIND_UNDO, HistoryStore
+from cleanname.core.history import KIND_APPLY, KIND_UNDO, BatchSummary, HistoryStore
 from cleanname.core.inplace import CONTENT_TYPES, IGNORE, analyze_plex
 from cleanname.core.models import (
     ItemStatus,
@@ -24,6 +25,7 @@ from cleanname.core.models import (
     OpState,
 )
 from cleanname.core.normalize import sanitize_component
+from cleanname.core.plex import build_sidecar_target
 from cleanname.core.planner import build_plan, protected_dirs_for
 from cleanname.core.rename_rules import Rule
 from cleanname.core.scanner import ScanResult, scan
@@ -43,6 +45,8 @@ class VerifyResult:
     compliant: int = 0  # groups already in Plex form
     skipped: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    folders: int = 0  # bookmarks actually scanned
+    to_rename: dict[str, int] = field(default_factory=dict)  # bookmark -> groups newly listed
 
 
 @dataclass(slots=True)
@@ -128,8 +132,11 @@ class Session:
         self._previous_status.clear()
         self._conflicts.clear()
         if self.mode is Mode.PLEX:
-            return analyze_plex(self.items, self.settings, self._context().parser,
-                                cancel=cancel, progress=progress)
+            if not analyze_plex(self.items, self.settings, self._context().parser,
+                                cancel=cancel, progress=progress):
+                return False
+            self._apply_manual_names(self.items)
+            return True
         if not analyze_items(self.items, self._context(), cancel=cancel, progress=progress):
             return False
         self._reapply_overrides(self.items)
@@ -147,6 +154,9 @@ class Session:
         for item_id in doomed:
             self.inclusion_overrides.pop(item_id, None)
             self._previous_status.pop(item_id, None)
+        if self.mode is Mode.PLEX:  # folders of groups that left the list have nothing to do any more
+            live = {i.group_id for i in self.items if not i.is_dir}
+            self.items = [i for i in self.items if not (i.is_dir and i.group_id and i.group_id not in live)]
         for item in self.items:
             item.linked_ids = [s for s in item.linked_ids if s not in doomed]
             if item.parent_id in doomed:
@@ -202,6 +212,8 @@ class Session:
         item = next((i for i in self.items if i.id == item_id), None)
         if item is None:
             return []
+        if self.mode is Mode.PLEX:
+            return self._set_user_name_plex(item, name)
         clean = (name or "").strip()
         if clean:
             clean = sanitize_component(clean, portable=self.settings.clean.portable_names,
@@ -307,7 +319,7 @@ class Session:
 
     def add_paths(
         self, paths: Iterable[str | Path], *, cancel: threading.Event | None = None,
-        progress: Callable[[int], None] | None = None,
+        progress: Callable[[int], None] | None = None, allow_exceed_limit: bool = False,
     ) -> ScanResult:
         """Scan dropped files/folders (scope = their parent) and add them; analysis is up to the caller."""
         total = ScanResult()
@@ -315,7 +327,10 @@ class Session:
             path = Path(raw).expanduser().absolute()
             known = {i.source for i in self.items} | {i.source for i in total.items}
             result = scan([path], self.settings, Mode.PLEX, existing=known, cancel=cancel,
-                          progress=progress)
+                          progress=progress, allow_exceed_limit=allow_exceed_limit)
+            if result.limit_exceeded and not allow_exceed_limit:
+                total.limit_exceeded = True  # nothing is added: the caller asks, then retries
+                continue
             for item in result.items:
                 item.scope_root = path.parent
             total.items.extend(result.items)
@@ -339,6 +354,7 @@ class Session:
                 out.skipped.append(f"{folder}: not a folder")
                 continue
             result = scan([folder], self.settings, Mode.PLEX, cancel=cancel, folder_behavior="contents")
+            out.folders += 1
             out.warnings.extend(result.warnings)
             out.skipped.extend(f"{s.path} ({s.reason})" for s in result.skipped)
             for item in result.items:
@@ -353,11 +369,15 @@ class Session:
                 if not any(_changes(m) or m.status is ItemStatus.ERROR for m in members):
                     out.compliant += 1
                     continue
+                fresh = False
                 for m in members:
                     real = os.path.realpath(m.source)
                     if real not in known:
                         known.add(real)
                         out.added.append(m)
+                        fresh = True
+                if fresh:
+                    out.to_rename[str(folder)] = out.to_rename.get(str(folder), 0) + 1
         if out.added:
             self.add_items(out.added, [])
             if self.mode is Mode.PLEX:
@@ -374,9 +394,58 @@ class Session:
         before = {i.id: self._fingerprint(i) for i in self.items}
         item.content_override = value
         if self.mode is Mode.PLEX:
-            group = [i for i in self.items if item.group_id is not None and i.group_id == item.group_id]
-            analyze_plex(group or [item], self.settings, self._context().parser)
+            item.user_name = None  # the name follows the new type
+            self._reanalyze_group(item)
         return [i for i in self.items if self._fingerprint(i) != before[i.id]]
+
+    def _reanalyze_group(self, item: MediaItem) -> None:
+        group = [i for i in self.items if item.group_id is not None and i.group_id == item.group_id]
+        group = group or [item]
+        analyze_plex(group, self.settings, self._context().parser)
+        self._apply_manual_names(group)
+
+    def _set_user_name_plex(self, item: MediaItem, name: str | None) -> list[MediaItem]:
+        """PLEX mode: a manual name replaces the target name (a folder takes a path below its parent)."""
+        raw = (name or "").strip()
+        opts = {"portable": self.settings.clean.portable_names,
+                "colon_replacement": self.settings.clean.colon_replacement}
+        if item.is_dir:
+            parts = [sanitize_component(p, **opts) for p in re.split(r"[\\/]+", raw)
+                     if p.strip() not in ("", ".", "..")]
+            clean = "/".join(parts)
+        else:
+            clean = sanitize_component(raw, **opts) if raw else ""
+        before = {i.id: self._fingerprint(i) for i in self.items}
+        item.user_name = clean or None
+        self._reanalyze_group(item)
+        changed = [i for i in self.items if self._fingerprint(i) != before[i.id]]
+        for extra in (item, *self.linked(item)):
+            if extra not in changed:
+                changed.append(extra)
+        return changed
+
+    def _apply_manual_names(self, items: list[MediaItem]) -> None:
+        """Re-apply the user's names over the computed targets (videos and folders, then sidecars)."""
+        named = [i for i in items if i.user_name and i.status is not ItemStatus.EXCLUDED
+                 and i.content_override != IGNORE]
+        for item in sorted(named, key=lambda i: i.parent_id is not None):
+            if item.is_dir:
+                target = item.source.parent / item.user_name
+            else:
+                target = (item.target_path or item.source).parent / item.user_name
+            self._set_target(item, target)
+            if not item.is_dir:
+                for sidecar in self.linked(item):
+                    if not sidecar.user_name:
+                        self._set_target(sidecar, build_sidecar_target(target, sidecar))
+
+    @staticmethod
+    def _set_target(item: MediaItem, target: Path) -> None:
+        item.target_path = target
+        item.proposed_name = target.name
+        item.errors = []
+        item.included = True
+        item.status = ItemStatus.UNCHANGED if _nfc(str(target)) == _nfc(str(item.source)) else ItemStatus.READY
 
     # -- PLEX mode: plan, apply, undo --------------------------------------------------------
     def _clear_conflicts(self) -> None:
@@ -415,9 +484,14 @@ class Session:
         self.apply_report(report)
         return report
 
+    @staticmethod
+    def last_apply_batch(history: HistoryStore) -> BatchSummary | None:
+        """Most recent apply batch that is not undone yet."""
+        return next((b for b in history.list_batches() if b.kind == KIND_APPLY and not b.undone), None)
+
     def undo_last(self, history: HistoryStore) -> ExecutionReport | None:
         """Undo the most recent apply batch that is not undone yet; None when there is none."""
-        batch = next((b for b in history.list_batches() if b.kind == KIND_APPLY and not b.undone), None)
+        batch = self.last_apply_batch(history)
         if batch is None:
             return None
         plan = history.build_undo_plan(batch.id, self.settings)
@@ -458,6 +532,8 @@ class Session:
         nodes = {i.id: RowNode(i) for i in files}
 
         def is_extra(i: MediaItem) -> bool:
+            if i.media_type is MediaType.SAMPLE and i.content_override is None:
+                return True  # a sample belongs to its movie group, excluded or not
             return i.media_type is MediaType.EXTRA and i.content_override != IGNORE and (
                 i.status is not ItemStatus.EXCLUDED)
 

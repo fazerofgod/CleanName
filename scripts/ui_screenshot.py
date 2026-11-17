@@ -2,7 +2,7 @@
 
 Usage: ``QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/ui_screenshot.py``
 
-Output: ``build/screenshots/{clean,rename,organize,details}.png``. The window is built at
+Output: ``build/screenshots/{files,folders,shortcuts,after_apply}.png``. The window is built at
 1280x800 and rendered with ``QWidget.grab()``; the offscreen platform never maps a window, so
 nothing appears on screen. A temporary CLEANNAME_HOME and temporary library roots are used.
 """
@@ -25,19 +25,17 @@ TREE = [
     "downloads/The.Matrix.1999.1080p.BluRay.x264-GROUP/The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv",
     "downloads/The.Matrix.1999.1080p.BluRay.x264-GROUP/The.Matrix.1999.1080p.BluRay.x264-GROUP.nfo",
     "downloads/The.Matrix.1999.1080p.BluRay.x264-GROUP/Subs/English.srt",
+    "downloads/The.Matrix.1999.1080p.BluRay.x264-GROUP/Subs/French.srt",
     "downloads/The.Matrix.1999.1080p.BluRay.x264-GROUP/Sample/the.matrix.1999.sample.mkv",
     "downloads/The.Matrix.1999.1080p.BluRay.x264-GROUP/Featurettes/Visual.Effects.mkv",
+    "downloads/The.Matrix.1999.1080p.BluRay.x264-GROUP/Gag Reel.mkv",
     "downloads/Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.HEVC.TrueHD.7.1-GROUP.mkv",
     "downloads/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv",
     "downloads/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.fr.srt",
     "downloads/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.en.srt",
     "downloads/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E04.1080p.BluRay.x264-GROUP.mkv",
     "downloads/House.of.the.Dragon.S01E01.1080p.WEB-DL.DDP5.1.H.264-GROUP.mkv",
-    "downloads/[SubsPlease] Frieren - 01 (1080p) [ABCD1234].mkv",
-    "downloads/Film.Title.2023.1080p.BluRay.x265-GROUP.fr.srt",
-    "downloads/notes.txt",
-    "library/Movies/",
-    "library/TV Shows/Breaking Bad (2008)/",
+    "library/The Matrix (1999)/The Matrix (1999).mkv",
 ]
 
 
@@ -47,7 +45,7 @@ def _wait_idle(window, app, timeout: float = 60.0) -> None:
         app.processEvents()
         time.sleep(0.01)
         if time.monotonic() > deadline:
-            raise TimeoutError("analysis did not finish")
+            raise TimeoutError("task did not finish")
     for _ in range(5):
         app.processEvents()
 
@@ -66,54 +64,41 @@ def main() -> int:
     os.environ["CLEANNAME_HOME"] = str(work / "home")
     for rel in TREE:
         target = work / rel
-        if rel.endswith("/"):
-            target.mkdir(parents=True, exist_ok=True)
-        else:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.touch()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(rel.encode())
 
     from PySide6.QtWidgets import QApplication
 
     from cleanname.core.config import Settings
-    from cleanname.core.models import Mode
     from cleanname.ui.main_window import MainWindow
 
     app = QApplication.instance() or QApplication(["cleanname-shots"])
-    settings = Settings()
-    settings.roots.movies = str(work / "library/Movies")
-    settings.roots.tv = str(work / "library/TV Shows")
-    window = MainWindow(settings)
+    window = MainWindow(Settings(), state_path=work / "home" / "ui_state.json")
     window.resize(1280, 800)
+    window.splitter.setSizes([260, 1020])
 
     out = ROOT / "build" / "screenshots"
     out.mkdir(parents=True, exist_ok=True)
 
-    window.add_paths([work / "downloads"])
+    window.add_shortcuts([work / "downloads", work / "library"])
+    window.verify()
     _wait_idle(window, app)
-    _grab(window, app, out / "clean.png")
+    _grab(window, app, out / "shortcuts.png")
 
-    for mode, name in ((Mode.RENAME, "rename"), (Mode.ORGANIZE, "organize")):
-        window.set_mode(mode)
-        _wait_idle(window, app)
-        _grab(window, app, out / f"{name}.png")
+    matrix = next(i for i in window.model.top_level_items() if i.source.name.startswith("The.Matrix"))
+    window.tree.expand(window.proxy.mapFromSource(window.model.index_of(matrix)))
+    window.tree.setCurrentIndex(window.proxy.mapFromSource(window.model.index_of(matrix)))
+    _grab(window, app, out / "files.png")
 
-    window.set_mode(Mode.CLEAN)
+    window.set_view("folders")
+    _grab(window, app, out / "folders.png")
+
+    window.set_view("files")
+    window.apply()
     _wait_idle(window, app)
-    window.dock.setVisible(True)
-    for row in range(window.proxy.rowCount()):
-        item = window.proxy.index(row, 0).data(window_role())
-        if item.source.name.startswith("Breaking.Bad.S02E03"):
-            window.table.selectRow(row)
-            break
-    _grab(window, app, out / "details.png")
+    _grab(window, app, out / "after_apply.png")
     window.close()
     return 0
-
-
-def window_role():
-    from cleanname.ui.table_model import ItemRole
-
-    return ItemRole
 
 
 if __name__ == "__main__":

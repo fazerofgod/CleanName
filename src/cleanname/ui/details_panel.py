@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox,
     QFormLayout,
     QFrame,
     QLabel,
@@ -16,7 +15,7 @@ from PySide6.QtWidgets import (
 
 from cleanname.core.models import MediaItem
 from cleanname.ui import style
-from cleanname.ui.table_model import confidence_label, type_label
+from cleanname.ui.table_model import confidence_label, status_label, type_label
 
 _DASH = "—"
 
@@ -73,8 +72,6 @@ def _heading(text: str) -> QLabel:
 class DetailsPanel(QScrollArea):
     """Shows source path, analysed fields, extra info, linked files, warnings and traces."""
 
-    linked_include_toggled = Signal(str, bool)
-
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWidgetResizable(True)
@@ -104,11 +101,14 @@ class DetailsPanel(QScrollArea):
     def _fill(self, layout: QVBoxLayout, item: MediaItem, linked: list[MediaItem]) -> None:
         layout.addWidget(_heading("Source"))
         layout.addWidget(_selectable(str(item.source)))
+        layout.addWidget(_heading("Target"))
+        layout.addWidget(_selectable(str(item.target_path or item.source)))
         layout.addWidget(_heading("Analysis"))
         form = QFormLayout()
         form.setContentsMargins(0, 0, 0, 0)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         form.addRow("Type", _selectable(type_label(item)))
+        form.addRow("Status", _selectable(status_label(item.status)))
         for label, value in release_fields(item):
             form.addRow(label, _selectable(value))
         layout.addLayout(form)
@@ -123,12 +123,9 @@ class DetailsPanel(QScrollArea):
         if linked:
             layout.addWidget(_heading("Linked files"))
             for sidecar in linked:
-                box = QCheckBox(sidecar.source.name)
-                box.setChecked(sidecar.included)
-                box.setToolTip(str(sidecar.source))
-                box.toggled.connect(
-                    lambda checked, sid=sidecar.id: self.linked_include_toggled.emit(sid, checked))
-                layout.addWidget(box)
+                label = _selectable(f"{sidecar.source.name} → {sidecar.final_name}")
+                label.setToolTip(str(sidecar.source))
+                layout.addWidget(label)
         problems = [f"Error: {e}" for e in item.errors] + [f"Warning: {w}" for w in item.warnings]
         if problems:
             layout.addWidget(_heading("Warnings and errors"))

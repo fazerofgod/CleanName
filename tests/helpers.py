@@ -75,3 +75,39 @@ def run_pipeline(root: Path, mode, settings=None, rules=None, paths=None):
 def rel_ops(plan, root: Path) -> dict[str, str]:
     """Map relative source -> relative target of every operation."""
     return {str(o.source.relative_to(root)): str(o.target.relative_to(root)) for o in plan.operations}
+
+
+MATRIX = "The.Matrix.1999.1080p.BluRay.x264-GROUP"
+BB = "Breaking.Bad.S02.1080p.BluRay.x264-GROUP"
+
+#: in-place (PLEX) scenario: relative path -> size; every file gets distinct content
+PLEX_TREE: dict[str, int] = {
+    f"dl/{MATRIX}/{MATRIX}.mkv": 5000,
+    f"dl/{MATRIX}/{MATRIX}.nfo": 30,
+    f"dl/{MATRIX}/Subs/English.srt": 41,
+    f"dl/{MATRIX}/Sample/the.matrix.1999.sample.mkv": 77,
+    f"dl/{MATRIX}/Featurettes/Visual.Effects.mkv": 1200,
+    f"dl/{MATRIX}/Gag Reel.mkv": 333,
+    f"dl/{BB}/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv": 901,
+    f"dl/{BB}/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.fr.srt": 52,
+    f"dl/{BB}/Breaking.Bad.S02E04.1080p.BluRay.x264-GROUP.mkv": 902,
+    "dl/Dune.2021.2160p.BluRay-GRP.mkv": 4000,
+}
+
+
+def build_plex_tree(root: Path, tree: dict[str, int] | None = None) -> Path:
+    """Write ``tree`` under ``root`` with distinct contents; returns the ``dl`` folder."""
+    for rel, size in (tree or PLEX_TREE).items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((rel.encode() * (size // len(rel) + 1))[:size])
+    return root / "dl"
+
+
+def file_contents(root: Path) -> dict[str, bytes]:
+    """Map the path (relative to ``root``) of every file to its bytes."""
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def dir_names(root: Path) -> set[str]:
+    return {str(p.relative_to(root)) for p in root.rglob("*") if p.is_dir()}

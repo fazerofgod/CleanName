@@ -247,8 +247,9 @@ def test_tree_and_folder_rows(tmp_path: Path) -> None:
     roots = {n.item.source.name: n for n in session.tree()}
     matrix = roots[f"{MATRIX}.mkv"]
     kids = {c.item.source.name: c for c in matrix.children}
-    assert set(kids) == {f"{MATRIX}.nfo", "English.srt", "Visual.Effects.mkv", "Bloopers.mkv"}
-    assert "the.matrix.1999.sample.mkv" in roots  # sample: orphan row
+    assert set(kids) == {f"{MATRIX}.nfo", "English.srt", "Visual.Effects.mkv", "Bloopers.mkv",
+                         "the.matrix.1999.sample.mkv"}
+    assert "the.matrix.1999.sample.mkv" not in roots  # a sample is a child of its movie
     assert "notes.txt" not in roots  # not part of the list (no group)
     bb = [n for n in roots.values() if n.item.source.name.startswith("Breaking.Bad.S02E03")]
     assert [c.item.source.suffix for c in bb[0].children] == [".srt"]
@@ -356,3 +357,42 @@ def test_multi_part_movie_has_two_mains(tmp_path: Path) -> None:
     session = verified(tmp_path, dl)
     targets = {i.target_path.name for i in session.items if not i.is_dir and i.target_path}
     assert len(targets) == 2 and all(t.startswith("Big Movie (2001)") for t in targets)
+
+
+def test_manual_names_survive_reanalysis_and_drive_the_plan(tmp_path: Path) -> None:
+    dl = build(tmp_path / "root")
+    session = verified(tmp_path, dl)
+    main = item_of(session, dl / MATRIX / f"{MATRIX}.mkv")
+    session.set_user_name(main.id, "Neo Cut.mkv")
+    assert main.target_path == dl / MATRIX / "Neo Cut.mkv"
+    sub = item_of(session, dl / MATRIX / "Subs" / "English.srt")
+    assert sub.target_path is not None and sub.target_path.name == "Neo Cut.en.srt"
+    assert session.analyze()
+    assert main.target_path == dl / MATRIX / "Neo Cut.mkv"
+    session.set_user_name(main.id, None)
+    assert main.target_path.name == "The Matrix (1999).mkv"
+    folder = item_of(session, dl / BB)
+    session.set_user_name(folder.id, "Breaking Bad (2008)/Season 02")
+    assert folder.target_path == dl / "Breaking Bad (2008)" / "Season 02"
+    session.refresh_plan()
+    assert session.pending_count > 0
+
+
+def test_verify_counts_groups_per_bookmark(tmp_path: Path) -> None:
+    dl = build(tmp_path / "root")
+    session = make_session(tmp_path, dl)
+    result = session.verify()
+    assert result.folders == 1 and result.to_rename[str(dl)] == sum(result.to_rename.values()) > 0
+
+
+def test_remove_prunes_folders_of_vanished_groups(tmp_path: Path) -> None:
+    dl = build(tmp_path / "root")
+    session = verified(tmp_path, dl)
+    main = item_of(session, dl / MATRIX / f"{MATRIX}.mkv")
+    ids = [n.item.id for n in session.tree() if n.item.group_id == main.group_id]
+    session.remove(ids)
+    ids2 = [i.id for i in session.items if i.group_id == main.group_id]
+    session.remove(ids2)
+    assert not any(i.group_id == main.group_id for i in session.items)
+    session.refresh_plan()
+    assert all(MATRIX not in str(op.source) for op in session.plan.operations)
