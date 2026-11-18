@@ -8,8 +8,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtCore import QObject, QThread, Signal, Slot
 
+from cleanname.core.cleanup import CleanupReport, quarantine_roots, list_quarantine
 from cleanname.core.history import HistoryStore
 from cleanname.core.models import FileRole, MediaItem
 from cleanname.core.session import Session
@@ -21,6 +22,7 @@ PHASE_ANALYZE = "Analyzing"
 PHASE_VERIFY = "Verifying"
 PHASE_APPLY = "Renaming"
 PHASE_UNDO = "Undoing"
+PHASE_CLEANUP = "Cleaning"
 _PROGRESS_INTERVAL = 0.05
 _FLUSH_INTERVAL = 0.1  # names scanned are sent to the UI in batches at this pace
 
@@ -48,6 +50,7 @@ class AnalysisWorker(QObject):
     scan_finished = Signal(object)  # ScanResult of an add (before the analysis)
     verify_finished = Signal(object)  # VerifyResult
     apply_finished = Signal(object)  # ExecutionReport
+    auto_cleanup_finished = Signal(object)  # (CleanupReport, ExecutionReport | None), before the renames
     undo_finished = Signal(object)  # ExecutionReport | None
     finished = Signal(bool)  # cancelled
     failed = Signal(str)
@@ -221,6 +224,17 @@ class AnalysisWorker(QObject):
     @Slot(object)
     def _run_apply(self, history: HistoryStore) -> None:
         try:
+            if self.session.settings.cleanup.mode == "auto":  # automatic cleanup first, own batch
+                self._emit_progress(0, 0, PHASE_CLEANUP, force=True)
+                auto = self.session.auto_cleanup(
+                    history, cancel=self._cancel,
+                    progress=lambda d, t, _op: self._emit_progress(d, t, PHASE_CLEANUP))
+                if auto is not None:
+                    self.auto_cleanup_finished.emit(auto)
+                    if self._cancel.is_set():
+                        self.session.refresh_plan()
+                        self.finished.emit(True)
+                        return
             self._emit_progress(0, 0, PHASE_APPLY, force=True)
             report = self.session.apply(
                 history, cancel=self._cancel,
@@ -249,3 +263,164 @@ class AnalysisWorker(QObject):
             self.finished.emit(False)
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("Undo", exc)
+
+
+@dataclass(slots=True)
+class CleanupActivity:
+    """Batch of paths visited by the detection (sent to the UI thread)."""
+
+    paths: list[str] = field(default_factory=list)
+    count: int = 0
+    path: str = ""
+
+
+class CleanupWorker(QObject):
+    """Detection, cleanup, restore and quarantine tasks of the cleanup dialogs, off the UI thread.
+
+    One instance per dialog, living in its own QThread. Every write goes through the session
+    (``cleanup_execute`` / ``restore_cleanup_batch`` / ``empty_quarantine``): the executor.
+    """
+
+    activity = Signal(object)  # CleanupActivity
+    progress = Signal(int, int, str)
+    detected = Signal(object)  # CleanupReport (read-only detection)
+    executed = Signal(object, object)  # CleanupReport (updated), ExecutionReport | None
+    restored = Signal(object)  # ExecutionReport
+    quarantine_listed = Signal(object)  # list[QuarantineListing]
+    quarantine_emptied = Signal(object)  # list[tuple[QuarantineListing, ExecutionReport | None]]
+    failed = Signal(str)
+
+    _request_detect = Signal(object)
+    _request_execute = Signal(object, object, str, object)
+    _request_restore = Signal(object, str)
+    _request_list = Signal()
+    _request_empty = Signal(object, object)
+
+    def __init__(self, session: Session, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.session = session
+        self._cancel = threading.Event()
+        self._buffer = CleanupActivity()
+        self._last_flush = 0.0
+        self._last_emit = 0.0
+        self._request_detect.connect(self._run_detect)
+        self._request_execute.connect(self._run_execute)
+        self._request_restore.connect(self._run_restore)
+        self._request_list.connect(self._run_list)
+        self._request_empty.connect(self._run_empty)
+
+    # -- UI-thread API -----------------------------------------------------------------------
+    def detect(self, roots: list[Path]) -> None:
+        self._cancel.clear()
+        self._request_detect.emit(list(roots))
+
+    def execute(self, report: CleanupReport, selection: list, action: str, history: HistoryStore) -> None:
+        self._cancel.clear()
+        self._request_execute.emit(report, list(selection), action, history)
+
+    def restore(self, history: HistoryStore, batch_id: str) -> None:
+        self._cancel.clear()
+        self._request_restore.emit(history, batch_id)
+
+    def list_quarantine(self) -> None:
+        self._cancel.clear()
+        self._request_list.emit()
+
+    def empty_quarantine(self, roots: list[Path], history: HistoryStore) -> None:
+        self._cancel.clear()
+        self._request_empty.emit(list(roots), history)
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    # -- helpers -----------------------------------------------------------------------------
+    def _on_path(self, path: Path) -> None:
+        buf = self._buffer
+        buf.paths.append(str(path))
+        buf.count += 1
+        buf.path = str(path)
+        now = time.monotonic()
+        if now - self._last_flush >= _FLUSH_INTERVAL:
+            self._flush()
+
+    def _flush(self) -> None:
+        buf = self._buffer
+        self._last_flush = time.monotonic()
+        self.activity.emit(CleanupActivity(buf.paths, buf.count, buf.path))
+        buf.paths = []
+
+    def _emit_progress(self, done: int, total: int, phase: str, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if force or now - self._last_emit >= _PROGRESS_INTERVAL:
+            self._last_emit = now
+            self.progress.emit(done, total, phase)
+
+    def _fail(self, what: str, exc: Exception) -> None:
+        log.exception("%s failed", what)
+        self.failed.emit(f"{what} failed ({type(exc).__name__}): {exc}")
+
+    # -- tasks (worker thread) ---------------------------------------------------------------
+    @Slot(object)
+    def _run_detect(self, roots: list[Path]) -> None:
+        try:
+            self._buffer = CleanupActivity()
+            self._last_flush = time.monotonic()
+            self._emit_progress(0, 0, "Scanning", force=True)
+            report = self.session.cleanup_detect(roots, cancel=self._cancel, on_path=self._on_path)
+            self._flush()
+            self.detected.emit(report)
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            self._fail("The detection", exc)
+
+    @Slot(object, object, str, object)
+    def _run_execute(self, report: CleanupReport, selection: list, action: str,
+                     history: HistoryStore) -> None:
+        try:
+            self._emit_progress(0, 0, PHASE_CLEANUP, force=True)
+            result = self.session.cleanup_execute(
+                report, selection, action, history, cancel=self._cancel,
+                progress=lambda d, t, _op: self._emit_progress(d, t, PHASE_CLEANUP))
+            self.executed.emit(report, result)
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            self._fail("The cleanup", exc)
+
+    @Slot(object, str)
+    def _run_restore(self, history: HistoryStore, batch_id: str) -> None:
+        try:
+            self._emit_progress(0, 0, "Restoring", force=True)
+            self.restored.emit(self.session.restore_cleanup_batch(history, batch_id))
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            self._fail("The restoration", exc)
+
+    @Slot()
+    def _run_list(self) -> None:
+        try:
+            roots = quarantine_roots(self.session.cleanup_roots(), self.session.settings)
+            self.quarantine_listed.emit([list_quarantine(r, self.session.settings) for r in roots])
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            self._fail("The quarantine listing", exc)
+
+    @Slot(object, object)
+    def _run_empty(self, roots: list[Path], history: HistoryStore) -> None:
+        try:
+            self._emit_progress(0, 0, "Deleting", force=True)
+            self.quarantine_emptied.emit([self.session.empty_quarantine(r, history) for r in roots])
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            self._fail("Emptying the quarantine", exc)
+
+
+class WorkerThread:
+    """A worker moved to its own QThread; ``stop()`` cancels, quits and waits (idempotent)."""
+
+    def __init__(self, worker: CleanupWorker, parent: QObject, name: str) -> None:
+        self.worker = worker
+        self.thread = QThread(parent)
+        self.thread.setObjectName(name)
+        worker.moveToThread(self.thread)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.worker.cancel()
+        self.thread.quit()
+        if not self.thread.wait(10000):
+            log.warning("cleanup thread did not stop in time")

@@ -115,11 +115,12 @@ def test_auto_runs_when_enabled(tree: Path) -> None:
 
 
 def test_refused_root_exit_code(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["clean", str(Path.home() / "Downloads")]) == 1
+    assert main(["clean", "/"]) == 1
     assert "refused" in capsys.readouterr().out
 
 
 def test_restore_unknown_batch(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["restore", "deadbeef"]) == 2
+    assert "unknown" in capsys.readouterr().err
     assert main(["history"]) == 0
     assert "no batch" in capsys.readouterr().out

@@ -18,9 +18,10 @@ from cleanname.core.cleanup import (
     CleanupReport,
     empty_quarantine,
     execute_cleanup,
+    run_auto_cleanup,
 )
 from cleanname.core.cleanup import detect as cleanup_detect
-from cleanname.core.history import KIND_APPLY, KIND_UNDO, BatchSummary, HistoryStore
+from cleanname.core.history import KIND_APPLY, KIND_CLEANUP, KIND_UNDO, BatchSummary, HistoryStore
 from cleanname.core.inplace import CONTENT_TYPES, IGNORE, analyze_plex
 from cleanname.core.models import (
     ItemStatus,
@@ -598,6 +599,52 @@ class Session:
         return execute_cleanup(report, selection, self.settings, history, action=action,
                                cancel=cancel, progress=progress)
 
+    def restore_cleanup_batch(self, history: HistoryStore, batch_id: str) -> ExecutionReport:
+        """Restore one cleanup batch from the quarantine (the session items are left untouched).
+
+        ``batch_id`` is a full id or a unique prefix of at least 6 characters: an empty, too short
+        or ambiguous id raises :class:`~cleanname.core.history.BatchIdError`; a non-cleanup or
+        already restored batch raises ``ValueError``. Nothing is ever guessed.
+        """
+        batch = history.resolve_batch(batch_id)
+        if batch.kind != KIND_CLEANUP:
+            raise ValueError(f"batch {batch.id} is not a cleanup batch (kind: {batch.kind})")
+        if batch.undone:
+            raise ValueError(f"batch {batch.id} is already restored")
+        plan = history.build_undo_plan(batch.id, self.settings)
+        return execute(plan, self.settings, history=history, kind=KIND_UNDO, undo_of=batch.id)
+
+    def auto_cleanup(
+        self, history: HistoryStore, *, cancel: threading.Event | None = None,
+        progress: Callable[[int, int, Operation], None] | None = None,
+    ) -> tuple[CleanupReport, ExecutionReport | None] | None:
+        """Automatic mode (before Apply): ``enabled AND auto`` categories on the session roots.
+
+        None when ``cleanup.mode`` is not ``auto``. One separate ``cleanup`` history batch. Items
+        whose file left the disk are then dropped from the session (the caller re-analyses).
+        """
+        if self.settings.cleanup.mode != "auto":
+            return None
+        result = run_auto_cleanup(self.cleanup_roots(), self.settings, history, cancel=cancel,
+                                  progress=progress)
+        if self.prune_missing():
+            self.analyze()  # sidecars may have left: the groups are recomputed
+        return result
+
+    def prune_missing(self) -> bool:
+        """Drop the items whose file no longer exists (after a cleanup); True when any was dropped."""
+        before = len(self.items)
+        self._prune_items(set())
+        return len(self.items) != before
+
+    def _prune_items(self, gone: set[Path]) -> None:
+        self.items = [i for i in self.items if i.source not in gone and os.path.lexists(i.source)]
+        ids = {i.id for i in self.items}
+        for item in self.items:
+            item.linked_ids = [s for s in item.linked_ids if s in ids]
+            if item.parent_id not in ids:
+                item.parent_id = None
+
     def empty_quarantine(self, root: str | Path, history: HistoryStore | None = None):
         """PERMANENT deletion of a root's quarantine; returns (listing, execution report)."""
         return empty_quarantine(root, self.settings, history or HistoryStore())
@@ -611,13 +658,7 @@ class Session:
             if result.state is OpState.DONE:
                 self._remap(result.source, result.target)
         self._remap_bookmarks(report)
-        gone = set(report.removed_dirs)
-        self.items = [i for i in self.items if i.source not in gone and os.path.lexists(i.source)]
-        ids = {i.id for i in self.items}
-        for item in self.items:
-            item.linked_ids = [s for s in item.linked_ids if s in ids]
-            if item.parent_id not in ids:
-                item.parent_id = None
+        self._prune_items(set(report.removed_dirs))
         self._conflicts.clear()
         self.analyze()
         self.refresh_plan()

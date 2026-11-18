@@ -1,4 +1,4 @@
-"""Settings dialog (tabs: General, Naming, Files, Safety, Parsing).
+"""Settings dialog (tabs: General, Naming, Files, Safety, Parsing, Cleanup).
 
 The dialog edits a private copy of the settings; the caller reads :meth:`result_settings` after
 ``exec()`` and applies it (persist + re-analyse).
@@ -9,28 +9,55 @@ from __future__ import annotations
 import copy
 import re
 
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
+    QPushButton,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from cleanname.core import cleanup_rules as _rules
 from cleanname.core.config import Settings
+from cleanname.core.cleanup_view import CATEGORY_TITLES
 from cleanname.core.parsing import NeureleaseParser
+from cleanname.ui import style
 
 _EXT_RE = re.compile(r"^[a-z0-9]{1,10}$")
 _FORBIDDEN = set('/\\:*?"<>|')
 _TITLE_CASE = [("Auto", "auto"), ("Preserve", "preserve"), ("Title Case", "title")]
 _VERIFY = [("Hash (safest)", "hash"), ("Size (faster)", "size")]
+_CLEANUP_MODES = [("Dry run", "dry_run"), ("Confirm", "confirm"), ("Automatic", "auto")]
+_CLEANUP_ACTIONS = [("Quarantine", "quarantine"), ("Delete permanently", "delete")]
+_CATEGORY_HELP = {
+    "system_files": "Finder and Windows folder files (.DS_Store, Thumbs.db, desktop.ini)",
+    "web_shortcuts": "Web shortcuts (.url, .webloc, .website)",
+    "release_checks": "Release checksums (.sfv, .md5, .sha1, .diz…)",
+    "logs": "Log files (.log)",
+    "text_metadata": "Text and metadata (.nfo, .txt, .html, .xml, .json…)",
+    "images": "Images (.jpg, .png, .gif, .webp…) except Plex artwork",
+    "parity": "Parity files (.par, .par2)",
+    "torrents": "Torrent files (.torrent)",
+    "samples": "Certified sample videos and Sample folders",
+    "proofs_screens": "Proof and screenshot files and folders",
+    "promo_names": "Promotional names (uploaded-by, visit-us, readme…)",
+}
+_COL_CATEGORY, _COL_LEVEL, _COL_DESC, _COL_ENABLED, _COL_AUTO = range(5)
+_AUTO_L2_WARNING = "only when explicitly enabled"
 
 
 def parse_extensions(text: str) -> list[str] | None:
@@ -55,6 +82,9 @@ def _combo(options: list[tuple[str, str]]) -> QComboBox:
 
 
 class PreferencesDialog(QDialog):
+    #: the "Empty Quarantine…" button of the Cleanup tab (the main window opens the dialog)
+    empty_quarantine_requested = Signal()
+
     def __init__(self, settings: Settings, parent: QWidget | None = None, *,
                  neurelease_available: bool | None = None) -> None:
         super().__init__(parent)
@@ -69,6 +99,7 @@ class PreferencesDialog(QDialog):
         self.tabs.addTab(self._files_tab(), "Files")
         self.tabs.addTab(self._safety_tab(), "Safety")
         self.tabs.addTab(self._parsing_tab(), "Parsing")
+        self.tabs.addTab(self._cleanup_tab(), "Cleanup")
         self.error_label = QLabel()
         self.error_label.setStyleSheet("color: #c0392b;")
         self.error_label.setWordWrap(True)
@@ -167,6 +198,78 @@ class PreferencesDialog(QDialog):
         form.addRow(self.second_note)
         return page
 
+    def _cleanup_tab(self) -> QWidget:
+        page = QWidget()
+        box = QVBoxLayout(page)
+        form = QFormLayout()
+        self.cleanup_mode_combo = _combo(_CLEANUP_MODES)
+        self.cleanup_mode_note = QLabel(
+            "Dry run lists what could be cleaned and never changes anything. Confirm asks before "
+            "cleaning. Automatic cleans only when you click Apply, and only the categories marked "
+            "Auto below.")
+        self.cleanup_mode_note.setWordWrap(True)
+        self.cleanup_action_combo = _combo(_CLEANUP_ACTIONS)
+        self.cleanup_action_warning = QLabel("Permanent — cannot be undone")
+        self.cleanup_action_warning.setStyleSheet("color: #d93025; font-weight: 600;")
+        form.addRow("Mode", self.cleanup_mode_combo)
+        form.addRow("", self.cleanup_mode_note)
+        form.addRow("Action", self.cleanup_action_combo)
+        form.addRow("", self.cleanup_action_warning)
+        self.cleanup_table = QTableWidget(len(_rules.CATEGORIES), 5)
+        self.cleanup_table.setHorizontalHeaderLabels(
+            ["Category", "Level", "Description", "Enabled", "Auto"])
+        self.cleanup_table.verticalHeader().setVisible(False)
+        self.cleanup_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.cleanup_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.cleanup_table.setAlternatingRowColors(True)
+        head = self.cleanup_table.horizontalHeader()
+        head.setSectionResizeMode(_COL_DESC, QHeaderView.ResizeMode.Stretch)
+        for col in (_COL_CATEGORY, _COL_LEVEL, _COL_ENABLED, _COL_AUTO):
+            head.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        self.cleanup_categories = list(_rules.CATEGORIES)
+        for row, name in enumerate(self.cleanup_categories):
+            level = _rules.CATEGORIES[name].level
+            self.cleanup_table.setItem(row, _COL_CATEGORY, QTableWidgetItem(CATEGORY_TITLES.get(name, name)))
+            self.cleanup_table.setItem(row, _COL_LEVEL, QTableWidgetItem(str(level)))
+            self.cleanup_table.setItem(row, _COL_DESC, QTableWidgetItem(_CATEGORY_HELP.get(name, "")))
+            for col in (_COL_ENABLED, _COL_AUTO):
+                cell = QTableWidgetItem()
+                cell.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+                cell.setCheckState(Qt.CheckState.Unchecked)
+                self.cleanup_table.setItem(row, col, cell)
+            auto = self.cleanup_table.item(row, _COL_AUTO)
+            if level == _rules.LEVEL_2:
+                auto.setText(_AUTO_L2_WARNING)
+                auto.setToolTip("Level 2 files are probably useless, not certainly: "
+                                "they are cleaned automatically only if you enable Auto here.")
+        style.ThemeWatcher(self.cleanup_table, lambda t: style.check_indicator_css(t, "QTableView"))
+        self.cleanup_table.resizeRowsToContents()
+        self.empty_quarantine_button = QPushButton("Empty Quarantine…")
+        self.empty_quarantine_button.clicked.connect(self.empty_quarantine_requested.emit)
+        row = QHBoxLayout()
+        row.addWidget(self.empty_quarantine_button)
+        row.addStretch(1)
+        box.addLayout(form)
+        box.addWidget(self.cleanup_table, 1)
+        box.addLayout(row)
+        self.cleanup_action_combo.currentIndexChanged.connect(self._sync_cleanup_warning)
+        return page
+
+    def _sync_cleanup_warning(self) -> None:
+        self.cleanup_action_warning.setVisible(self.cleanup_action_combo.currentData() == "delete")
+
+    def _load_cleanup(self, s: Settings) -> None:
+        c = s.cleanup
+        self.cleanup_mode_combo.setCurrentIndex(max(0, self.cleanup_mode_combo.findData(c.mode)))
+        self.cleanup_action_combo.setCurrentIndex(max(0, self.cleanup_action_combo.findData(c.action)))
+        for row, name in enumerate(self.cleanup_categories):
+            cat = getattr(c.categories, name)
+            self.cleanup_table.item(row, _COL_ENABLED).setCheckState(
+                Qt.CheckState.Checked if cat.enabled else Qt.CheckState.Unchecked)
+            self.cleanup_table.item(row, _COL_AUTO).setCheckState(
+                Qt.CheckState.Checked if cat.auto else Qt.CheckState.Unchecked)
+        self._sync_cleanup_warning()
+
     # -- model <-> widgets -------------------------------------------------------------------
     def _load(self, s: Settings) -> None:
         self.startup_verify_check.setChecked(s.verify_shortcuts_on_startup)
@@ -181,6 +284,7 @@ class PreferencesDialog(QDialog):
         self.items_spin.setValue(s.scan.max_items)
         self.verify_combo.setCurrentIndex(max(0, self.verify_combo.findData(s.execution.verify)))
         self.second_check.setChecked(s.parsing.second_opinion)
+        self._load_cleanup(s)
 
     def restore_defaults(self) -> None:
         """Reset the widgets to the default values of the dialog's sections (not yet saved)."""
@@ -219,6 +323,12 @@ class PreferencesDialog(QDialog):
         s.execution.verify = self.verify_combo.currentData()
         if self._neurelease:
             s.parsing.second_opinion = self.second_check.isChecked()
+        s.cleanup.mode = self.cleanup_mode_combo.currentData()
+        s.cleanup.action = self.cleanup_action_combo.currentData()
+        for row, name in enumerate(self.cleanup_categories):
+            cat = getattr(s.cleanup.categories, name)
+            cat.enabled = self.cleanup_table.item(row, _COL_ENABLED).checkState() == Qt.CheckState.Checked
+            cat.auto = self.cleanup_table.item(row, _COL_AUTO).checkState() == Qt.CheckState.Checked
         return s
 
     def accept(self) -> None:

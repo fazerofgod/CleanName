@@ -1,8 +1,8 @@
-# Nettoyage des fichiers parasites (étape 10a : cœur + CLI)
+# Nettoyage des fichiers parasites (cœur, CLI et interface)
 
 Détecte puis met en quarantaine (ou supprime) les fichiers inutiles d'un dossier de
-téléchargement. L'interface graphique viendra à l'étape 10b ; ce document décrit le cœur
-(`core/cleanup.py`, `core/cleanup_rules.py`) et la commande `cleanname-cli clean`.
+téléchargement. Ce document décrit le cœur (`core/cleanup.py`, `core/cleanup_rules.py`), la
+commande `cleanname-cli clean` et l'interface (section « Interface » plus bas).
 
 Principes : la détection est en lecture seule et déterministe ; rien n'est supprimé en
 silence ; la quarantaine est réversible, la suppression définitive ne l'est JAMAIS.
@@ -66,9 +66,14 @@ Sinon elle est protégée : « possible sample — not certified ».
 
 ## Détection : périmètre et sécurités
 
-* Racines EXPLICITES uniquement. Refusées : `/`, `/Volumes/X`, `~`, `~/Downloads`,
-  `~/Desktop`, `~/Documents`, leurs ancêtres, les racines de bibliothèque configurées, un
-  lien symbolique ou un fichier. Déposez un sous-dossier.
+* Racines EXPLICITES uniquement. Refusées : `/`, `/Volumes/X`, le dossier personnel `~` et ses
+  ancêtres, un lien symbolique, un fichier, un chemin illisible.
+* Racines PROTÉGÉES (`~/Downloads`, `~/Desktop`, `~/Documents`, racines de bibliothèque
+  configurées) : le nettoyage DESCEND dans leurs sous-dossiers directs qui ressemblent à une
+  release (`looks_like_release`) ou qui contiennent des vidéos (jusqu'à `scan.max_depth`), et
+  traite chacun comme une racine. Les fichiers posés directement dans la racine protégée ne sont
+  JAMAIS candidats, et la racine elle-même n'est jamais retirée. Une ligne d'explication est
+  produite (`report.root_notes`). Les quarantaines vivent alors dans chaque sous-dossier.
 * Aucun lien symbolique suivi ; confinement `realpath` à la racine.
 * Exclusions du scan respectées (fichiers cachés, `exclude_patterns`, `cleanup.extra_excludes`),
   SAUF les noms système de niveau 1 (`.DS_Store`... sont cachés par nature, et c'est
@@ -114,7 +119,13 @@ export CLEANNAME_HOME=/tmp/cn-home                           # historique isolé
 ```
 
 Codes de sortie : 0 succès, 1 erreur(s) rapportée(s) (racine refusée, échec de fichier), 2
-refus d'usage (`--auto` hors mode auto, lot inconnu ou déjà restauré).
+refus d'usage (`--auto` hors mode auto, lot déjà restauré, identifiant invalide).
+
+* En dry run, `[x]` marque ce qui SERAIT appliqué par `--confirm` (niveau 1 par défaut, ou
+  `--level`), `[ ]` le reste ; une légende d'une ligne le rappelle.
+* `restore` exige un identifiant complet ou un préfixe UNIQUE d'au moins 6 caractères. Vide, trop
+  court, inconnu ou ambigu : refusé (code 2, message clair), rien n'est restauré. Même contrôle
+  pour `Session.restore_cleanup_batch` (`BatchIdError`).
 
 * `--confirm` liste les candidats sélectionnés, affiche le total, demande `Proceed? [y/N]`,
   exécute puis affiche le rapport (l'identifiant du lot et la commande `restore`).
@@ -123,8 +134,8 @@ refus d'usage (`--auto` hors mode auto, lot inconnu ou déjà restauré).
 
 ### Mode automatique
 
-L'activation par l'interface arrive à l'étape 10b. En attendant, éditer `settings.json`
-(`~/Library/Application Support/CleanName/settings.json`) :
+Dans l'interface : Settings > Cleanup > Mode = Automatic. En ligne de commande, ou à la main,
+éditer `settings.json` (`~/Library/Application Support/CleanName/settings.json`) :
 
 ```json
 { "cleanup": { "mode": "auto",
@@ -134,6 +145,37 @@ L'activation par l'interface arrive à l'étape 10b. En attendant, éditer `sett
 Puis `cleanname-cli clean PATHS... --auto`. Seules les catégories `enabled ET auto` sont
 traitées : le niveau 1 par défaut ; un niveau 2 uniquement si son `auto` est explicitement
 activé. L'action (`cleanup.action`) vient des réglages. Tout est journalisé.
+
+Dans l'interface, le mode automatique agit UNIQUEMENT au moment d'Apply : si
+`cleanup.mode == "auto"`, Apply lance d'abord `run_auto_cleanup` sur les racines de la session
+(dossiers déposés et raccourcis), dans un lot d'historique `cleanup` séparé, puis effectue les
+renommages (second lot). Le message de fin indique les deux résultats. Avec le mode par défaut,
+Apply est inchangé. Limite : si un dossier est renommé après un nettoyage, la restauration de
+ce lot échoue pour ses fichiers (la quarantaine a suivi le dossier) : restaurer avant de renommer.
+
+## Interface
+
+* Menu ☰ et menu File : « Clean Directory… » (⇧⌘K) ; menu ☰ : « Empty Quarantine… ».
+* Clean Directory (`ui/cleanup_dialog.py`) : liste des racines (dossiers déposés et raccourcis)
+  avec une case chacune ; une racine refusée ou remplacée par ses sous-dossiers est expliquée sur
+  une ligne. La détection tourne dans un worker (progression, journal des chemins) et n'écrit
+  RIEN (dry run). Arbre Niveau > Catégorie > fichiers (cases, tri-état, colonnes Name, Location,
+  Size, Rule, Action). Sélection par défaut : niveau 1 coché, niveau 2 décoché. Boutons « Select
+  Level 1 / 2 / None » (sélection exacte du niveau), case « Show protected & ignored » (entrées
+  grisées avec leur raison), résumé en direct, contrôle Quarantine | Delete permanently
+  (défaut : `cleanup.action`), bouton bleu « Clean N Files ».
+* Confirmation : quarantaine = question explicite ; suppression = taper « delete ».
+  L'exécution passe par `Session.cleanup_execute` (l'executor, seul code qui écrit), puis un
+  rapport : statut par fichier, résumé, « Restore » (annule le lot), « Export Report… » (JSON), « Done ».
+* Après un nettoyage ou une restauration, la liste principale est rafraîchie (entrées disparues
+  retirées, puis Verify des raccourcis concernés ou réanalyse).
+* Empty Quarantine (`ui/quarantine_dialog.py`) : nombre et taille par dossier, confirmation en
+  tapant « delete » (suppression DÉFINITIVE, jamais présentée comme réversible). Accessible aussi
+  depuis Settings > Cleanup.
+* Settings > Cleanup : mode (Dry run / Confirm / Automatic), action, tableau des catégories
+  (Enabled, Auto ; les Auto de niveau 2 portent « only when explicitly enabled »). « Restore
+  Defaults » couvre aussi cet onglet.
+* History liste les lots « Cleanup » et permet de les restaurer.
 
 ## Quarantaine et historique
 
@@ -147,8 +189,8 @@ activé. L'action (`cleanup.action`) vient des réglages. Tout est journalisé.
   vides sont retirés.
 * Vidage : `Session.empty_quarantine(root, history)` / `cleanup.empty_quarantine(...)`
   supprime DÉFINITIVEMENT, retourne la liste et la taille, et journalise un lot
-  `empty_quarantine` (non restaurable). Aucune commande CLI dédiée ; l'interface suivra (10b).
-  À défaut, supprimer manuellement le dossier `.cleanname-quarantine`.
+  `empty_quarantine` (non restaurable). Pas de commande CLI dédiée : utiliser l'interface
+  (Empty Quarantine…) ou supprimer manuellement le dossier `.cleanname-quarantine`.
 * La quarantaine ne libère pas d'espace disque : seule la suppression le fait (« taille récupérée »).
 
 ## Limites et décisions anti-suppression accidentelle

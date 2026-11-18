@@ -26,8 +26,18 @@ from PySide6.QtWidgets import (
 )
 
 from cleanname.core.config import Settings
-from cleanname.core.history import KIND_APPLY, KIND_UNDO, BatchSummary, HistoryStore
+from cleanname.core.history import (
+    KIND_APPLY,
+    KIND_CLEANUP,
+    KIND_EMPTY_QUARANTINE,
+    KIND_UNDO,
+    BatchSummary,
+    HistoryStore,
+)
 
+_KIND_LABELS = {KIND_APPLY: "Apply", KIND_UNDO: "Undo", KIND_CLEANUP: "Cleanup",
+                KIND_EMPTY_QUARANTINE: "Empty Quarantine"}
+_UNDOABLE = (KIND_APPLY, KIND_CLEANUP)
 _BATCH_COLUMNS = ["Date", "Type", "Operations", "Succeeded", "Failed", "Status"]
 _OP_COLUMNS = ["Source → Target", "State", "Message"]
 
@@ -123,7 +133,7 @@ class HistoryDialog(QDialog):
             total = sum(counts.get(k, 0) for k in ("done", "failed", "skipped"))
             cells = [
                 batch.created_at.astimezone().strftime("%Y-%m-%d %H:%M:%S"),
-                "Undo" if batch.kind == KIND_UNDO else "Apply",
+                _KIND_LABELS.get(batch.kind, batch.kind),
                 str(total), str(counts.get("done", 0)), str(counts.get("failed", 0)),
                 batch_status(batch),
             ]
@@ -151,7 +161,7 @@ class HistoryDialog(QDialog):
         batch = self._selected_batch()
         self.op_table.setRowCount(0)
         self.undo_button.setEnabled(
-            batch is not None and batch.kind == KIND_APPLY and not batch.undone)
+            batch is not None and batch.kind in _UNDOABLE and not batch.undone)
         if batch is None:
             self.detail_label.setText("Select a batch to see its operations.")
             return
@@ -173,12 +183,13 @@ class HistoryDialog(QDialog):
     def undo_selected(self) -> None:
         """Build the undo plan, announce its blocking conflicts, ask, then request the undo."""
         batch = self._selected_batch()
-        if batch is None or batch.kind != KIND_APPLY or batch.undone:
+        if batch is None or batch.kind not in _UNDOABLE or batch.undone:
             return
         plan = self.history.build_undo_plan(batch.id, self.settings)
         blocked = plan.blocking_ops()
         total = len(plan.operations)
-        text = f"Undo this batch ({total} operation{'s' if total != 1 else ''})?"
+        what = "Restore this cleanup" if batch.kind == KIND_CLEANUP else "Undo this batch"
+        text = f"{what} ({total} operation{'s' if total != 1 else ''})?"
         if blocked:
             lines = [f"{op.source.name}: {'; '.join(c.message for c in op.conflicts) or 'blocked'}"
                      for op in blocked[:8]]

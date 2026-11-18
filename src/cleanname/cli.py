@@ -22,7 +22,7 @@ from cleanname.core.cleanup import (
 )
 from cleanname.core.config import Settings, load_settings, settings_path
 from cleanname.core.executor import execute
-from cleanname.core.history import KIND_CLEANUP, KIND_UNDO, HistoryStore
+from cleanname.core.history import KIND_CLEANUP, KIND_UNDO, BatchIdError, HistoryStore
 from cleanname.core.models import Mode, Operation, OperationPlan, to_jsonable
 from cleanname.core.parsing import get_parser
 from cleanname.core.planner import build_plan, protected_dirs_for
@@ -124,8 +124,12 @@ def _line(c: CleanupCandidate, marker: str = "") -> str:
     return f"{head} · {c.status}" + (f" · {c.message}" if c.message else "")
 
 
-def _format_clean_text(report: CleanupReport, selected: set[str] | None, header: str) -> str:
+def _format_clean_text(report: CleanupReport, selected: set[str] | None, header: str,
+                       legend: str = "") -> str:
+    """``selected`` = paths that WOULD be applied (None: every candidate is selected)."""
     lines = [header]
+    if legend:
+        lines.append(legend)
     for c in report.candidates:
         marker = "[x] " if selected is None or str(c.path) in selected else "[ ] "
         lines.append(_line(c, marker))
@@ -182,8 +186,11 @@ def _cmd_clean(args: argparse.Namespace, settings: Settings) -> int:
 
     report = detect(paths, settings)
     if mode == "dry_run":
+        wanted = {str(c.path) for c in select_candidates(report, settings, levels=levels)}
+        legend = (f"[x] = would be applied with --confirm (levels: {args.level}), "
+                  "[ ] = listed only, not selected")
         _emit_clean(args, report, extra, _format_clean_text(
-            report, None, f"DRY RUN (nothing is written). Planned action: {cfg.action}"))
+            report, wanted, f"DRY RUN (nothing is written). Planned action: {cfg.action}", legend))
         return 1 if any(c.rule == "root-refused" for c in report.errors) else 0
 
     selected = select_candidates(report, settings, levels=levels)
@@ -215,16 +222,12 @@ def _cmd_clean(args: argparse.Namespace, settings: Settings) -> int:
     return 1 if done["errors"] else 0
 
 
-def _resolve_batch(store: HistoryStore, batch_id: str):
-    matches = [b for b in store.list_batches() if b.id == batch_id or b.id.startswith(batch_id)]
-    return matches[0] if len(matches) == 1 else None
-
-
 def _cmd_restore(args: argparse.Namespace, settings: Settings) -> int:
     store = HistoryStore()
-    batch = _resolve_batch(store, args.batch_id)
-    if batch is None:
-        print(f"unknown or ambiguous batch id: {args.batch_id}", file=sys.stderr)
+    try:
+        batch = store.resolve_batch(args.batch_id)
+    except BatchIdError as exc:
+        print(f"{exc}. Use `cleanname-cli history` to list the batch ids.", file=sys.stderr)
         return 2
     if batch.kind != KIND_CLEANUP:
         print(f"batch {batch.id} is not a cleanup batch (kind: {batch.kind})", file=sys.stderr)

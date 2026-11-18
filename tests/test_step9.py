@@ -73,12 +73,14 @@ def test_hamburger_menu_entries(window: MainWindow) -> None:
     menu = window.header.menu
     assert menu is window.header.menu_button.menu()
     entries = [a.text() if not a.isSeparator() else "-" for a in menu.actions()]
-    assert entries == ["Settings…", "History…", "Undo Last Apply", "-", "Hide Shortcuts", "About CleanName"]
+    assert entries == ["Settings…", "History…", "Undo Last Apply", "-", "Clean Directory…",
+                       "Empty Quarantine…", "-", "Hide Shortcuts", "About CleanName"]
     assert menu.actions()[0].shortcut().toString() == "Ctrl+,"
     assert menu.actions()[1].shortcut().toString() == "Ctrl+Shift+H"
     assert menu.actions()[2].shortcut().toString() == "Ctrl+Z"
+    assert menu.actions()[4].shortcut().toString() == "Ctrl+Shift+K"
     window.toggle_shortcuts()
-    assert menu.actions()[4].text() == "Show Shortcuts"
+    assert menu.actions()[7].text() == "Show Shortcuts"
 
 
 def test_empty_list_shows_the_drop_zone(window: MainWindow) -> None:

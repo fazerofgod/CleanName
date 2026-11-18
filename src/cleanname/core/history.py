@@ -148,6 +148,13 @@ def _remap(path: Path, dir_renames: list[tuple[Path, Path]]) -> Path:
     return path
 
 
+MIN_BATCH_PREFIX = 6
+
+
+class BatchIdError(ValueError):
+    """A batch identifier that is empty, too short, unknown or ambiguous."""
+
+
 class HistoryStore:
     """Directory of batch journals."""
 
@@ -257,6 +264,25 @@ class HistoryStore:
             if rec.summary.id == batch_id:
                 return rec
         raise KeyError(f"unknown batch id: {batch_id}")
+
+    def resolve_batch(self, ident: str) -> BatchSummary:
+        """Batch for a full id or a unique prefix of at least 6 characters (never guesses)."""
+        ident = (ident or "").strip()
+        if not ident:
+            raise BatchIdError("batch id is empty")
+        batches = self.list_batches()
+        exact = [b for b in batches if b.id == ident]
+        if exact:
+            return exact[0]
+        if len(ident) < MIN_BATCH_PREFIX:
+            raise BatchIdError(
+                f"batch id {ident!r} is too short (at least {MIN_BATCH_PREFIX} characters)")
+        matches = [b for b in batches if b.id.startswith(ident)]
+        if not matches:
+            raise BatchIdError(f"unknown batch id: {ident}")
+        if len(matches) > 1:
+            raise BatchIdError(f"ambiguous batch id: {ident} matches {len(matches)} batches")
+        return matches[0]
 
     def is_undone(self, batch_id: str) -> bool:
         return self.load_batch(batch_id).summary.undone

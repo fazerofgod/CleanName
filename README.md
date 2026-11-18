@@ -102,6 +102,13 @@ illustrations Plex. Dry run par défaut ; `--confirm` met en quarantaine
 `--delete` supprime définitivement (irréversible, confirmation tapée). Voir
 [docs/CLEANUP.md](docs/CLEANUP.md).
 
+Dans l'interface : menu ☰ > « Clean Directory… » (⇧⌘K) analyse les dossiers déposés et les
+raccourcis (rien n'est écrit), affiche les fichiers par niveau, puis les met en quarantaine ou
+les supprime après confirmation ; le rapport propose « Restore » et l'export JSON. « Empty
+Quarantine… » vide définitivement les quarantaines. Le mode automatique s'active dans
+Settings > Cleanup (Mode = Automatic) : il nettoie seulement au moment d'Apply, et uniquement
+les catégories « Auto » (niveau 1 par défaut), dans un lot d'historique distinct.
+
 ```sh
 .venv/bin/cleanname-cli clean ~/Downloads/MonDossier             # dry run
 .venv/bin/cleanname-cli clean ~/Downloads/MonDossier --confirm   # avec confirmation

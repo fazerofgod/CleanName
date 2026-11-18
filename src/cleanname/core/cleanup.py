@@ -20,7 +20,8 @@ from pathlib import Path
 from cleanname.core import cleanup_rules as rules
 from cleanname.core.classify import FOLDER_CATEGORIES, INLINE_EXTRA_RE, is_sample
 from cleanname.core.config import CleanupCategorySettings, Settings
-from cleanname.core.executor import ExecutionReport, execute, is_protected_dir
+from cleanname.core.cleaner import looks_like_release
+from cleanname.core.executor import ExecutionReport, _is_volume_root, _never_removable, execute
 from cleanname.core.fsops import PARTIAL_PREFIX
 from cleanname.core.history import (
     KIND_CLEANUP,
@@ -89,6 +90,10 @@ class CleanupReport:
     excluded: int = 0  # entries skipped by the scan exclusions (counted, not listed)
     cancelled: bool = False
     batch_id: str | None = None
+    #: one line per requested root that was refused or expanded into sub-roots (key = the path asked)
+    root_notes: dict[str, str] = field(default_factory=dict)
+    #: requested protected root -> the release sub-folders cleaned instead
+    expanded_roots: dict[str, list[Path]] = field(default_factory=dict)
 
     def summary(self) -> dict[str, int]:
         files = [c for c in self.candidates if not c.is_dir]
@@ -117,6 +122,7 @@ class CleanupReport:
         return {
             "roots": [str(r) for r in self.roots], "summary": self.summary(),
             "batch_id": self.batch_id, "cancelled": self.cancelled, "warnings": self.warnings,
+            "root_notes": dict(self.root_notes),
             "candidates": [c.to_dict() for c in self.candidates],
             "protected": [c.to_dict() for c in self.protected],
             "ignored": [c.to_dict() for c in self.ignored],
@@ -301,6 +307,112 @@ def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
+# -- roots: refusal, protected containers ---------------------------------------------------------
+
+@dataclass(slots=True)
+class RootResolution:
+    """What a requested root becomes: itself, release sub-folders (``container``) or a refusal."""
+
+    requested: Path
+    roots: list[Path] = field(default_factory=list)
+    container: bool = False
+    refusal: str = ""
+    note: str = ""
+
+
+def _hard_refused(real: str) -> bool:
+    """``/``, volume roots, the home folder and its ancestors: never cleaned, never descended."""
+    home = os.path.realpath(Path.home())
+    return (real == os.sep or _is_volume_root(real) or real == home
+            or (home + os.sep).startswith(real.rstrip(os.sep) + os.sep))
+
+
+def _has_video(folder: Path, depth: int) -> bool:
+    """True when a video file lives in ``folder`` or within ``depth`` levels below (no symlink followed)."""
+    try:
+        with os.scandir(folder) as it:
+            entries = list(it)
+    except OSError:
+        return False
+    subs = []
+    for e in entries:
+        try:
+            if e.is_symlink():
+                continue
+            if e.is_dir(follow_symlinks=False):
+                subs.append(Path(e.path))
+            elif split_name(e.name)[1] in rules.PROTECTED_VIDEO:
+                return True
+        except OSError:
+            continue
+    return depth > 1 and any(_has_video(s, depth - 1) for s in subs)
+
+
+def _release_subfolders(folder: Path, settings: Settings) -> list[Path]:
+    """Direct sub-folders of a protected root that look like a release or hold videos."""
+    cfg = settings.cleanup
+    skip = {n.casefold() for n in _cat(settings, "system_files").names}
+    never = _never_removable(settings)
+    try:
+        with os.scandir(folder) as it:
+            names = sorted((e.name for e in it), key=lambda n: (n.casefold(), n))
+    except OSError:
+        return []
+    out: list[Path] = []
+    for name in names:
+        path = folder / name
+        if (name == cfg.quarantine_dir_name or name.startswith(PARTIAL_PREFIX)
+                or name.casefold() in skip or name.startswith(".")):
+            continue
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or _real(path) in never:
+            continue
+        if looks_like_release(name) or _has_video(path, max(settings.scan.max_depth, 1)):
+            out.append(path)
+    return out
+
+
+def resolve_root(raw: Path | str, settings: Settings) -> RootResolution:
+    """Decide what a requested root stands for (read-only).
+
+    Refused: missing, symlink, not a folder, ``/``, volume roots, home and its ancestors. A
+    protected folder (Downloads, Desktop, Documents, library roots) is not cleaned itself: its
+    direct sub-folders that look like a release or hold videos are, each as its own root. Files
+    laid directly in a protected root are never candidates.
+    """
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = path.absolute()
+    res = RootResolution(path)
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        res.refusal = f"cannot read root: {exc.strerror or exc}"
+        return res
+    if stat.S_ISLNK(st.st_mode):
+        res.refusal = "refused: root is a symbolic link"
+        return res
+    if not stat.S_ISDIR(st.st_mode):
+        res.refusal = "refused: root is not a folder"
+        return res
+    real = _real(path)
+    if _hard_refused(real):
+        res.refusal = "refused: system, volume or home folder (drop a sub-folder)"
+        return res
+    if real in _never_removable(settings):
+        res.container = True
+        res.roots = _release_subfolders(path, settings)
+        res.note = (f"protected folder: cleaning {len(res.roots)} release sub-folder(s); "
+                    "files directly inside are never touched" if res.roots else
+                    "protected folder: no release sub-folder found (files directly inside are never touched)")
+        return res
+    res.roots = [path]
+    return res
+
+
 class _Detector:
     def __init__(self, settings: Settings, on_path: Callable[[Path], None] | None,
                  cancel: threading.Event | None) -> None:
@@ -357,43 +469,39 @@ class _Detector:
         return any(low.endswith(m) for m in self.markers)
 
     # -- roots
-    def check_root(self, raw: Path) -> Path | None:
-        path = Path(raw).expanduser()
-        if not path.is_absolute():
-            path = path.absolute()
-        try:
-            st = os.lstat(path)
-        except OSError as exc:
-            self._error(path, f"cannot read root: {exc.strerror or exc}", is_dir=True, rule="root-refused")
-            return None
-        if stat.S_ISLNK(st.st_mode):
-            self._error(path, "refused: root is a symbolic link", is_dir=True, rule="root-refused")
-            return None
-        if not stat.S_ISDIR(st.st_mode):
-            self._error(path, "refused: root is not a folder", is_dir=True, rule="root-refused")
-            return None
-        if is_protected_dir(path, OperationPlan(Mode.CLEANUP), self.settings):
-            self._error(path, "refused: system, volume or protected folder (drop a sub-folder)",
-                        is_dir=True, rule="root-refused")
-            return None
-        return path
+    def check_root(self, raw: Path) -> list[Path]:
+        """Cleaning roots for ``raw``: itself, its release sub-folders (protected root) or nothing."""
+        res = resolve_root(raw, self.settings)
+        key = str(res.requested)
+        if res.refusal:
+            self._error(res.requested, res.refusal, is_dir=True, rule="root-refused")
+            self.report.root_notes[key] = res.refusal
+            return []
+        if res.container:
+            self.report.expanded_roots[key] = list(res.roots)
+            self.report.root_notes[key] = res.note
+            if not res.roots:
+                self.report.warnings.append(f"{key}: {res.note}")
+        return list(res.roots)
 
     def run(self, roots: Iterable[Path | str]) -> CleanupReport:
         for raw in roots:
             if self._stopped():
                 break
-            root = self.check_root(Path(raw))
-            if root is None:
-                continue
-            self.root, self.root_real = root, _real(root)
-            self.report.roots.append(root)
-            low = root.name.casefold()
-            ctx = FolderContext(
-                in_sample=low in _folder_set(self.cfg.sample_folders),
-                in_proof=low in _folder_set(self.cfg.proof_folders),
-                in_screens=low in _folder_set(self.cfg.screenshot_folders),
-                in_extras=low in _EXTRA_FOLDER_NAMES)
-            self._walk(root, 1, ctx, None)
+            for root in self.check_root(Path(raw)):
+                if self._stopped():
+                    break
+                self.root, self.root_real = root, _real(root)
+                if root in self.report.roots:
+                    continue
+                self.report.roots.append(root)
+                low = root.name.casefold()
+                ctx = FolderContext(
+                    in_sample=low in _folder_set(self.cfg.sample_folders),
+                    in_proof=low in _folder_set(self.cfg.proof_folders),
+                    in_screens=low in _folder_set(self.cfg.screenshot_folders),
+                    in_extras=low in _EXTRA_FOLDER_NAMES)
+                self._walk(root, 1, ctx, None)
         return self.report
 
     # -- traversal
@@ -652,13 +760,14 @@ def execute_cleanup(
 def run_auto_cleanup(
     roots: Iterable[Path | str], settings: Settings, history: HistoryStore, *,
     cancel: threading.Event | None = None,
+    progress: Callable[[int, int, Operation], None] | None = None,
 ) -> tuple[CleanupReport, ExecutionReport | None]:
     """Automatic mode: only ``enabled AND auto`` categories; level 2 only if its ``auto`` is set."""
     if settings.cleanup.mode != "auto":
         raise CleanupError('automatic cleanup is disabled: set cleanup.mode to "auto" in settings')
     report = detect(roots, settings, cancel=cancel)
     chosen = select_candidates(report, settings, levels=(1, 2), auto_only=True)
-    result = execute_cleanup(report, chosen, settings, history, cancel=cancel) if chosen else None
+    result = execute_cleanup(report, chosen, settings, history, cancel=cancel, progress=progress) if chosen else None
     return report, result
 
 
@@ -704,6 +813,26 @@ def list_quarantine(root: Path | str, settings: Settings) -> QuarantineListing:
                 listing.files.append(QuarantineFile(p, st.st_size, rel.parts[0] if rel.parts else ""))
     listing.files.sort(key=lambda f: str(f.path))
     return listing
+
+
+def quarantine_roots(roots: Iterable[Path | str], settings: Settings) -> list[Path]:
+    """Folders that may hold a quarantine: the roots, or the sub-folders of a protected root."""
+    qname = settings.cleanup.quarantine_dir_name
+    out: list[Path] = []
+    for raw in roots:
+        res = resolve_root(raw, settings)
+        if res.refusal:
+            continue
+        if res.container:
+            try:
+                subs = sorted(p for p in res.requested.iterdir() if (p / qname).is_dir())
+            except OSError:
+                subs = []
+            found = [p for p in subs if not p.is_symlink()]
+        else:
+            found = [res.requested]
+        out.extend(p for p in found if p not in out)
+    return out
 
 
 def empty_quarantine(root: Path | str, settings: Settings, history: HistoryStore, *,

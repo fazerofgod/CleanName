@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
 )
 
 from cleanname import __version__
+from cleanname.core.cleanup import CleanupReport
 from cleanname.core.config import Settings, load_settings, save_settings
 from cleanname.core.executor import ExecutionReport
 from cleanname.core.history import HistoryStore
@@ -61,6 +62,7 @@ from cleanname.core.shortcut_state import (
     tooltip_text,
 )
 from cleanname.logging_setup import setup_logging
+from cleanname.ui.cleanup_dialog import CleanupDialog
 from cleanname.ui.delegates import ContentTypeDelegate, RowDelegate
 from cleanname.ui.header import HeaderBar
 from cleanname.ui.scan_dialog import PHASE_ANALYZING, PHASE_SCANNING, ScanDialog
@@ -69,6 +71,7 @@ from cleanname.ui.details_panel import DetailsPanel
 from cleanname.ui.history_dialog import HistoryDialog
 from cleanname.ui.new_items_dialog import NewItemsDialog
 from cleanname.ui.preferences_dialog import PreferencesDialog
+from cleanname.ui.quarantine_dialog import EmptyQuarantineDialog
 from cleanname.ui.shortcuts_panel import ShortcutsPanel
 from cleanname.ui.table_model import (
     COL_CONFIDENCE,
@@ -168,6 +171,10 @@ class MainWindow(QMainWindow):
         self._configuring_header = False
         self._closed = False
         self._history_dialog: HistoryDialog | None = None
+        self._cleanup_dialog: CleanupDialog | None = None
+        self._quarantine_dialog: EmptyQuarantineDialog | None = None
+        self._dialog_busy = False  # a cleanup dialog is deleting or restoring files
+        self._auto_cleanup: tuple[CleanupReport, object] | None = None
         self._scan_dialog: ScanDialog | None = None
         self._scan_result: ScanResult | None = None
         self._verify_result: VerifyResult | None = None
@@ -281,6 +288,8 @@ class MainWindow(QMainWindow):
             self.view_group.addAction(action)
             self.view_actions[view] = action
 
+        self.act_clean = self._action("Clean Directory…", self.clean_directory, "Ctrl+Shift+K")
+        self.act_empty_quarantine = self._action("Empty Quarantine…", self.empty_quarantine_dialog)
         self.act_undo = self._action("Undo Last Apply", self.undo_last, "Ctrl+Z")
         self.act_edit = self._action("Edit Name", self.edit_name, "F2")
         self.act_reset = self._action("Reset Name", self.reset_names)
@@ -323,8 +332,9 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(body)
 
     def _header_menu_entries(self) -> list[QAction | None]:
-        """Entries of the ☰ menu (None: separator). Add new ones here, e.g. the junk-file cleanup."""
+        """Entries of the ☰ menu (None: separator). Add new ones here."""
         return [self.act_settings, self.act_history, self.act_undo, None,
+                self.act_clean, self.act_empty_quarantine, None,
                 self.act_toggle_sidebar, self.act_about]
 
     def _build_header_menu(self) -> QMenu:
@@ -350,6 +360,8 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.act_verify)
         file_menu.addAction(self.act_reanalyze)
         file_menu.addAction(self.act_apply)
+        file_menu.addSeparator()
+        file_menu.addAction(self.act_clean)
         file_menu.addSeparator()
         file_menu.addAction(self.act_close)
         edit_menu = bar.addMenu("Edit")
@@ -447,6 +459,7 @@ class MainWindow(QMainWindow):
         self.worker.scan_finished.connect(self._on_scan_finished)
         self.worker.verify_finished.connect(self._on_verify_finished)
         self.worker.apply_finished.connect(self._on_apply_finished)
+        self.worker.auto_cleanup_finished.connect(self._on_auto_cleanup_finished)
         self.worker.undo_finished.connect(self._on_undo_finished)
         self.worker.finished.connect(self._on_finished)
         self.worker.failed.connect(self._on_failed)
@@ -659,7 +672,8 @@ class MainWindow(QMainWindow):
         can_apply = not busy and pending > 0
         self.apply_button.setEnabled(can_apply)
         self.act_apply.setEnabled(can_apply)
-        for action in (self.act_add_files, self.act_add_folder, self.act_undo, self.act_settings):
+        for action in (self.act_add_files, self.act_add_folder, self.act_undo, self.act_settings,
+                       self.act_clean, self.act_empty_quarantine):
             action.setEnabled(not busy)
         self.act_verify.setEnabled(not busy and bool(self.session.bookmarks))
         self.act_reanalyze.setEnabled(not busy and bool(self.session.items))
@@ -951,6 +965,7 @@ class MainWindow(QMainWindow):
         if self._busy or self.session.pending_count == 0:
             return
         self._executing = True
+        self._auto_cleanup = None
         self._begin_task("Renaming")
         self.worker.apply(self.history)
 
@@ -983,6 +998,18 @@ class MainWindow(QMainWindow):
         self._pending_report = ("apply", report)
 
     @Slot(object)
+    def _on_auto_cleanup_finished(self, result: object) -> None:
+        """Automatic mode: the cleanup ran (own history batch) before the renames."""
+        self._auto_cleanup = result  # type: ignore[assignment]
+
+    @staticmethod
+    def _auto_cleanup_text(report: CleanupReport, action: str) -> str:
+        sm = report.summary()
+        if action == "delete":
+            return f"Cleanup: {_plural(sm['deleted'], 'file')} deleted"
+        return f"Cleanup: {_plural(sm['quarantined'], 'file')} quarantined"
+
+    @Slot(object)
     def _on_undo_finished(self, report: ExecutionReport | None) -> None:
         self._sync_shortcut_state(report)
         self._pending_report = ("undo", report)
@@ -1009,17 +1036,25 @@ class MainWindow(QMainWindow):
             return
         summary = report.summary()
         done = summary["done"]
+        auto, self._auto_cleanup = self._auto_cleanup, None
         if kind == "apply":
             text = f"Renamed {_plural(done, 'item')} · Undo ⌘Z"
+            if auto is not None:
+                text = f"{self._auto_cleanup_text(auto[0], self.settings.cleanup.action)} · {text}"
             if report.cancelled:
                 text = "Cancelled · " + text
         else:
             text = f"Undid {_plural(done, 'operation')}"
         self.statusBar().showMessage(text)
         problems = self._problem_lines(report)
+        if auto is not None:
+            problems = [f"CLEANUP ERROR: {c.path}\n    {c.message}" for c in auto[0].all_entries()
+                        if c.status == "error"] + problems
         if problems:
             title = "Apply finished with issues" if kind == "apply" else "Undo finished with issues"
             head = (f"{done} done, {summary['failed']} failed, {summary['skipped']} skipped.")
+            if auto is not None:
+                head += f" ({self._auto_cleanup_text(auto[0], self.settings.cleanup.action)}.)"
             self._show_problems(title, head, "\n\n".join(problems))
 
     @Slot(bool)
@@ -1156,6 +1191,7 @@ class MainWindow(QMainWindow):
         if self._busy:
             return
         dialog = PreferencesDialog(self.settings, self)
+        dialog.empty_quarantine_requested.connect(self.empty_quarantine_dialog)
         if dialog.exec() == PreferencesDialog.DialogCode.Accepted:
             self.apply_preferences(dialog.result_settings())
 
@@ -1188,6 +1224,62 @@ class MainWindow(QMainWindow):
         self._executing = True
         self._begin_task("Undoing")
         self.worker.undo_batch(self.history, batch_id)
+
+    # -- junk-file cleanup -------------------------------------------------------------------
+    def clean_directory(self) -> CleanupDialog | None:
+        """Open the Clean Directory dialog (detection starts at once; nothing is written)."""
+        if self._busy or self._cleanup_dialog is not None:
+            return None
+        dialog = CleanupDialog(self.session, self.history, self)
+        dialog.busy_changed.connect(self._set_dialog_busy)
+        dialog.finished.connect(lambda _r, d=dialog: self._cleanup_closed(d))
+        self._cleanup_dialog = dialog
+        dialog.open()
+        dialog.start_detection()
+        return dialog
+
+    def empty_quarantine_dialog(self) -> EmptyQuarantineDialog | None:
+        """Open the Empty Quarantine dialog (permanent deletion, typed confirmation)."""
+        if self._busy or self._quarantine_dialog is not None:
+            return None
+        dialog = EmptyQuarantineDialog(self.session, self.history, self)
+        dialog.busy_changed.connect(self._set_dialog_busy)
+        dialog.finished.connect(lambda _r, d=dialog: self._quarantine_closed(d))
+        self._quarantine_dialog = dialog
+        dialog.open()
+        dialog.start()
+        return dialog
+
+    def _set_dialog_busy(self, busy: bool) -> None:
+        self._dialog_busy = busy
+
+    def _quarantine_closed(self, dialog: EmptyQuarantineDialog) -> None:
+        self._quarantine_dialog = None
+        dialog.deleteLater()
+
+    def _cleanup_closed(self, dialog: CleanupDialog) -> None:
+        self._cleanup_dialog = None
+        roots = dialog.checked_roots()
+        changed = dialog.changed
+        dialog.deleteLater()
+        if changed:
+            self.refresh_after_cleanup(roots)
+
+    def refresh_after_cleanup(self, roots: list[Path]) -> None:
+        """After a cleanup or a restoration: drop vanished items, then re-verify or re-analyse."""
+        if self._busy:
+            return
+        self.session.prune_missing()
+        touched = [b for b in self.session.bookmarks
+                   if any(Path(b) == r or r in Path(b).parents or Path(b) in r.parents for r in roots)]
+        if touched:
+            self.verify(touched, background=True)
+        elif self.session.items:
+            self.reanalyze()
+        else:
+            self.model.reset()
+            self.folder_model.reset()
+            self._on_model_changed()
 
     # -- misc --------------------------------------------------------------------------------
     def _about(self) -> None:
@@ -1236,7 +1328,7 @@ class MainWindow(QMainWindow):
             log.warning("worker thread did not stop in time")
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self._executing:
+        if self._executing or self._dialog_busy:
             self.statusBar().showMessage("Renaming in progress: please wait.", 4000)
             event.ignore()
             return

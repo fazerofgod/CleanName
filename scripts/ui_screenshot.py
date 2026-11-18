@@ -11,6 +11,7 @@ explicit dark palette for the dark shots.
 Output in ``build/screenshots/``: files_light, files_dark, folders_dark, header_light, header_dark,
 empty_dark, menu_dark, new_items_dark, scan_dialog, scan_done_dark (real end of a Verify) and
 drop_done_dark (real end of a drag-and-drop add).
+Step 10b adds cleanup_dark (candidate tree), cleanup_report_dark and settings_cleanup_dark.
 A temporary CLEANNAME_HOME and temporary folders are used.
 """
 
@@ -143,6 +144,51 @@ def _extra_shots(dark, app, work: Path, out: Path) -> None:
     drop.close()
 
 
+def _cleanup_shots(app, work: Path, out: Path) -> None:
+    """Clean Directory (tree, then report) and Settings > Cleanup, on a throw-away tree."""
+    from cleanname.core.config import Settings
+    from cleanname.core.history import HistoryStore
+    from cleanname.core.session import Session
+    from cleanname.ui.cleanup_dialog import CleanupDialog
+    from cleanname.ui.preferences_dialog import PreferencesDialog
+
+    root = work / "cleanup" / "Dune.Part.Two.2024.2160p.UHD.BluRay-GROUP"
+    files = {"Dune.Part.Two.2024.mkv": 400_000, "Dune.Part.Two.2024.nfo": 2_300, "RARBG.url": 120,
+             "Thumbs.db": 18_000, "release.sfv": 300, "download.log": 4_200, "Subs/English.srt": 900,
+             "poster.jpg": 52_000, "Screenshots/shot1.png": 220_000, "Screenshots/shot2.png": 210_000,
+             "Sample/dune.sample.mkv": 8_000, "Visit-us.txt": 150, "Big.Sample.mkv": 90_000}
+    old = time.time() - 86400
+    for rel, size in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x" * size)
+        os.utime(p, (old, old))
+    session = Session(Settings())
+    dialog = CleanupDialog(session, HistoryStore(), roots=[root], confirm=lambda *_: True)
+    dialog.resize(1060, 720)
+    dialog.start_detection()
+    deadline = time.monotonic() + 30
+    while dialog.state != "ready" and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    dialog.show_protected_check.setChecked(True)
+    dialog.tree.expandAll()
+    dialog.refresh_summary()
+    _grab(dialog, app, out / "cleanup_dark.png")
+    dialog.clean_button.click()
+    while dialog.state != "report" and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    _grab(dialog, app, out / "cleanup_report_dark.png")
+    dialog.done_button.click()
+    dialog.deleteLater()
+    prefs = PreferencesDialog(Settings(), neurelease_available=False)
+    prefs.resize(880, 620)
+    prefs.tabs.setCurrentIndex(prefs.tabs.count() - 1)
+    _grab(prefs, app, out / "settings_cleanup_dark.png")
+    prefs.deleteLater()
+
+
 def main() -> int:
     work = Path(tempfile.mkdtemp(prefix="cleanname-shots-"))
     os.environ["CLEANNAME_HOME"] = str(work / "home")
@@ -194,6 +240,7 @@ def main() -> int:
     dark.set_view("files")
     _scan_shots(dark, app, work, out)
     _extra_shots(dark, app, work, out)
+    _cleanup_shots(app, work, out)
     dark.close()
     return 0
 

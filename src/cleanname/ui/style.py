@@ -424,6 +424,20 @@ def paint_drop_icon(p: QPainter, rect: QRectF, color: QColor) -> None:
     p.restore()
 
 
+def check_indicator_css(t: Theme, views: str = "QTreeView, QTableView") -> str:
+    """Visible check boxes in item views (the native indicator vanishes on a dark background)."""
+    parts = []
+    for sel in views.split(","):
+        sel = sel.strip()
+        parts.append(
+            f"{sel}::indicator {{ width: 13px; height: 13px; border-radius: 3px; "
+            f"border: 1px solid {css(t.dim)}; background: transparent; }}"
+            f"{sel}::indicator:checked {{ background: {css(t.accent)}; border-color: {css(t.accent)}; }}"
+            f"{sel}::indicator:indeterminate {{ background: {css(blend(t.window, t.accent, 0.5))}; "
+            f"border-color: {css(t.accent)}; }}")
+    return " ".join(parts)
+
+
 def apply_window_background(widget: QWidget, t: Theme) -> None:
     """Window colour (never pure black); only the Window role is set so the rest follows the system."""
     palette = QPalette()

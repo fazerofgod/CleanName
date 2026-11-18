@@ -1,0 +1,439 @@
+"""Step 10b interface: Clean Directory dialog, Empty Quarantine, Settings > Cleanup, auto mode at Apply."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+from PySide6.QtCore import Qt
+
+from cleanname.core.cleanup import list_quarantine
+from cleanname.core.config import Settings, load_settings, save_settings
+from cleanname.core.history import KIND_CLEANUP, KIND_EMPTY_QUARANTINE, KIND_UNDO, HistoryStore
+from cleanname.core.session import Session
+from cleanname.ui.cleanup_dialog import CleanupDialog, TypedConfirmDialog
+from cleanname.ui.main_window import MainWindow
+from cleanname.ui.preferences_dialog import PreferencesDialog
+from cleanname.ui.quarantine_dialog import EmptyQuarantineDialog
+from helpers import build_plex_tree, wait_worker
+
+OLD = time.time() - 86400
+CHECKED, UNCHECKED, PARTIAL = (Qt.CheckState.Checked, Qt.CheckState.Unchecked,
+                               Qt.CheckState.PartiallyChecked)
+
+FILES = {
+    "R/Movie.mkv": 100_000, "R/Movie.nfo": 7, "R/a.url": 5, "R/b.log": 9, "R/c.sfv": 3,
+    "R/poster.jpg": 4, "R/Sample/s.mkv": 100, "R/Sample/p.png": 4, "R/Big.sample.mkv": 60_000,
+}
+
+
+def make(root: Path, files: dict[str, int]) -> Path:
+    for rel, size in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(os.urandom(1) * size)
+        os.utime(p, (OLD, OLD))
+    return root
+
+
+def snap(root: Path) -> dict[str, tuple[bool, str]]:
+    out = {}
+    for p in sorted(root.rglob("*")):
+        digest = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else ""
+        out[str(p.relative_to(root))] = (p.is_dir(), digest)
+    return out
+
+
+@pytest.fixture
+def root(tmp_path: Path) -> Path:
+    return make(tmp_path / "dl", FILES)
+
+
+@pytest.fixture
+def session(root: Path) -> Session:
+    s = Session(Settings())
+    s.input_paths = [root]
+    return s
+
+
+def open_dialog(qtbot, session: Session, **kw) -> CleanupDialog:
+    dialog = CleanupDialog(session, HistoryStore(), **kw)
+    qtbot.addWidget(dialog)
+    dialog.start_detection()
+    qtbot.waitUntil(lambda: dialog.state == "ready", timeout=30000)
+    return dialog
+
+
+def file_row(dialog: CleanupDialog, name: str):
+    return next(item for c, item in dialog._file_items if c.name == name)
+
+
+def wait_state(qtbot, dialog, state: str) -> None:
+    qtbot.waitUntil(lambda: dialog.state == state, timeout=30000)
+
+
+# -- tree and selection ----------------------------------------------------------------------------
+
+def test_default_selection_and_tristate(qtbot, session: Session) -> None:
+    d = open_dialog(qtbot, session)
+    assert d.tree.headerItem().text(0) == "Name"
+    assert [d.tree.headerItem().text(i) for i in range(5)] == ["Name", "Location", "Size", "Rule", "Action"]
+    l1, l2 = d.level_item(1), d.level_item(2)
+    assert l1.checkState(0) == CHECKED and l2.checkState(0) == UNCHECKED
+    assert {n for n in ("a.url", "b.log", "c.sfv") if file_row(d, n).checkState(0) == CHECKED} == {
+        "a.url", "b.log", "c.sfv"}
+    assert file_row(d, "Movie.nfo").checkState(0) == UNCHECKED
+    assert "Level 1" in l1.text(0) and "3 files" in l1.text(0) and "B" in l1.text(0)
+    d.refresh_summary()
+    assert d.summary_label.text().startswith("3 files selected")
+    assert d.clean_button.text() == "Clean 3 Files" and d.clean_button.isEnabled()
+    # one file of a category -> partially checked category and level
+    file_row(d, "a.url").setCheckState(0, UNCHECKED)
+    web = next(l1.child(i) for i in range(l1.childCount()) if l1.child(i).data(0, Qt.ItemDataRole.UserRole) == "web_shortcuts")
+    assert web.checkState(0) == UNCHECKED and l1.checkState(0) == PARTIAL
+    l2.setCheckState(0, CHECKED)  # a level click checks every file below
+    assert file_row(d, "Movie.nfo").checkState(0) == CHECKED
+    assert all(item.checkState(0) == CHECKED for c, item in d._file_items if c.level == 2)
+    qtbot.waitUntil(lambda: d.clean_button.text() == "Clean 5 Files")  # coalesced update
+    assert file_row(d, "p.png").text(1) == "dl/R/Sample" and file_row(d, "a.url").text(1) == "dl/R"
+
+
+def test_select_buttons(qtbot, session: Session) -> None:
+    d = open_dialog(qtbot, session)
+    d.level2_button.click()
+    levels = {c.name: item.checkState(0) for c, item in d._file_items}
+    assert levels["Movie.nfo"] == CHECKED and levels["a.url"] == UNCHECKED
+    d.none_button.click()
+    assert d.selected_paths() == set() and not d.clean_button.isEnabled()
+    assert d.clean_button.text() == "Clean 0 Files"
+    d.level1_button.click()
+    assert {c.name for c in d.selected_candidates()} == {"a.url", "b.log", "c.sfv"}
+    assert d.summary_label.text().startswith("3 files selected")
+
+
+def test_show_protected_and_ignored(qtbot, session: Session) -> None:
+    d = open_dialog(qtbot, session)
+    protected, ignored = d.extra_group("protected"), d.extra_group("ignored")
+    assert protected is not None and protected.isHidden()
+    d.show_protected_check.setChecked(True)
+    assert not protected.isHidden()
+    reasons = {protected.child(i).text(0): protected.child(i).text(4) for i in range(protected.childCount())}
+    assert reasons["Movie.mkv"] == "protected (video)"
+    assert "Plex artwork" in reasons["poster.jpg"]
+    assert "possible sample — not certified" in reasons["Big.sample.mkv"]
+    assert protected.child(0).flags() & Qt.ItemFlag.ItemIsUserCheckable == Qt.ItemFlag(0)  # greyed, no box
+    assert ignored is None or ignored.isHidden() is False
+    d.show_protected_check.setChecked(False)
+    assert protected.isHidden()
+
+
+def test_nothing_written_before_clean(qtbot, session: Session, root: Path, tmp_path: Path,
+                                      _isolated_home: Path) -> None:
+    before = snap(root)
+    d = open_dialog(qtbot, session)
+    d.level2_button.click()
+    d.none_button.click()
+    d.set_action("delete")
+    assert snap(root) == before and not _isolated_home.exists()
+    assert d.state == "ready"
+
+
+def test_root_notes_refused_and_expanded(qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    make(home / "Downloads", {"Film.2020.1080p-GRP/F.mkv": 500, "Film.2020.1080p-GRP/a.url": 5, "loose.url": 5})
+    monkeypatch.setenv("HOME", str(home))
+    s = Session(Settings())
+    d = open_dialog(qtbot, s, roots=[home / "Downloads", home, tmp_path / "missing"])
+    texts = [d.roots_list.item(i).text() for i in range(3)]
+    assert "protected folder" in texts[0] and "1 release sub-folder" in texts[0]
+    assert "refused" in texts[1] and "cannot read" in texts[2]
+    assert d.roots_list.item(1).checkState() == UNCHECKED
+    assert [c.name for c, _ in d._file_items] == ["a.url"]
+    assert d.extra_group("errors") is not None
+
+
+# -- cleaning ---------------------------------------------------------------------------------------
+
+def test_quarantine_end_to_end_then_restore(qtbot, session: Session, root: Path) -> None:
+    before = snap(root)
+    asked: list[tuple[str, str]] = []
+    d = open_dialog(qtbot, session, confirm=lambda t, m: asked.append((t, m)) or True)
+    d.clean_button.click()
+    wait_state(qtbot, d, "report")
+    assert asked and asked[0][1] == "Move 3 files (17 B) to quarantine? You can restore them from History."
+    for name in ("a.url", "b.log", "c.sfv"):
+        assert not (root / "R" / name).exists()
+    assert (root / "R/Movie.nfo").exists() and (root / "R/Movie.mkv").exists()
+    rows = {d.report_tree.topLevelItem(i).text(0): d.report_tree.topLevelItem(i).text(2)
+            for i in range(d.report_tree.topLevelItemCount())}
+    assert rows["a.url"] == "quarantined" and set(rows) == {"a.url", "b.log", "c.sfv"}
+    assert "Processed 3" in d.report_summary.text() and "Moved to quarantine" in d.report_summary.text()
+    assert d.restore_button.isEnabled() and d.changed
+    assert [b.kind for b in HistoryStore().list_batches()] == [KIND_CLEANUP]
+    d.restore_button.click()
+    qtbot.waitUntil(lambda: d.restored, timeout=30000)
+    wait_state(qtbot, d, "report")
+    assert snap(root) == before  # byte-identical, quarantine folders gone
+    assert "Restored 3 files" in d.report_note.text() and not d.restore_button.isEnabled()
+    assert [b.kind for b in HistoryStore().list_batches()][0] == KIND_UNDO
+    d.done_button.click()
+    assert d.result() == d.DialogCode.Accepted
+
+
+def test_clean_declined_does_nothing(qtbot, session: Session, root: Path) -> None:
+    before = snap(root)
+    d = open_dialog(qtbot, session, confirm=lambda t, m: False)
+    d.clean_button.click()
+    assert d.state == "ready" and snap(root) == before and not HistoryStore().list_batches()
+
+
+def test_delete_requires_typed_confirmation(qtbot, session: Session, root: Path) -> None:
+    session.settings.cleanup.action = "delete"
+    texts: list[str] = []
+    answers = iter([False, True])
+    d = open_dialog(qtbot, session, confirm_delete=lambda t: texts.append(t) or next(answers))
+    assert d.action == "delete" and not d.warning_label.isHidden()
+    assert d.action_control.current() == 1
+    d.clean_button.click()  # declined: nothing happens
+    assert (root / "R/a.url").exists() and d.state == "ready"
+    d.clean_button.click()
+    wait_state(qtbot, d, "report")
+    assert texts[0].startswith("Permanently delete 3 files") and "cannot be undone" in texts[0]
+    assert not (root / "R/a.url").exists() and not (root / ".cleanname-quarantine").exists()
+    assert not d.restore_button.isVisibleTo(d) and "cannot be restored" in d.report_note.text()
+    assert "Reclaimed" in d.report_summary.text()
+    rows = {d.report_tree.topLevelItem(i).text(0): d.report_tree.topLevelItem(i).text(2)
+            for i in range(d.report_tree.topLevelItemCount())}
+    assert rows["a.url"] == "deleted"
+
+
+def test_footer_action_switch_shows_warning(qtbot, session: Session) -> None:
+    d = open_dialog(qtbot, session)
+    assert d.action == "quarantine" and d.warning_label.isHidden()
+    d.action_control.buttons[1].click()
+    assert d.action == "delete" and not d.warning_label.isHidden()
+    assert file_row(d, "a.url").text(4) == "Delete permanently"
+    d.action_control.buttons[0].click()
+    assert d.warning_label.isHidden() and file_row(d, "a.url").text(4) == "Quarantine"
+
+
+def test_typed_confirm_dialog_needs_the_word(qtbot) -> None:
+    dialog = TypedConfirmDialog("Delete", "Sure?")
+    qtbot.addWidget(dialog)
+    assert not dialog.confirm_button.isEnabled()
+    dialog.edit.setText("delet")
+    assert not dialog.confirm_button.isEnabled()
+    dialog.edit.setText("delete")
+    assert dialog.confirm_button.isEnabled()
+    assert "Permanent — cannot be undone" == dialog.warning_label.text()
+
+
+def test_export_report_json(qtbot, session: Session, tmp_path: Path) -> None:
+    out = tmp_path / "report.json"
+    d = open_dialog(qtbot, session, confirm=lambda t, m: True, save_path=lambda name: str(out))
+    d.clean_button.click()
+    wait_state(qtbot, d, "report")
+    d.export_button.click()
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["action"] == "quarantine" and data["summary"]["quarantined"] == 3
+    assert data["batch_id"] and len(data["candidates"]) >= 3 and data["protected"]
+    assert str(out) in d.report_note.text()
+
+
+def test_close_blocked_while_detecting_cancels(qtbot, session: Session) -> None:
+    d = CleanupDialog(session, HistoryStore())
+    qtbot.addWidget(d)
+    d.start_detection()
+    d.reject()  # cancel requested, closes once the worker answers
+    qtbot.waitUntil(lambda: d.result() == d.DialogCode.Rejected, timeout=30000)
+
+
+# -- Empty Quarantine -----------------------------------------------------------------------------
+
+def test_empty_quarantine_with_confirmation(qtbot, session: Session, root: Path) -> None:
+    d = open_dialog(qtbot, session, confirm=lambda t, m: True)
+    d.clean_button.click()
+    wait_state(qtbot, d, "report")
+    d.done_button.click()
+    assert list_quarantine(root, session.settings).files
+    answers = iter([False, True])
+    asked: list[str] = []
+    q = EmptyQuarantineDialog(session, HistoryStore(), confirm_delete=lambda t: asked.append(t) or next(answers))
+    qtbot.addWidget(q)
+    q.start()
+    qtbot.waitUntil(lambda: q.state == "ready", timeout=30000)
+    assert q.table.rowCount() == 1 and q.table.item(0, 1).text() == "3" and q.empty_button.isEnabled()
+    assert "reversible" not in q.intro_label.text().lower() and "no longer be restored" in q.intro_label.text()
+    q.empty_button.click()  # declined
+    assert q.state == "ready" and list_quarantine(root, session.settings).files
+    q.empty_button.click()
+    qtbot.waitUntil(lambda: q.state == "done", timeout=30000)
+    assert asked[0].startswith("Permanently delete 3 files") and "cannot be undone" in asked[0]
+    assert "Permanently deleted 3 files" in q.status_label.text() and "cannot be undone" in q.status_label.text()
+    assert not (root / ".cleanname-quarantine").exists()
+    assert HistoryStore().list_batches()[0].kind == KIND_EMPTY_QUARANTINE
+
+
+def test_empty_quarantine_when_nothing(qtbot, session: Session) -> None:
+    q = EmptyQuarantineDialog(session, HistoryStore())
+    qtbot.addWidget(q)
+    q.start()
+    qtbot.waitUntil(lambda: q.state == "ready", timeout=30000)
+    assert q.status_label.text() == "The quarantine is empty." and not q.empty_button.isEnabled()
+
+
+# -- Settings > Cleanup ---------------------------------------------------------------------------
+
+def test_settings_cleanup_tab_persists(qtbot, tmp_path: Path) -> None:
+    s = Settings()
+    dialog = PreferencesDialog(s, neurelease_available=False)
+    qtbot.addWidget(dialog)
+    names = [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())]
+    assert names[-1] == "Cleanup"
+    assert dialog.cleanup_mode_combo.currentData() == "dry_run"
+    assert dialog.cleanup_action_combo.currentData() == "quarantine" and dialog.cleanup_action_warning.isHidden()
+    t = dialog.cleanup_table
+    assert t.rowCount() == 11 and [t.horizontalHeaderItem(i).text() for i in range(5)] == [
+        "Category", "Level", "Description", "Enabled", "Auto"]
+    assert t.item(0, 4).checkState() == CHECKED and t.item(0, 4).text() == ""
+    assert t.item(4, 4).checkState() == UNCHECKED and t.item(4, 4).text() == "only when explicitly enabled"
+    assert "Automatic" in dialog.cleanup_mode_note.text() and "Apply" in dialog.cleanup_mode_note.text()
+
+    dialog.cleanup_mode_combo.setCurrentIndex(dialog.cleanup_mode_combo.findData("auto"))
+    dialog.cleanup_action_combo.setCurrentIndex(dialog.cleanup_action_combo.findData("delete"))
+    assert not dialog.cleanup_action_warning.isHidden()
+    t.item(4, 4).setCheckState(CHECKED)  # text_metadata auto
+    t.item(1, 3).setCheckState(UNCHECKED)  # web_shortcuts disabled
+    out = dialog.result_settings()
+    assert out.cleanup.mode == "auto" and out.cleanup.action == "delete"
+    assert out.cleanup.categories.text_metadata.auto and not out.cleanup.categories.web_shortcuts.enabled
+    assert out.cleanup.categories.logs.auto  # untouched
+    path = tmp_path / "settings.json"
+    save_settings(out, path)
+    again = load_settings(path)
+    assert again.cleanup.mode == "auto" and again.cleanup.categories.text_metadata.auto
+    reopened = PreferencesDialog(again, neurelease_available=False)
+    qtbot.addWidget(reopened)
+    assert reopened.cleanup_mode_combo.currentData() == "auto"
+    assert reopened.cleanup_table.item(4, 4).checkState() == CHECKED
+    assert reopened.cleanup_table.item(1, 3).checkState() == UNCHECKED
+    reopened.restore_defaults()
+    assert reopened.cleanup_mode_combo.currentData() == "dry_run"
+    assert reopened.cleanup_action_combo.currentData() == "quarantine"
+    assert reopened.cleanup_table.item(4, 4).checkState() == UNCHECKED
+    assert reopened.cleanup_table.item(1, 3).checkState() == CHECKED
+    assert reopened.result_settings().cleanup == Settings().cleanup
+
+
+def test_settings_empty_quarantine_button_signals(qtbot) -> None:
+    dialog = PreferencesDialog(Settings(), neurelease_available=False)
+    qtbot.addWidget(dialog)
+    with qtbot.waitSignal(dialog.empty_quarantine_requested):
+        dialog.empty_quarantine_button.click()
+
+
+# -- main window ----------------------------------------------------------------------------------
+
+JUNK = {"a.url": 5, "Thumbs.db": 6, "notes.nfo": 7}
+
+
+@pytest.fixture
+def dl(tmp_path: Path) -> Path:
+    dl = build_plex_tree(tmp_path)
+    make(dl, {f"{k}": v for k, v in JUNK.items()})
+    for p in dl.rglob("*"):
+        if p.is_file():
+            os.utime(p, (OLD, OLD))
+    return dl
+
+
+def _load(window: MainWindow, qtbot, dl: Path) -> None:
+    with wait_worker(qtbot, window.worker.finished):
+        window.add_paths([dl])
+    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+
+
+def _apply(window: MainWindow, qtbot) -> None:
+    with wait_worker(qtbot, window.worker.apply_finished):
+        window.apply_button.click()
+    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+
+
+def test_menu_entries_and_actions(qtbot) -> None:
+    window = MainWindow(Settings())
+    qtbot.addWidget(window)
+    assert window.act_clean.text() == "Clean Directory…" and window.act_clean.shortcut().toString() == "Ctrl+Shift+K"
+    assert window.act_empty_quarantine.text() == "Empty Quarantine…"
+    file_menu = next(a.menu() for a in window.menuBar().actions() if a.text() == "File")
+    assert window.act_clean in file_menu.actions()
+    assert window.act_clean in window.header.menu.actions()
+
+
+def test_auto_mode_at_apply_cleans_auto_categories_only(qtbot, dl: Path, tmp_path: Path) -> None:
+    s = Settings()
+    s.cleanup.mode = "auto"
+    window = MainWindow(s, state_path=tmp_path / "ui_state.json")
+    qtbot.addWidget(window)
+    window._show_problems = lambda *a: None
+    _load(window, qtbot, dl)
+    assert (dl / "a.url").exists()
+    _apply(window, qtbot)
+    # level 1 (auto by default) gone, level 2 (.nfo of the notes) kept: no auto flag
+    assert not (dl / "a.url").exists() and not (dl / "Thumbs.db").exists()
+    assert (dl / "notes.nfo").exists()
+    kinds = [b.kind for b in HistoryStore().list_batches()]
+    assert kinds.count("cleanup") == 1 and kinds.count("apply") == 1  # two separate batches
+    assert kinds.index("apply") < kinds.index("cleanup")  # newest first: the cleanup ran first
+    message = window.statusBar().currentMessage()
+    assert message.startswith("Cleanup: 2 files quarantined · Renamed ")
+    assert (dl / "The Matrix (1999)" / "The Matrix (1999).mkv").is_file()  # the renames still happen
+    assert not [i for i in window.session.items if not os.path.lexists(i.source)]
+
+
+def test_auto_mode_level2_needs_explicit_auto(qtbot, dl: Path, tmp_path: Path) -> None:
+    s = Settings()
+    s.cleanup.mode = "auto"
+    s.cleanup.categories.text_metadata.auto = True
+    window = MainWindow(s, state_path=tmp_path / "ui_state.json")
+    qtbot.addWidget(window)
+    window._show_problems = lambda *a: None
+    _load(window, qtbot, dl)
+    _apply(window, qtbot)
+    assert not (dl / "notes.nfo").exists()  # explicit level 2 auto
+    assert not (dl / "a.url").exists()
+    assert next(dl.rglob("*.mkv"), None) is not None  # videos are never touched
+    assert [b.kind for b in HistoryStore().list_batches()].count("cleanup") == 1
+
+
+def test_default_mode_apply_unchanged(qtbot, dl: Path, tmp_path: Path) -> None:
+    window = MainWindow(Settings(), state_path=tmp_path / "ui_state.json")
+    qtbot.addWidget(window)
+    _load(window, qtbot, dl)
+    _apply(window, qtbot)
+    assert (dl / "a.url").exists() and (dl / "Thumbs.db").exists()
+    assert [b.kind for b in HistoryStore().list_batches()] == ["apply"]
+    assert window.statusBar().currentMessage().startswith("Renamed ")
+
+
+def test_window_refreshes_after_cleanup(qtbot, dl: Path, tmp_path: Path, monkeypatch) -> None:
+    window = MainWindow(Settings(), state_path=tmp_path / "ui_state.json")
+    qtbot.addWidget(window)
+    _load(window, qtbot, dl)
+    nfo = [i for i in window.session.items if i.source.name.endswith(".nfo")]
+    assert nfo
+    monkeypatch.setattr(CleanupDialog, "_ask", lambda self, t, m: True)
+    dialog = window.clean_directory()
+    assert dialog is not None and window.clean_directory() is None  # one at a time
+    qtbot.waitUntil(lambda: dialog.state == "ready", timeout=30000)
+    dialog.level2_button.click()
+    with wait_worker(qtbot, window.worker.finished):
+        dialog.clean_button.click()
+        wait_state(qtbot, dialog, "report")
+        dialog.done_button.click()
+    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    assert not any(i.source.suffix == ".nfo" for i in window.session.items)
+    assert not (dl / "notes.nfo").exists()

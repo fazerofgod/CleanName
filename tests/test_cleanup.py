@@ -147,11 +147,12 @@ def test_dry_run_changes_nothing(root: Path, settings: Settings, tmp_path: Path)
     assert not (tmp_path / "cleanname_home").exists()
 
 
-def test_refused_roots(tmp_path: Path, settings: Settings) -> None:
+def test_refused_roots(tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
     link = tmp_path / "link"
     link.symlink_to(tmp_path)
-    for bad in (Path("/"), Path.home(), Path.home() / "Downloads", Path("/Volumes/X"),
-                tmp_path / "missing", link):
+    for bad in (Path("/"), Path.home(), Path("/Volumes/X"), tmp_path / "missing", link):
         rep = detect([bad], settings)
         assert not rep.roots and rep.errors and rep.errors[0].rule == "root-refused", bad
 
