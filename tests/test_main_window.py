@@ -16,7 +16,7 @@ from cleanname.core.models import ItemStatus
 from cleanname.ui.main_window import MainWindow, run_gui
 from cleanname.ui.shortcuts_panel import ShortcutsPanel
 from cleanname.ui.table_model import COL_CONTENT, COL_TRANSFORMED, FILE_COLUMNS
-from helpers import BB, MATRIX, build_plex_tree, dir_names, file_contents
+from helpers import wait_worker, BB, MATRIX, build_plex_tree, dir_names, file_contents
 
 EP3 = "Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv"
 
@@ -38,7 +38,7 @@ def _idle(window: MainWindow, qtbot) -> None:
 
 
 def _load(window: MainWindow, qtbot, dl: Path) -> None:
-    with qtbot.waitSignal(window.worker.finished, timeout=30000):
+    with wait_worker(qtbot, window.worker.finished):
         window.add_paths([dl])
     _idle(window, qtbot)
 
@@ -72,7 +72,7 @@ def _select(window: MainWindow, name: str) -> None:
 
 
 def _verify(window: MainWindow, qtbot, paths: list[str] | None = None) -> None:
-    with qtbot.waitSignal(window.worker.verify_finished, timeout=30000):
+    with wait_worker(qtbot, window.worker.verify_finished):
         window.verify(paths)
     _idle(window, qtbot)
 
@@ -88,7 +88,8 @@ def test_no_mode_actions_and_no_checkbox_column(window: MainWindow) -> None:
     assert "include" not in FILE_COLUMNS and "include" not in window.model.columns()
     assert window.view_actions["files"].shortcut().toString() == "Ctrl+1"
     assert window.view_actions["folders"].shortcut().toString() == "Ctrl+2"
-    assert window.apply_button.text() == "Apply (0)" and not window.apply_button.isEnabled()
+    assert window.apply_button.text() == "Apply" and not window.apply_button.isEnabled()
+    assert window.header.apply_caption.text() == "Nothing to apply"
     assert window.act_undo.text() == "Undo Last Apply" and window.act_undo.shortcut().toString() == "Ctrl+Z"
     assert window.act_verify.shortcut().toString() == "Ctrl+R"
 
@@ -101,7 +102,7 @@ def test_empty_state_then_tree(window: MainWindow, qtbot, dl: Path) -> None:
 
 
 def test_drop_urls_adds_items_and_analyzes(window: MainWindow, qtbot, dl: Path) -> None:
-    with qtbot.waitSignal(window.worker.finished, timeout=30000):
+    with wait_worker(qtbot, window.worker.finished):
         _drop(window, [dl])
     _idle(window, qtbot)
     assert window.session.items
@@ -257,27 +258,32 @@ def test_verify_lists_only_what_must_be_renamed(window: MainWindow, qtbot, tmp_p
     assert all(lib not in i.source.parents for i in window.session.items)
     assert any(MATRIX in str(i.source) for i in window.session.items)
     message = window.statusBar().currentMessage()
-    assert message.startswith("Verified 2 folders: ") and message.endswith("1 already compliant")
+    assert message.startswith("Verified 2 shortcuts · ") and "1 already compliant" in message
     assert window.shortcuts.badge_of(str(dl)) > 0 and window.shortcuts.badge_of(str(lib)) is None
-    assert window.apply_button.text() == f"Apply ({window.session.pending_count})"
+    assert window.header.apply_caption.text() == f"{window.session.pending_count} changes"
     assert window.session.pending_count > 0
 
 
-def test_verify_only_selected_and_double_click(window: MainWindow, qtbot, tmp_path: Path, dl: Path) -> None:
+def test_verify_all_and_double_click_single(window: MainWindow, qtbot, tmp_path: Path, dl: Path) -> None:
     other = tmp_path / "other"
     (other / "Dune.2021.2160p.BluRay-GRP").mkdir(parents=True)
     (other / "Dune.2021.2160p.BluRay-GRP" / "Dune.2021.2160p.BluRay-GRP.mkv").write_bytes(b"d")
     window.add_shortcuts([dl, other])
-    window.shortcuts.list.item(1).setSelected(True)
-    with qtbot.waitSignal(window.worker.verify_finished, timeout=30000):
-        window.verify()  # the selection is verified
+    window.shortcuts.list.item(1).setSelected(True)  # the selection no longer restricts Verify
+    assert window.shortcuts.verify_button.text() == "Verify All"
+    with wait_worker(qtbot, window.worker.verify_finished):
+        window.verify()
     _idle(window, qtbot)
-    assert window.statusBar().currentMessage().startswith("Verified 1 folder: ")
-    assert all(MATRIX not in str(i.source) for i in window.session.items)
-    with qtbot.waitSignal(window.worker.verify_finished, timeout=30000):
+    assert window.statusBar().currentMessage().startswith("Verified 2 shortcuts · ")
+    assert any(MATRIX in str(i.source) for i in window.session.items)
+    assert any(other in i.source.parents for i in window.session.items)
+    window.session.clear()
+    with wait_worker(qtbot, window.worker.verify_finished):
         window.shortcuts.list.itemDoubleClicked.emit(window.shortcuts.list.item(0))
     _idle(window, qtbot)
+    assert window.statusBar().currentMessage().startswith("Verified 1 shortcut · ")
     assert any(MATRIX in str(i.source) for i in window.session.items)
+    assert all(other not in i.source.parents for i in window.session.items)
 
 
 def test_verify_disabled_without_shortcuts(window: MainWindow) -> None:
@@ -292,10 +298,10 @@ def test_apply_end_to_end_then_undo(window: MainWindow, qtbot, tmp_path: Path, d
     monkeypatch.setattr(window, "_show_problems", lambda *a: dialogs.append(a[2]))
     _load(window, qtbot, dl)
     pending = window.session.pending_count
-    assert pending > 0 and window.apply_button.text() == f"Apply ({pending})"
+    assert pending > 0 and window.header.apply_caption.text() == f"{pending} changes"
     assert window.apply_button.isEnabled() and window.act_apply.shortcut().toString() == "Ctrl+Return"
 
-    with qtbot.waitSignal(window.worker.apply_finished, timeout=30000):
+    with wait_worker(qtbot, window.worker.apply_finished):
         window.apply_button.click()
         assert window.is_busy and not window.apply_button.isEnabled()
         assert window.cancel_button.isVisibleTo(window) and window.progress_bar.isVisibleTo(window)
@@ -312,11 +318,12 @@ def test_apply_end_to_end_then_undo(window: MainWindow, qtbot, tmp_path: Path, d
     assert sorted(file_contents(dl).values()) == sorted(before_files.values())  # contents intact
     message = window.statusBar().currentMessage()
     assert message.startswith("Renamed ") and message.endswith(" items · Undo ⌘Z")
-    assert window.apply_button.text() == "Apply (0)" and not window.apply_button.isEnabled()
+    assert window.apply_button.text() == "Apply" and not window.apply_button.isEnabled()
+    assert window.header.apply_caption.text() == "Nothing to apply"
 
     monkeypatch.setattr(window, "_ask", lambda title, text: asked.append(text) or True)
     asked: list[str] = []
-    with qtbot.waitSignal(window.worker.undo_finished, timeout=30000):
+    with wait_worker(qtbot, window.worker.undo_finished):
         window.act_undo.trigger()
     _idle(window, qtbot)
     assert asked and asked[0].startswith("Undo the last Apply (") and asked[0].endswith(" operations)?")
@@ -330,7 +337,7 @@ def test_undo_declined_or_nothing_to_undo(window: MainWindow, qtbot, tmp_path: P
     window.undo_last()
     assert window.statusBar().currentMessage() == "Nothing to undo."
     _load(window, qtbot, dl)
-    with qtbot.waitSignal(window.worker.apply_finished, timeout=30000):
+    with wait_worker(qtbot, window.worker.apply_finished):
         window.apply()
     _idle(window, qtbot)
     snapshot = file_contents(dl)
@@ -346,7 +353,7 @@ def test_apply_reports_skipped_conflicts(window: MainWindow, qtbot, tmp_path: Pa
     blocker.write_bytes(b"in the way")
     dialogs: list[tuple] = []
     monkeypatch.setattr(window, "_show_problems", lambda *a: dialogs.append(a))
-    with qtbot.waitSignal(window.worker.apply_finished, timeout=30000):
+    with wait_worker(qtbot, window.worker.apply_finished):
         window.apply()
     _idle(window, qtbot)
     assert dialogs and "skipped" in dialogs[0][1] or "failed" in dialogs[0][1]
@@ -358,7 +365,7 @@ def test_apply_reports_skipped_conflicts(window: MainWindow, qtbot, tmp_path: Pa
 def test_apply_disabled_while_analyzing(window: MainWindow, qtbot, dl: Path) -> None:
     _load(window, qtbot, dl)
     assert window.apply_button.isEnabled()
-    with qtbot.waitSignal(window.worker.finished, timeout=30000):
+    with wait_worker(qtbot, window.worker.finished):
         window.reanalyze()
         assert window.is_busy
         assert not window.apply_button.isEnabled() and not window.act_apply.isEnabled()
@@ -377,7 +384,7 @@ def test_apply_with_nothing_pending_does_nothing(window: MainWindow) -> None:
 
 def test_actions_disabled_while_analyzing(window: MainWindow, qtbot, dl: Path, tmp_path: Path) -> None:
     window.add_shortcuts([dl])
-    with qtbot.waitSignal(window.worker.finished, timeout=30000):
+    with wait_worker(qtbot, window.worker.finished):
         window.add_paths([dl])
         assert window.is_busy
         for action in (window.act_add_files, window.act_add_folder, window.act_reanalyze, window.act_verify,
@@ -407,7 +414,7 @@ def test_limit_exceeded_asks_then_rescans(window: MainWindow, qtbot, dl: Path, m
     window.settings.scan.max_items = 3
     questions: list[str] = []
     monkeypatch.setattr(window, "_ask", lambda title, text: questions.append(text) or True)
-    with qtbot.waitSignal(window.worker.finished, timeout=30000):
+    with wait_worker(qtbot, window.worker.finished):
         window.add_paths([dl])
     qtbot.waitUntil(lambda: not window.is_busy and len(window.session.items) > 3, timeout=30000)
     assert "more than 3 items" in questions[0]
@@ -416,7 +423,7 @@ def test_limit_exceeded_asks_then_rescans(window: MainWindow, qtbot, dl: Path, m
 def test_limit_exceeded_declined_adds_nothing(window: MainWindow, qtbot, dl: Path, monkeypatch) -> None:
     window.settings.scan.max_items = 3
     monkeypatch.setattr(window, "_ask", lambda title, text: False)
-    with qtbot.waitSignal(window.worker.finished, timeout=30000):
+    with wait_worker(qtbot, window.worker.finished):
         window.add_paths([dl])
     _idle(window, qtbot)
     assert window.session.items == []

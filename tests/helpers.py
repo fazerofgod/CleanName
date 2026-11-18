@@ -3,7 +3,40 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+
+from PySide6.QtCore import QObject, Qt, Slot
+
+
+class _Latch(QObject):
+    """UI-thread receiver: a queued connection keeps the slot (and pytest-qt timers) in the main thread."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fired = False
+
+    @Slot()
+    def hit(self, *_args: object) -> None:
+        self.fired = True
+
+
+@contextmanager
+def wait_worker(qtbot, signal, timeout: int = 30000) -> Iterator[None]:
+    """Like ``qtbot.waitSignal`` for a worker-thread signal, without a direct (cross-thread) connection.
+
+    ``qtbot.waitSignal`` connects a plain callable, which runs in the emitting thread and stops its
+    QTimer from there ("QObject::killTimer: Timers cannot be stopped from another thread").
+    """
+    latch = _Latch()
+    signal.connect(latch.hit, Qt.ConnectionType.QueuedConnection)
+    try:
+        yield
+        qtbot.waitUntil(lambda: latch.fired, timeout=timeout)
+    finally:
+        signal.disconnect(latch.hit)
+        latch.deleteLater()
 
 
 def make_tree(root: Path, relpaths: list[str]) -> None:

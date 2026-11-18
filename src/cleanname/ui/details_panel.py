@@ -88,7 +88,7 @@ class DetailsPanel(QScrollArea):
         """Rebuild the content for ``item`` (None: nothing; ``selected_count`` > 1: summary)."""
         body = QWidget()
         layout = QVBoxLayout(body)
-        style.compact(layout)
+        style.compact(layout, style.PANEL_MARGIN)
         self._item_id = item.id if item is not None and selected_count == 1 else None
         if item is None or selected_count != 1:
             text = "No selection" if selected_count == 0 or item is None else f"{selected_count} items selected"

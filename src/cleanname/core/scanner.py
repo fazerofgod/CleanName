@@ -49,8 +49,10 @@ def _real(path: Path | str) -> str:
 class _Scanner:
     def __init__(self, settings: Settings, mode: Mode, existing: set[Path] | None,
                  cancel: threading.Event | None, progress: Callable[[int], None] | None,
-                 allow_exceed_limit: bool, folder_behavior: str | None = None) -> None:
+                 allow_exceed_limit: bool, folder_behavior: str | None = None,
+                 on_path: Callable[[Path, bool], None] | None = None) -> None:
         self.settings = settings
+        self.on_path = on_path
         self.scan = settings.scan
         self.cancel = cancel
         self.progress = progress
@@ -150,6 +152,8 @@ class _Scanner:
             if kind is None:
                 continue
             is_dir, traversable = kind
+            if self.on_path is not None:
+                self.on_path(path, is_dir)
             if is_dir:
                 if add_folders:
                     self._add(path, True)
@@ -182,6 +186,8 @@ class _Scanner:
                 if kind is None:
                     continue
                 is_dir, _ = kind
+                if self.on_path is not None:
+                    self.on_path(path, is_dir)
                 if not is_dir:
                     self._add(path, False)
                     continue
@@ -202,13 +208,15 @@ def scan(
     progress: Callable[[int], None] | None = None,
     allow_exceed_limit: bool = False,
     folder_behavior: str | None = None,
+    on_path: Callable[[Path, bool], None] | None = None,
 ) -> ScanResult:
     """Scan dropped ``paths`` into items (read-only, deterministic, case-insensitive order).
 
     ``folder_behavior`` ("itself", "contents" or "both") overrides the configured one.
+    ``on_path(path, is_dir)`` is called for every entry visited (not filtered, not skipped).
     """
     return _Scanner(settings, mode, existing, cancel, progress, allow_exceed_limit,
-                    folder_behavior).run(list(paths))
+                    folder_behavior, on_path).run(list(paths))
 
 
 def _blake2b(path: Path, cancel: threading.Event | None) -> str | None:

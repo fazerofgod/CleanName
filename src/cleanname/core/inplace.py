@@ -680,6 +680,7 @@ def analyze_plex(
     items: list[MediaItem], settings: Settings, parser: ReleaseParser, *,
     cancel: threading.Event | None = None,
     progress: Callable[[int, int], None] | None = None,
+    on_item: Callable[[MediaItem], None] | None = None,
 ) -> bool:
     """Classify, group and propose in-place Plex targets; False when cancelled."""
     total = len(items)
@@ -696,6 +697,8 @@ def analyze_plex(
         item.group_id = None
         classify_item(item, settings, parser)
         _apply_override(item)
+        if on_item is not None:
+            on_item(item)
     associate(items)
     for item in items:  # default state: nothing to do
         item.target_path = None

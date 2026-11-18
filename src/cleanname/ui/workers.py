@@ -5,11 +5,13 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal, Slot
 
 from cleanname.core.history import HistoryStore
+from cleanname.core.models import FileRole, MediaItem
 from cleanname.core.session import Session
 
 log = logging.getLogger(__name__)
@@ -20,6 +22,18 @@ PHASE_VERIFY = "Verifying"
 PHASE_APPLY = "Renaming"
 PHASE_UNDO = "Undoing"
 _PROGRESS_INTERVAL = 0.05
+_FLUSH_INTERVAL = 0.1  # names scanned are sent to the UI in batches at this pace
+
+
+@dataclass(slots=True)
+class ScanActivity:
+    """Batch of scanned names with the cumulative counters (sent to the UI thread)."""
+
+    entries: list[tuple[str, bool]] = field(default_factory=list)
+    folders: int = 0
+    files: int = 0
+    media: int = 0
+    path: str = ""
 
 
 class AnalysisWorker(QObject):
@@ -30,6 +44,7 @@ class AnalysisWorker(QObject):
     """
 
     progress = Signal(int, int, str)
+    scan_activity = Signal(object)  # ScanActivity (batched every ~100 ms)
     scan_finished = Signal(object)  # ScanResult of an add (before the analysis)
     verify_finished = Signal(object)  # VerifyResult
     apply_finished = Signal(object)  # ExecutionReport
@@ -49,6 +64,9 @@ class AnalysisWorker(QObject):
         self.session = session
         self._cancel = threading.Event()
         self._last_emit = 0.0
+        self._buffer = ScanActivity()
+        self._last_flush = 0.0
+        self._phase = ""
         self._request_add.connect(self._run_add)
         self._request_reanalyze.connect(self._run_reanalyze)
         self._request_verify.connect(self._run_verify)
@@ -86,6 +104,42 @@ class AnalysisWorker(QObject):
         """Request cancellation of the running task (thread-safe)."""
         self._cancel.set()
 
+    # -- scan tracking (worker thread) -------------------------------------------------------
+    def _reset_activity(self) -> None:
+        self._buffer = ScanActivity()
+        self._phase = ""
+        self._last_flush = time.monotonic()
+
+    def _analyze_progress(self, done: int, total: int) -> None:
+        self._phase = PHASE_ANALYZE
+        self._emit_progress(done, total, PHASE_ANALYZE)
+
+    def _on_path(self, path: Path, is_dir: bool) -> None:
+        if self._phase != PHASE_SCAN:
+            self._phase = PHASE_SCAN
+            self._emit_progress(0, 0, PHASE_SCAN, force=True)
+        buf = self._buffer
+        buf.entries.append((path.name or str(path), is_dir))
+        buf.path = str(path)
+        if is_dir:
+            buf.folders += 1
+        else:
+            buf.files += 1
+        self._flush_activity()
+
+    def _on_item(self, item: MediaItem) -> None:
+        if item.role is FileRole.VIDEO and not item.is_dir:
+            self._buffer.media += 1
+        self._flush_activity()
+
+    def _flush_activity(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if force or now - self._last_flush >= _FLUSH_INTERVAL:
+            self._last_flush = now
+            buf = self._buffer
+            self.scan_activity.emit(ScanActivity(buf.entries, buf.folders, buf.files, buf.media, buf.path))
+            buf.entries = []
+
     # -- helpers -----------------------------------------------------------------------------
     def _emit_progress(self, done: int, total: int, phase: str, *, force: bool = False) -> None:
         now = time.monotonic()
@@ -103,12 +157,14 @@ class AnalysisWorker(QObject):
     def _run_add(self, paths: list[Path], allow_exceed_limit: bool) -> None:
         session = self.session
         try:
+            self._reset_activity()
             self._emit_progress(0, 0, PHASE_SCAN, force=True)
             before = {i.id for i in session.items}
             previous_paths = list(session.input_paths)
             result = session.add_paths(
                 paths, cancel=self._cancel, allow_exceed_limit=allow_exceed_limit,
-                progress=lambda n: self._emit_progress(n, 0, PHASE_SCAN))
+                progress=lambda n: self._emit_progress(n, 0, PHASE_SCAN), on_path=self._on_path)
+            self._flush_activity(force=True)
             self.scan_finished.emit(result)
             if result.limit_exceeded and not allow_exceed_limit:
                 self.finished.emit(False)  # nothing was added: the UI may ask and retry
@@ -117,8 +173,12 @@ class AnalysisWorker(QObject):
                 self._rollback(before, previous_paths)
                 self.finished.emit(self._cancel.is_set())
                 return
-            ok = session.analyze(cancel=self._cancel,
-                                 progress=lambda d, t: self._emit_progress(d, t, PHASE_ANALYZE))
+            self._emit_progress(0, len(session.items), PHASE_ANALYZE, force=True)
+            self._buffer.media = 0
+            self._phase = PHASE_ANALYZE
+            ok = session.analyze(cancel=self._cancel, on_item=self._on_item,
+                                 progress=self._analyze_progress)
+            self._flush_activity(force=True)
             if not ok:  # cancelled: roll the addition back
                 self._rollback(before, previous_paths)
             else:
@@ -146,8 +206,12 @@ class AnalysisWorker(QObject):
     @Slot(object)
     def _run_verify(self, bookmarks: list[str] | None) -> None:
         try:
+            self._reset_activity()
             self._emit_progress(0, 0, PHASE_VERIFY, force=True)
-            result = self.session.verify(bookmarks, cancel=self._cancel)
+            result = self.session.verify(
+                bookmarks, cancel=self._cancel, on_path=self._on_path, on_item=self._on_item,
+                progress=self._analyze_progress)
+            self._flush_activity(force=True)
             self.session.refresh_plan()
             self.verify_finished.emit(result)
             self.finished.emit(self._cancel.is_set())

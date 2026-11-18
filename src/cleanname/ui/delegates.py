@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QModelIndex, QPersistentModelIndex, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QPainter
+from PySide6.QtCore import QRectF, QSize
+from PySide6.QtGui import QColor, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from cleanname.ui import style
 from cleanname.ui.table_model import CONTENT_CHOICES, ContentKeyRole, EditableTypeRole
 
 
@@ -27,7 +29,21 @@ class _PopupCombo(QComboBox):
         self.popup_closed.emit()
 
 
-class ContentTypeDelegate(QStyledItemDelegate):
+class RowDelegate(QStyledItemDelegate):
+    """Text cells over the rounded row background painted by the view (white text when selected)."""
+
+    def initStyleOption(self, option: QStyleOptionViewItem, index) -> None:  # noqa: N802
+        super().initStyleOption(option, index)
+        if option.state & QStyle.StateFlag.State_Selected:
+            option.palette.setColor(QPalette.ColorRole.Text, QColor("#ffffff"))
+            option.palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+
+    def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:  # noqa: N802
+        size = super().sizeHint(option, index)
+        return QSize(size.width(), style.ROW_HEIGHT)
+
+
+class ContentTypeDelegate(RowDelegate):
     """Paints editable cells as a combo box and opens the list with a single click."""
 
     def _editable(self, index: QModelIndex | QPersistentModelIndex) -> bool:
@@ -48,15 +64,27 @@ class ContentTypeDelegate(QStyledItemDelegate):
         if not self._editable(index):
             super().paint(painter, option, index)
             return
-        style = option.widget.style() if option.widget is not None else QApplication.style()
-        # selection/alternate background first, then the combo itself
-        background = QStyleOptionViewItem(option)
-        background.text = ""
-        style.drawPrimitive(QStyle.PrimitiveElement.PE_PanelItemViewItem, background, painter,
-                            option.widget)
-        combo = self._combo_option(option, index)
-        style.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, combo, painter, option.widget)
-        style.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, combo, painter, option.widget)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        theme = style.current_theme()
+        rect = QRectF(option.rect).adjusted(2, 4, -2, -4)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 55) if selected else theme.control)
+        painter.drawRoundedRect(rect, 8, 8)
+        fg = QColor("#ffffff") if selected else theme.text
+        painter.setPen(fg)
+        text_rect = rect.adjusted(10, 0, -24, 0)
+        text = option.fontMetrics.elidedText(str(index.data(Qt.ItemDataRole.DisplayRole) or ""),
+                                             Qt.TextElideMode.ElideRight, int(text_rect.width()))
+        painter.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text)
+        pen = QPen(fg if selected else theme.dim, 1.5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        cx, cy = rect.right() - 12, rect.center().y()
+        painter.drawLine(int(cx - 3), int(cy - 1), int(cx), int(cy + 2))
+        painter.drawLine(int(cx), int(cy + 2), int(cx + 3), int(cy - 1))
+        painter.restore()
 
     def editorEvent(self, event: QEvent, model, option: QStyleOptionViewItem,  # noqa: N802
                     index: QModelIndex | QPersistentModelIndex) -> bool:
@@ -77,6 +105,11 @@ class ContentTypeDelegate(QStyledItemDelegate):
         if not self._editable(index):
             return None
         combo = _PopupCombo(parent)
+        theme = style.current_theme()
+        combo.setStyleSheet(
+            f"QComboBox {{ background: {theme.control_hover.name()}; border: none;"
+            f" border-radius: 8px; padding: 2px 10px; }}"
+            "QComboBox::drop-down { border: none; width: 18px; }")
         for key, label in CONTENT_CHOICES:
             combo.addItem(label, key)
         combo.setCurrentIndex(combo.findData(index.data(ContentKeyRole)))
@@ -109,4 +142,4 @@ class ContentTypeDelegate(QStyledItemDelegate):
             super().setModelData(editor, model, index)
 
     def updateEditorGeometry(self, editor: QWidget, option: QStyleOptionViewItem, index) -> None:  # noqa: N802
-        editor.setGeometry(option.rect.adjusted(2, 0, -2, 0))
+        editor.setGeometry(option.rect.adjusted(2, 3, -2, -3))

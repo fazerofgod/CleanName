@@ -1,17 +1,23 @@
-"""Render offscreen screenshots of the main window (never shows a window on screen).
+"""Render screenshots of the main window and of the scan sheet without ever showing a window.
 
-Usage: ``QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/ui_screenshot.py``
+Usage: ``.venv/bin/python scripts/ui_screenshot.py [--offscreen]``
 
-Output: ``build/screenshots/{files,folders,shortcuts,after_apply}.png``. The window is built at
-1280x800 and rendered with ``QWidget.grab()``; the offscreen platform never maps a window, so
-nothing appears on screen. A temporary CLEANNAME_HOME and temporary library roots are used.
+By default the NATIVE platform (cocoa) is used, so the real macOS style is rendered; windows are
+never ``show()``n, only ``grab()``bed (a brief Dock icon may appear). The light then the dark
+appearance are forced with ``QStyleHints.setColorScheme``. With ``--offscreen`` (or when cocoa
+cannot render without ``show()``) the offscreen platform is used instead: Fusion style and an
+explicit dark palette for the dark shots.
+
+Output: ``build/screenshots/{files_light,files_dark,folders_dark,scan_dialog,scan_done}.png``.
+A temporary CLEANNAME_HOME and temporary folders are used.
 """
 
 from __future__ import annotations
 
 import os
 
-os.environ["QT_QPA_PLATFORM"] = "offscreen"
+if "--offscreen" in __import__("sys").argv:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -51,12 +57,56 @@ def _wait_idle(window, app, timeout: float = 60.0) -> None:
 
 
 def _grab(window, app, path: Path) -> None:
-    for _ in range(5):
+    for _ in range(8):
         app.processEvents()
     pixmap = window.grab()
-    if not pixmap.save(str(path)):
+    if pixmap.isNull() or not pixmap.save(str(path)):
         raise OSError(f"cannot write {path}")
     print(path)
+
+
+def _set_scheme(app, dark: bool) -> None:
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor, QPalette
+
+    hints = app.styleHints()
+    if app.platformName() == "offscreen":
+        palette = QPalette()
+        if dark:
+            palette.setColor(QPalette.ColorRole.Window, QColor("#1e1e1e"))
+            palette.setColor(QPalette.ColorRole.WindowText, QColor("#eeeeee"))
+            palette.setColor(QPalette.ColorRole.Base, QColor("#262626"))
+            palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#2c2c2c"))
+            palette.setColor(QPalette.ColorRole.Text, QColor("#eeeeee"))
+            palette.setColor(QPalette.ColorRole.Button, QColor("#333333"))
+            palette.setColor(QPalette.ColorRole.ButtonText, QColor("#eeeeee"))
+        app.setPalette(palette)
+    else:
+        hints.setColorScheme(Qt.ColorScheme.Dark if dark else Qt.ColorScheme.Light)
+    for _ in range(10):
+        app.processEvents()
+
+
+def _scan_shots(window, app, work: Path, out: Path) -> None:
+    from cleanname.ui.scan_dialog import PHASE_SCANNING, ScanDialog
+
+    dialog = ScanDialog("Verifying Shortcuts", window)
+    dialog.resize(600, 460)
+    entries = []
+    for movie in ("The Matrix", "Dune Part Two", "Breaking Bad", "House of the Dragon"):
+        entries.append((f"{movie.replace(' ', '.')}.1080p.BluRay.x264-GROUP", True))
+        for n in range(1, 9):
+            entries.append((f"{movie.replace(' ', '.')}.S01E0{n}.1080p.BluRay.x264-GROUP.mkv", False))
+    dialog.set_phase(PHASE_SCANNING)
+    dialog.set_current_path(str(work / "downloads" / "Breaking.Bad.S02.1080p.BluRay.x264-GROUP"))
+    dialog.add_entries(entries)
+    dialog.set_counters(4, 32, 28)
+    dialog.set_progress(0, 0)
+    _grab(dialog, app, out / "scan_dialog.png")
+    dialog.finish("Verified 2 shortcuts · 32 files scanned · 4 to rename · 1 already compliant · 0 skipped",
+                  ["Missing shortcut: /Volumes/Films"])
+    _grab(dialog, app, out / "scan_done.png")
+    dialog.deleteLater()
 
 
 def main() -> int:
@@ -73,31 +123,36 @@ def main() -> int:
     from cleanname.ui.main_window import MainWindow
 
     app = QApplication.instance() or QApplication(["cleanname-shots"])
-    window = MainWindow(Settings(), state_path=work / "home" / "ui_state.json")
-    window.resize(1280, 800)
-    window.splitter.setSizes([260, 1020])
-
+    print(f"platform: {app.platformName()}")
     out = ROOT / "build" / "screenshots"
     out.mkdir(parents=True, exist_ok=True)
 
-    window.add_shortcuts([work / "downloads", work / "library"])
-    window.verify()
-    _wait_idle(window, app)
-    _grab(window, app, out / "shortcuts.png")
+    def build(dark: bool):
+        # a fresh window per appearance: a window that is never shown does not follow palette changes
+        _set_scheme(app, dark=dark)
+        window = MainWindow(Settings(), state_path=work / "home" / f"ui_state_{dark}.json")
+        window.resize(1280, 800)
+        window.splitter.setSizes([260, 1020])
+        window.add_shortcuts([work / "downloads", work / "library"])
+        window.verify()
+        _wait_idle(window, app)
+        if window._scan_dialog is not None:
+            window._scan_dialog.accept()
+        matrix = next(i for i in window.model.top_level_items() if i.source.name.startswith("The.Matrix"))
+        window.tree.expand(window.proxy.mapFromSource(window.model.index_of(matrix)))
+        window.tree.setCurrentIndex(window.proxy.mapFromSource(window.model.index_of(matrix)))
+        return window
 
-    matrix = next(i for i in window.model.top_level_items() if i.source.name.startswith("The.Matrix"))
-    window.tree.expand(window.proxy.mapFromSource(window.model.index_of(matrix)))
-    window.tree.setCurrentIndex(window.proxy.mapFromSource(window.model.index_of(matrix)))
-    _grab(window, app, out / "files.png")
-
-    window.set_view("folders")
-    _grab(window, app, out / "folders.png")
-
-    window.set_view("files")
-    window.apply()
-    _wait_idle(window, app)
-    _grab(window, app, out / "after_apply.png")
-    window.close()
+    light = build(False)
+    _grab(light, app, out / "files_light.png")
+    light.close()
+    dark = build(True)
+    _grab(dark, app, out / "files_dark.png")
+    dark.set_view("folders")
+    _grab(dark, app, out / "folders_dark.png")
+    dark.set_view("files")
+    _scan_shots(dark, app, work, out)
+    dark.close()
     return 0
 
 

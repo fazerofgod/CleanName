@@ -40,3 +40,22 @@ def _restore_app_logger() -> Iterator[None]:
         logger.addHandler(h)
     logger.setLevel(saved_level)
     logger.propagate = saved_propagate
+
+
+@pytest.fixture(autouse=True)
+def qt_thread_warnings() -> Iterator[list[str]]:
+    """Capture Qt messages; fail the test on any thread-affinity warning (e.g. killTimer from another thread)."""
+    from PySide6.QtCore import qInstallMessageHandler
+
+    messages: list[str] = []
+
+    def handler(_mode, _context, message: str) -> None:
+        messages.append(message)
+
+    previous = qInstallMessageHandler(handler)
+    try:
+        yield messages
+    finally:
+        qInstallMessageHandler(previous)
+    bad = [m for m in messages if "another thread" in m or "killTimer" in m or "startTimer" in m]
+    assert not bad, f"Qt thread-affinity warnings: {bad}"

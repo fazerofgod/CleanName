@@ -13,7 +13,7 @@ from cleanname.ui.app_icon import icon_path, load_app_icon
 from cleanname.ui.history_dialog import HistoryDialog, batch_status
 from cleanname.ui.main_window import MainWindow
 from cleanname.ui.preferences_dialog import PreferencesDialog, parse_extensions
-from helpers import build_plex_tree, dir_names, file_contents
+from helpers import wait_worker, build_plex_tree, dir_names, file_contents
 
 
 @pytest.fixture
@@ -33,7 +33,7 @@ def _idle(window: MainWindow, qtbot) -> None:
 
 
 def _load(window: MainWindow, qtbot, dl: Path) -> None:
-    with qtbot.waitSignal(window.worker.finished, timeout=30000):
+    with wait_worker(qtbot, window.worker.finished):
         window.add_paths([dl])
     _idle(window, qtbot)
 
@@ -134,7 +134,7 @@ def test_preferences_change_saves_and_reanalyzes(window: MainWindow, qtbot, dl: 
     new = Settings()
     new.clean.colon_replacement = " – "
     new.clean.title_case = "preserve"
-    with qtbot.waitSignal(window.worker.finished, timeout=30000):
+    with wait_worker(qtbot, window.worker.finished):
         window.apply_preferences(new)
     _idle(window, qtbot)
     assert window.settings.clean.title_case == "preserve"
@@ -166,7 +166,7 @@ def test_settings_menu_action(window: MainWindow, monkeypatch) -> None:
 def _apply(window: MainWindow, qtbot, dl: Path) -> tuple[dict, set]:
     before = (file_contents(dl), dir_names(dl))
     _load(window, qtbot, dl)
-    with qtbot.waitSignal(window.worker.apply_finished, timeout=30000):
+    with wait_worker(qtbot, window.worker.apply_finished):
         window.apply()
     _idle(window, qtbot)
     return before
@@ -194,7 +194,7 @@ def test_undo_selected_batch_end_to_end(window: MainWindow, qtbot, dl: Path, mon
     dialog = window._history_dialog
     monkeypatch.setattr(dialog, "_confirm", lambda title, text: asked.append(text) or True)
     dialog.batch_table.selectRow(0)
-    with qtbot.waitSignal(window.worker.undo_finished, timeout=30000):
+    with wait_worker(qtbot, window.worker.undo_finished):
         dialog.undo_button.click()
     _idle(window, qtbot)
     assert asked and asked[0].startswith("Undo this batch (")

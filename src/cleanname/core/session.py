@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cleanname.core.analysis import AnalysisContext, analyze_items, make_context, refresh_item_proposal
+from cleanname.core.analysis import AnalysisContext, is_generic_folder, analyze_items, make_context, refresh_item_proposal
 from cleanname.core.config import Settings, save_settings
 from cleanname.core.executor import ExecutionReport, execute
 from cleanname.core.history import KIND_APPLY, KIND_UNDO, BatchSummary, HistoryStore
@@ -47,6 +47,9 @@ class VerifyResult:
     warnings: list[str] = field(default_factory=list)
     folders: int = 0  # bookmarks actually scanned
     to_rename: dict[str, int] = field(default_factory=dict)  # bookmark -> groups newly listed
+    missing: list[str] = field(default_factory=list)  # bookmarks whose folder no longer exists
+    files_scanned: int = 0
+    folders_scanned: int = 0
 
 
 @dataclass(slots=True)
@@ -126,6 +129,7 @@ class Session:
     def analyze(
         self, *, cancel: threading.Event | None = None,
         progress: Callable[[int, int], None] | None = None,
+        on_item: Callable[[MediaItem], None] | None = None,
     ) -> bool:
         """Analyse every item; keep user names and inclusion overrides. False if cancelled."""
         self._ctx = None
@@ -133,11 +137,12 @@ class Session:
         self._conflicts.clear()
         if self.mode is Mode.PLEX:
             if not analyze_plex(self.items, self.settings, self._context().parser,
-                                cancel=cancel, progress=progress):
+                                cancel=cancel, progress=progress, on_item=on_item):
                 return False
             self._apply_manual_names(self.items)
             return True
-        if not analyze_items(self.items, self._context(), cancel=cancel, progress=progress):
+        if not analyze_items(self.items, self._context(), cancel=cancel, progress=progress,
+                             on_item=on_item):
             return False
         self._reapply_overrides(self.items)
         return True
@@ -283,8 +288,10 @@ class Session:
     # -- plan --------------------------------------------------------------------------------
     def build_plan(self) -> OperationPlan:
         plan = build_plan(self.items, self.mode, self.settings)
-        plan.protected_dirs = protected_dirs_for(
-            self._scope_roots() if self.mode is Mode.PLEX else self.input_paths, self.settings)
+        inputs = self.input_paths
+        if self.mode is Mode.PLEX:  # bookmarks are never removed, even when emptied
+            inputs = [*self._scope_roots(), *(Path(b) for b in self.settings.bookmarks)]
+        plan.protected_dirs = protected_dirs_for(inputs, self.settings)
         return plan
 
     # -- PLEX mode: scope, bookmarks, verify -------------------------------------------------
@@ -320,6 +327,7 @@ class Session:
     def add_paths(
         self, paths: Iterable[str | Path], *, cancel: threading.Event | None = None,
         progress: Callable[[int], None] | None = None, allow_exceed_limit: bool = False,
+        on_path: Callable[[Path, bool], None] | None = None,
     ) -> ScanResult:
         """Scan dropped files/folders (scope = their parent) and add them; analysis is up to the caller."""
         total = ScanResult()
@@ -327,7 +335,7 @@ class Session:
             path = Path(raw).expanduser().absolute()
             known = {i.source for i in self.items} | {i.source for i in total.items}
             result = scan([path], self.settings, Mode.PLEX, existing=known, cancel=cancel,
-                          progress=progress, allow_exceed_limit=allow_exceed_limit)
+                          progress=progress, allow_exceed_limit=allow_exceed_limit, on_path=on_path)
             if result.limit_exceeded and not allow_exceed_limit:
                 total.limit_exceeded = True  # nothing is added: the caller asks, then retries
                 continue
@@ -342,24 +350,52 @@ class Session:
                 self.add_items(result.items, [path])
         return total
 
+    def _container_dirs(self) -> set[Path]:
+        roots = self.settings.roots
+        return {Path(r).expanduser().absolute()
+                for r in (roots.movies, roots.tv, roots.downloads, roots.staging) if r}
+
     def verify(self, bookmarks: Iterable[str | Path] | None = None, *,
-               cancel: threading.Event | None = None) -> VerifyResult:
-        """Scan the bookmarks and add the media groups where something has to change."""
+               cancel: threading.Event | None = None,
+               on_path: Callable[[Path, bool], None] | None = None,
+               on_item: Callable[[MediaItem], None] | None = None,
+               progress: Callable[[int, int], None] | None = None) -> VerifyResult:
+        """Scan the bookmarks (folder included) and add the media groups where something has to change.
+
+        A bookmark folder is itself analysed (scope = its parent) so it can be renamed when it is a
+        release folder; a container (library root, generic folder) is only scanned for its contents.
+        """
         out = VerifyResult()
         parser = self._context().parser
         known = {os.path.realpath(i.source) for i in self.items}
+        containers = self._container_dirs()
+
+        def seen(path: Path, is_dir: bool) -> None:
+            if is_dir:
+                out.folders_scanned += 1
+            else:
+                out.files_scanned += 1
+            if on_path is not None:
+                on_path(path, is_dir)
+
         for raw in (self.settings.bookmarks if bookmarks is None else bookmarks):
             folder = Path(raw).expanduser().absolute()
+            if not folder.exists():
+                out.missing.append(str(folder))
+                continue
             if not folder.is_dir():
                 out.skipped.append(f"{folder}: not a folder")
                 continue
-            result = scan([folder], self.settings, Mode.PLEX, cancel=cancel, folder_behavior="contents")
+            container = folder in containers or is_generic_folder(folder.name)
+            result = scan([folder], self.settings, Mode.PLEX, cancel=cancel,
+                          folder_behavior="contents" if container else "both", on_path=seen)
             out.folders += 1
             out.warnings.extend(result.warnings)
             out.skipped.extend(f"{s.path} ({s.reason})" for s in result.skipped)
             for item in result.items:
-                item.scope_root = folder
-            if not analyze_plex(result.items, self.settings, parser, cancel=cancel):
+                item.scope_root = folder if container else folder.parent
+            if not analyze_plex(result.items, self.settings, parser, cancel=cancel,
+                                progress=progress, on_item=on_item):
                 break
             groups: dict[str, list[MediaItem]] = {}
             for item in result.items:
@@ -511,6 +547,7 @@ class Session:
         for result in report.results:
             if result.state is OpState.DONE:
                 self._remap(result.source, result.target)
+        self._remap_bookmarks(report)
         gone = set(report.removed_dirs)
         self.items = [i for i in self.items if i.source not in gone and os.path.lexists(i.source)]
         ids = {i.id for i in self.items}
@@ -521,6 +558,20 @@ class Session:
         self._conflicts.clear()
         self.analyze()
         self.refresh_plan()
+
+    def _remap_bookmarks(self, report: ExecutionReport) -> None:
+        """Follow renamed or moved bookmark folders (or their ancestors) and persist the change."""
+        current = [Path(b) for b in self.settings.bookmarks]
+        for result in report.results:
+            if result.state is not OpState.DONE:
+                continue
+            for pos, b in enumerate(current):
+                if b == result.source:
+                    current[pos] = result.target
+                elif result.source in b.parents:
+                    current[pos] = result.target / b.relative_to(result.source)
+        if [str(b) for b in current] != list(self.settings.bookmarks):
+            self.set_bookmarks(current)
 
     def _remap(self, source: Path, target: Path) -> None:
         for item in self.items:

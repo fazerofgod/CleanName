@@ -419,6 +419,7 @@ def analyze_items(
     items: list[MediaItem], ctx: AnalysisContext, *,
     cancel: threading.Event | None = None,
     progress: Callable[[int, int], None] | None = None,
+    on_item: Callable[[MediaItem], None] | None = None,
 ) -> bool:
     """Classify, associate and propose names for ``items``; return False if cancelled."""
     total = len(items)
@@ -434,6 +435,8 @@ def analyze_items(
         item.proposed_name = None
         item.errors = []
         classify_item(item, ctx.settings, ctx.parser)
+        if on_item is not None:
+            on_item(item)
     associate(items)
     by_id = {i.id: i for i in items}
 

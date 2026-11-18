@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import (
+    QFileInfo,
     QAbstractItemModel,
     QAbstractTableModel,
     QModelIndex,
@@ -17,7 +18,8 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QFont, QGuiApplication
+from PySide6.QtGui import QFont, QGuiApplication, QIcon
+from PySide6.QtWidgets import QFileIconProvider
 
 from cleanname.core.inplace import CONTENT_TYPES
 from cleanname.core.models import ExtraCategory, FileRole, ItemStatus, MediaItem, MediaType
@@ -37,6 +39,8 @@ COL_CONFIDENCE = "confidence"
 COL_WARNINGS = "warnings"
 
 FILE_COLUMNS = [COL_ORIGINAL, COL_TRANSFORMED, COL_CONTENT, COL_STATUS, COL_CONFIDENCE, COL_WARNINGS]
+#: columns shown by default (the others are enabled through View > Columns)
+DEFAULT_VISIBLE_COLUMNS = [COL_ORIGINAL, COL_TRANSFORMED, COL_CONTENT]
 
 HEADERS = {
     COL_ORIGINAL: "Original name",
@@ -93,12 +97,12 @@ _ROLE_LABELS = {
 }
 
 TYPE_FILTERS = [
-    ("All", "all"), ("Movies", "movies"), ("Episodes", "episodes"),
+    ("All types", "all"), ("Movies", "movies"), ("Episodes", "episodes"),
     ("Season packs", "season_packs"), ("Extras", "extras"), ("Subtitles", "subtitles"),
     ("Other", "other"),
 ]
 STATUS_FILTERS = [
-    ("All", "all"), ("Ready", "ready"), ("Needs review", "review"),
+    ("All statuses", "all"), ("Ready", "ready"), ("Needs review", "review"),
     ("Conflicts & errors", "problems"), ("Unchanged", "unchanged"), ("Excluded", "excluded"),
 ]
 _STATUS_FILTER_SETS = {
@@ -114,6 +118,48 @@ _STATUS_FILTER_SETS = {
 
 def status_label(status: ItemStatus) -> str:
     return STATUS_LABELS.get(status, status.value.capitalize())
+
+
+_provider: QFileIconProvider | None = None
+_file_icons: dict[str, QIcon] = {}
+
+
+def file_icon(path: Path, is_dir: bool) -> QIcon:
+    """Native icon of a folder or of a file type (cached by extension, no disk access)."""
+    global _provider
+    if _provider is None:
+        _provider = QFileIconProvider()
+    key = "/" if is_dir else path.suffix.lower()
+    icon = _file_icons.get(key)
+    if icon is None:
+        if is_dir:
+            icon = _provider.icon(QFileIconProvider.IconType.Folder)
+        elif key:
+            icon = _provider.icon(QFileInfo(f"/nonexistent/file{key}"))
+        else:
+            icon = _provider.icon(QFileIconProvider.IconType.File)
+        _file_icons[key] = icon
+    return icon
+
+
+def state_kind(item: MediaItem) -> str | None:
+    """Kind of status icon of an item: ready (name changes), review, error; None when unchanged."""
+    if item.status in (ItemStatus.CONFLICT, ItemStatus.ERROR, ItemStatus.FAILED):
+        return style.STATE_ERROR
+    if item.target_path is None or item.target_path == item.source:
+        return None
+    if item.status is ItemStatus.REVIEW:
+        return style.STATE_REVIEW
+    if item.status is ItemStatus.READY:
+        return style.STATE_READY
+    return None
+
+
+def state_icon_for(item: MediaItem) -> QIcon | None:
+    kind = state_kind(item)
+    if kind is None:
+        return None
+    return style.state_icon(kind, style.is_dark(QGuiApplication.palette()))
 
 
 def type_label(item: MediaItem) -> str:
@@ -369,6 +415,8 @@ class FileTreeModel(QAbstractItemModel):
                    role: int = Qt.ItemDataRole.DisplayRole):
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
             return HEADERS[FILE_COLUMNS[section]]
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.TextAlignmentRole:
+            return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         return None
 
     def flags(self, index: QModelIndex | QPersistentModelIndex) -> Qt.ItemFlag:
@@ -431,6 +479,10 @@ class FileTreeModel(QAbstractItemModel):
                 font.setItalic(True)
                 return font
             return None
+        if role == Qt.ItemDataRole.DecorationRole and key == COL_ORIGINAL:
+            return file_icon(item.source, item.is_dir)
+        if role == Qt.ItemDataRole.DecorationRole and key == COL_TRANSFORMED:
+            return state_icon_for(item)
         if role == Qt.ItemDataRole.DecorationRole and key == COL_STATUS:
             screen = QGuiApplication.primaryScreen()
             ratio = screen.devicePixelRatio() if screen else 2.0
@@ -461,7 +513,13 @@ class FileTreeModel(QAbstractItemModel):
         if key == COL_WARNINGS:
             lines = [f"Error: {e}" for e in item.errors] + [f"Warning: {w}" for w in item.warnings]
             return "\n".join(lines) or None
-        if key in (COL_ORIGINAL, COL_TRANSFORMED):
+        if key == COL_TRANSFORMED:
+            lines = [f"Source: {item.source}", f"Target: {target_path_of(item)}",
+                     f"Status: {status_label(item.status)}",
+                     f"Confidence: {confidence_label(item.confidence)} ({round(item.confidence * 100)}%)"]
+            lines += [f"Error: {e}" for e in item.errors] + [f"Warning: {w}" for w in item.warnings]
+            return "\n".join(lines)
+        if key == COL_ORIGINAL:
             return f"Source: {item.source}\nTarget: {target_path_of(item)}"
         return None
 
@@ -581,6 +639,8 @@ class FolderTableModel(QAbstractTableModel):
                    role: int = Qt.ItemDataRole.DisplayRole):
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
             return HEADERS[FOLDER_COLUMNS[section]]
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.TextAlignmentRole:
+            return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         return None
 
     def flags(self, index: QModelIndex | QPersistentModelIndex) -> Qt.ItemFlag:
@@ -628,6 +688,12 @@ class FolderTableModel(QAbstractTableModel):
             return text.casefold() if role == SortRole else text
         if role == Qt.ItemDataRole.EditRole and key == COL_TRANSFORMED:
             return self.transformed_text(row)
+        if role == Qt.ItemDataRole.DecorationRole:
+            if key == COL_ORIGINAL:
+                return file_icon(row.path, True)
+            if row.item is not None:
+                return state_icon_for(row.item)
+            return None
         if role == Qt.ItemDataRole.ToolTipRole:
             if row.virtual:
                 return f"New folder: {row.path}"

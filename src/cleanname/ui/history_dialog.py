@@ -100,6 +100,8 @@ class HistoryDialog(QDialog):
         buttons.addWidget(self.undo_button)
         buttons.addWidget(close)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(12)
         layout.addWidget(split)
         layout.addLayout(buttons)
 

@@ -310,7 +310,7 @@ def test_bookmarks_persist_in_settings(tmp_path: Path) -> None:
     session.remove_bookmark(tmp_path / "a")
     assert session.bookmarks == [str(tmp_path / "b")]
     result = session.verify()
-    assert result.added == [] and "not a folder" in result.skipped[0]
+    assert result.added == [] and result.missing == [str(tmp_path / "b")]
 
 
 def test_scanner_records_size(tmp_path: Path) -> None:

@@ -21,16 +21,14 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QHeaderView,
     QLabel,
-    QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QFrame,
     QProgressBar,
     QPushButton,
-    QSizePolicy,
     QSplitter,
     QStackedWidget,
-    QToolBar,
     QVBoxLayout,
     QWidget,
 )
@@ -43,7 +41,9 @@ from cleanname.core.models import MediaItem, OpState
 from cleanname.core.scanner import ScanResult
 from cleanname.core.session import Session, VerifyResult
 from cleanname.logging_setup import setup_logging
-from cleanname.ui.delegates import ContentTypeDelegate
+from cleanname.ui.delegates import ContentTypeDelegate, RowDelegate
+from cleanname.ui.header import FilterBar, HeaderBar
+from cleanname.ui.scan_dialog import PHASE_ANALYZING, PHASE_SCANNING, ScanDialog
 from cleanname.ui.app_icon import load_app_icon
 from cleanname.ui.details_panel import DetailsPanel
 from cleanname.ui.history_dialog import HistoryDialog
@@ -56,6 +56,9 @@ from cleanname.ui.table_model import (
     COL_STATUS,
     COL_TRANSFORMED,
     COL_WARNINGS,
+    DEFAULT_VISIBLE_COLUMNS,
+    FILE_COLUMNS,
+    HEADERS,
     STATUS_FILTERS,
     TYPE_FILTERS,
     FileTreeModel,
@@ -65,8 +68,9 @@ from cleanname.ui.table_model import (
     target_path_of,
 )
 from cleanname.ui.ui_state import load_ui_state, save_ui_state, ui_state_path
-from cleanname.ui.widgets import CentralArea, ItemTreeView, SegmentedControl
-from cleanname.ui.workers import AnalysisWorker
+from cleanname.ui.widgets import CentralArea, FooterBar, ItemTreeView, SegmentedControl
+from cleanname.ui import style
+from cleanname.ui.workers import PHASE_ANALYZE, AnalysisWorker, ScanActivity
 
 log = logging.getLogger(__name__)
 
@@ -76,7 +80,8 @@ VIEWS = [VIEW_FILES, VIEW_FOLDERS]
 _VIEW_LABELS = {VIEW_FILES: "Files", VIEW_FOLDERS: "Folders"}
 _DEFAULT_WIDTHS = {COL_CONTENT: 150, COL_STATUS: 120, COL_CONFIDENCE: 90, COL_WARNINGS: 80}
 _STRETCHED = (COL_ORIGINAL, COL_TRANSFORMED)
-_SIDEBAR_WIDTH = 230
+_SIDEBAR_WIDTH = 240
+_OPTIONAL_COLUMNS = [COL_CONTENT, COL_STATUS, COL_CONFIDENCE, COL_WARNINGS]
 
 
 def paths_from_mime(mime: QMimeData) -> list[Path]:
@@ -120,12 +125,18 @@ class MainWindow(QMainWindow):
         self._configuring_header = False
         self._closed = False
         self._history_dialog: HistoryDialog | None = None
+        self._scan_dialog: ScanDialog | None = None
+        self._scan_result: ScanResult | None = None
+        self._verify_result: VerifyResult | None = None
+        self._activity = ScanActivity()
+        self._visible_columns = self._initial_columns()
 
         self.setWindowTitle("CleanName")
         icon = load_app_icon()
         if icon is not None:
             self.setWindowIcon(icon)
         self.setAcceptDrops(True)
+        self.setAutoFillBackground(True)  # also when rendered with grab() without being shown
         self.resize(1180, 720)
         if hasattr(self, "setUnifiedTitleAndToolBarOnMac"):
             self.setUnifiedTitleAndToolBarOnMac(True)
@@ -138,7 +149,7 @@ class MainWindow(QMainWindow):
         self.folder_proxy.setSourceModel(self.folder_model)
         self._build_central()
         self._build_actions()
-        self._build_toolbar()
+        self._build_header()
         self._build_menus()
         self._build_dock()
         self._build_status_bar()
@@ -154,6 +165,13 @@ class MainWindow(QMainWindow):
     def _initial_view(self) -> str:
         saved = self._state.get("view")
         return saved if saved in VIEWS else VIEW_FILES
+
+    def _initial_columns(self) -> list[str]:
+        saved = self._state.get("columns_visible")
+        if isinstance(saved, list) and all(isinstance(k, str) for k in saved):
+            keys = [k for k in FILE_COLUMNS if k in saved or k in (COL_ORIGINAL, COL_TRANSFORMED)]
+            return keys
+        return list(DEFAULT_VISIBLE_COLUMNS)
 
     def _build_central(self) -> None:
         self.central = CentralArea(self)
@@ -174,10 +192,12 @@ class MainWindow(QMainWindow):
         self.empty_state = empty
         self.tree = ItemTreeView()
         self.tree.setModel(self.proxy)
+        self.tree.setItemDelegate(RowDelegate(self.tree))
         self.tree.setItemDelegateForColumn(self.model.column_of(COL_CONTENT),
                                            ContentTypeDelegate(self.tree))
         self.folder_view = ItemTreeView(nested=False)
         self.folder_view.setModel(self.folder_proxy)
+        self.folder_view.setItemDelegate(RowDelegate(self.folder_view))
         self.views = QStackedWidget()
         self.views.addWidget(self.tree)
         self.views.addWidget(self.folder_view)
@@ -193,7 +213,6 @@ class MainWindow(QMainWindow):
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setSizes([_SIDEBAR_WIDTH, 950])
-        self.setCentralWidget(self.splitter)
         self._configure_headers()
 
     def _action(self, text: str, slot, shortcut: str | list[str] | None = None, *,
@@ -210,7 +229,7 @@ class MainWindow(QMainWindow):
     def _build_actions(self) -> None:
         self.act_add_files = self._action("Add Files…", self.add_files_dialog, "Ctrl+O")
         self.act_add_folder = self._action("Add Folder…", self.add_folder_dialog, "Ctrl+Shift+O")
-        self.act_verify = self._action("Verify Shortcuts", self.verify, "Ctrl+R")
+        self.act_verify = self._action("Verify All Shortcuts", self.verify, "Ctrl+R")
         self.act_apply = self._action("Apply", self.apply, ["Ctrl+Return", "Ctrl+Enter"])
         self.act_reanalyze = self._action("Re-analyze", self.reanalyze)
         self.act_close = self._action("Close", self.close, "Ctrl+W")
@@ -252,46 +271,32 @@ class MainWindow(QMainWindow):
         self.act_shortcuts.setCheckable(True)
         self.act_shortcuts.setChecked(True)
 
-    def _build_toolbar(self) -> None:
-        bar = QToolBar("Main", self)
-        bar.setMovable(False)
-        bar.setFloatable(False)
-        self.addToolBar(bar)
-        self.toolbar = bar
-        self.segmented = SegmentedControl([_VIEW_LABELS[v] for v in VIEWS])
+    def _build_header(self) -> None:
+        self.header = HeaderBar([_VIEW_LABELS[v] for v in VIEWS])
+        self.segmented = self.header.segmented
         for button, view in zip(self.segmented.buttons, VIEWS, strict=True):
             button.setToolTip(f"{_VIEW_LABELS[view]} ({self.view_actions[view].shortcut().toString()})")
         self.segmented.selected.connect(lambda i: self.view_actions[VIEWS[i]].trigger())
-        bar.addWidget(self.segmented)
-        bar.addSeparator()
-        bar.addAction(self.act_add_files)
-        bar.addAction(self.act_add_folder)
-        bar.addAction(self.act_verify)
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        bar.addWidget(spacer)
-        self.type_combo = QComboBox()
-        for label, key in TYPE_FILTERS:
-            self.type_combo.addItem(label, key)
-        self.type_combo.setToolTip("Filter by type")
-        self.status_combo = QComboBox()
-        for label, key in STATUS_FILTERS:
-            self.status_combo.addItem(label, key)
-        self.status_combo.setToolTip("Filter by status")
-        bar.addWidget(QLabel("Type "))
-        bar.addWidget(self.type_combo)
-        bar.addWidget(QLabel(" Status "))
-        bar.addWidget(self.status_combo)
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("Search")
-        self.search.setClearButtonEnabled(True)
-        self.search.setMaximumWidth(220)
-        bar.addWidget(self.search)
-        self.apply_button = QPushButton("Apply (0)")
-        self.apply_button.setToolTip("Rename everything now (⌘↩)")
-        self.apply_button.setDefault(True)
-        self.apply_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        bar.addWidget(self.apply_button)
+        self.header.add_files_button.clicked.connect(self.add_files_dialog)
+        self.header.add_folder_button.clicked.connect(self.add_folder_dialog)
+        self.search = self.header.search
+        self.apply_button = self.header.apply_button
+        self.filter_bar = FilterBar(TYPE_FILTERS, STATUS_FILTERS)
+        self.type_combo = self.filter_bar.type_combo
+        self.status_combo = self.filter_bar.status_combo
+        rule = QFrame()
+        rule.setFrameShape(QFrame.Shape.HLine)
+        rule.setFrameShadow(QFrame.Shadow.Plain)
+        rule.setFixedHeight(1)
+        rule.setEnabled(False)
+        body = QWidget()
+        box = QVBoxLayout(body)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(0)
+        for widget in (self.header, self.filter_bar, rule):
+            box.addWidget(widget)
+        box.addWidget(self.splitter, 1)
+        self.setCentralWidget(body)
 
     def _build_menus(self) -> None:
         bar = self.menuBar()
@@ -324,6 +329,15 @@ class MainWindow(QMainWindow):
         view_menu.addSeparator()
         view_menu.addAction(self.act_shortcuts)
         self.view_menu = view_menu
+        columns_menu = view_menu.addMenu("Columns")
+        self.column_actions: dict[str, QAction] = {}
+        for key in _OPTIONAL_COLUMNS:
+            action = QAction(HEADERS[key], self)
+            action.setCheckable(True)
+            action.setChecked(key in self._visible_columns)
+            action.toggled.connect(lambda checked, k=key: self.set_column_visible(k, checked))
+            columns_menu.addAction(action)
+            self.column_actions[key] = action
         window_menu = bar.addMenu("Window")
         window_menu.addAction(self.act_history)
         self._filter_actions: dict[QComboBox, list[QAction]] = {}
@@ -368,9 +382,12 @@ class MainWindow(QMainWindow):
         self.view_menu.insertAction(self.view_menu.actions()[-2], self.act_details)
 
     def _build_status_bar(self) -> None:
-        bar = self.statusBar()
+        bar = FooterBar(self)
+        self.setStatusBar(bar)
         bar.setSizeGripEnabled(False)
+        bar.setContentsMargins(style.PAGE_MARGIN, 4, style.PAGE_MARGIN, 4)
         self.counts_label = QLabel()
+        self.counts_label.setEnabled(False)
         self.progress_label = QLabel()
         self.progress_bar = QProgressBar()
         self.progress_bar.setMaximumWidth(180)
@@ -387,6 +404,7 @@ class MainWindow(QMainWindow):
         self.worker = AnalysisWorker(self.session)
         self.worker.moveToThread(self._thread)
         self.worker.progress.connect(self._on_progress)
+        self.worker.scan_activity.connect(self._on_scan_activity)
         self.worker.scan_finished.connect(self._on_scan_finished)
         self.worker.verify_finished.connect(self._on_verify_finished)
         self.worker.apply_finished.connect(self._on_apply_finished)
@@ -445,6 +463,7 @@ class MainWindow(QMainWindow):
             "columns": dict(self._col_widths),
             "details_visible": self.dock.isVisibleTo(self),
             "view": self._view,
+            "columns_visible": list(self._visible_columns),
             "splitter": [int(s) for s in self.splitter.sizes()],
             "shortcuts_visible": self.shortcuts.isVisibleTo(self),
         })
@@ -469,6 +488,8 @@ class MainWindow(QMainWindow):
                                   (self.folder_view, self.folder_model.columns())):
                 header = view.header()
                 for col, key in enumerate(columns):
+                    if view is self.tree:
+                        view.setColumnHidden(col, key not in self._visible_columns)
                     if key in _STRETCHED:
                         header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
                     else:
@@ -476,6 +497,20 @@ class MainWindow(QMainWindow):
                         header.resizeSection(col, self._col_widths.get(key, _DEFAULT_WIDTHS.get(key, 100)))
         finally:
             self._configuring_header = False
+
+    def set_column_visible(self, key: str, visible: bool) -> None:
+        """Show or hide an optional column of the files view (kept in ui_state.json)."""
+        if key not in _OPTIONAL_COLUMNS:
+            return
+        if visible and key not in self._visible_columns:
+            self._visible_columns.append(key)
+            self._visible_columns.sort(key=FILE_COLUMNS.index)
+        elif not visible and key in self._visible_columns:
+            self._visible_columns.remove(key)
+        action = self.column_actions.get(key)
+        if action is not None and action.isChecked() != visible:
+            action.setChecked(visible)
+        self._configure_headers()
 
     def _on_section_resized(self, view: ItemTreeView, col: int, _old: int, new: int) -> None:
         if self._configuring_header or view is not self.tree or col >= len(self.model.columns()):
@@ -572,7 +607,7 @@ class MainWindow(QMainWindow):
         self.model.set_editable(not busy)
         self.folder_model.set_editable(not busy)
         for widget in (self.progress_label, self.progress_bar, self.cancel_button):
-            widget.setVisible(busy)
+            widget.setVisible(busy and self._scan_dialog is None)
         self.shortcuts.set_enabled_actions(not busy)
         self._update_actions()
 
@@ -580,12 +615,14 @@ class MainWindow(QMainWindow):
         busy = self._busy
         selected = bool(self.active_view.selectionModel().selectedRows()) if hasattr(self, "tree") else False
         pending = self.session.pending_count
-        self.apply_button.setText(f"Apply ({pending})")
+        self.header.set_pending(pending)
         can_apply = not busy and pending > 0
         self.apply_button.setEnabled(can_apply)
         self.act_apply.setEnabled(can_apply)
         for action in (self.act_add_files, self.act_add_folder, self.act_undo, self.act_settings):
             action.setEnabled(not busy)
+        self.header.add_files_button.setEnabled(not busy)
+        self.header.add_folder_button.setEnabled(not busy)
         self.act_verify.setEnabled(not busy and bool(self.session.bookmarks))
         self.act_reanalyze.setEnabled(not busy and bool(self.session.items))
         for action in (self.act_edit, self.act_reset, self.act_reanalyze_selected):
@@ -602,6 +639,7 @@ class MainWindow(QMainWindow):
     def _on_model_changed(self) -> None:
         self.central.setCurrentIndex(1 if self.session.items else 0)
         c = self.model.counts()
+        self.setWindowTitle(f"CleanName — {_plural(c['total'], 'item')}")
         self.counts_label.setText(
             f"{c['total']} items · {c['ready']} ready · {c['review']} need review "
             f"· {c['error']} errors · {c['unchanged']} unchanged · {c['excluded']} excluded")
@@ -642,7 +680,8 @@ class MainWindow(QMainWindow):
     # -- shortcuts (bookmarks) ---------------------------------------------------------------
     def _refresh_shortcuts(self) -> None:
         paths = self.session.bookmarks
-        self.shortcuts.set_bookmarks(paths, {p: n for p, n in self._badges.items() if n > 0})
+        missing = {p for p in paths if not Path(p).is_dir()}
+        self.shortcuts.set_bookmarks(paths, {p: n for p, n in self._badges.items() if n > 0}, missing)
         self._update_actions()
 
     def toggle_shortcuts(self) -> None:
@@ -675,27 +714,30 @@ class MainWindow(QMainWindow):
         self._refresh_shortcuts()
 
     def verify(self, bookmarks: list[str] | None = None) -> None:
-        """Scan the given shortcuts (the selected ones, else all) and list what must be renamed."""
+        """Scan every shortcut (or only ``bookmarks``) and list what must be renamed."""
         if self._busy or not self.session.bookmarks:
             return
-        if bookmarks is None:
-            bookmarks = self.shortcuts.selected_paths() or None
         self._verify_targets = list(bookmarks if bookmarks is not None else self.session.bookmarks)
         self._pending_message = ""
-        self._begin_task("Verifying")
+        self._verify_result = None
+        self._begin_task("Verifying", dialog_title="Verifying Shortcuts")
         self.worker.verify(bookmarks)
 
     @Slot(object)
     def _on_verify_finished(self, result: VerifyResult) -> None:
+        self._verify_result = result
         for path in self._verify_targets:
             self._badges[path] = result.to_rename.get(path, 0)
-        to_rename = sum(result.to_rename.values())
-        text = (f"Verified {_plural(result.folders, 'folder')}: {to_rename} to rename, "
-                f"{result.compliant} already compliant")
-        if result.skipped:
-            text += f" · {len(result.skipped)} skipped"
-        self._pending_message = text
+        self._pending_message = self._verify_summary(result)
         self._refresh_shortcuts()
+
+    @staticmethod
+    def _verify_summary(result: VerifyResult) -> str:
+        text = (f"Verified {_plural(result.folders, 'shortcut')} · "
+                f"{_plural(result.files_scanned, 'file')} scanned · "
+                f"{sum(result.to_rename.values())} to rename · {result.compliant} already compliant")
+        skipped = len(result.skipped) + len(result.missing)
+        return text + f" · {skipped} skipped"
 
     # -- adding / analysing ------------------------------------------------------------------
     def add_files_dialog(self) -> None:
@@ -717,7 +759,9 @@ class MainWindow(QMainWindow):
         self._current_paths = list(paths)
         self._allow_exceed = allow_exceed
         self._pending_message = ""
-        self._begin_task("Scanning")
+        self._scan_result = None
+        self._verify_result = None
+        self._begin_task("Scanning", dialog_title="Scanning")
         self.worker.add_paths(self._current_paths, allow_exceed)
 
     def reanalyze(self) -> None:
@@ -734,14 +778,48 @@ class MainWindow(QMainWindow):
         self.session.discard_manual_changes([i.id for i in items])
         self.reanalyze()
 
-    def _begin_task(self, phase: str) -> None:
+    def _begin_task(self, phase: str, *, dialog_title: str | None = None) -> None:
+        self._close_scan_dialog()
+        self._activity = ScanActivity()
+        if dialog_title is not None:
+            dialog = ScanDialog(dialog_title, self)
+            dialog.cancel_requested.connect(self.worker.cancel)
+            dialog.finished.connect(lambda _r, d=dialog: self._scan_dialog_closed(d))
+            self._scan_dialog = dialog
+            dialog.open()
         self._set_busy(True)
         self.progress_bar.setRange(0, 0)
         self.progress_label.setText(f"{phase}…")
         self.statusBar().clearMessage()
 
+    def _scan_dialog_closed(self, dialog: ScanDialog) -> None:
+        if self._scan_dialog is dialog:
+            self._scan_dialog = None
+        dialog.deleteLater()
+
+    def _close_scan_dialog(self) -> None:
+        dialog, self._scan_dialog = self._scan_dialog, None
+        if dialog is not None:
+            dialog.hide()
+            dialog.deleteLater()
+
+    @Slot(object)
+    def _on_scan_activity(self, activity: ScanActivity) -> None:
+        self._activity = activity
+        dialog = self._scan_dialog
+        if dialog is not None:
+            dialog.add_entries(activity.entries)
+            dialog.set_counters(activity.folders, activity.files, activity.media)
+            dialog.set_current_path(activity.path)
+
     @Slot(int, int, str)
     def _on_progress(self, done: int, total: int, phase: str) -> None:
+        dialog = self._scan_dialog
+        if dialog is not None:
+            analyzing = phase == PHASE_ANALYZE
+            dialog.set_phase(PHASE_ANALYZING if analyzing else PHASE_SCANNING)
+            dialog.set_progress(done if analyzing else 0, total if analyzing else 0)
+            return
         if total > 0:
             self.progress_bar.setRange(0, total)
             self.progress_bar.setValue(done)
@@ -749,6 +827,29 @@ class MainWindow(QMainWindow):
         else:
             self.progress_bar.setRange(0, 0)
             self.progress_label.setText(f"{phase}… {done}" if done else f"{phase}…")
+
+    def _finish_scan_dialog(self, cancelled: bool) -> None:
+        dialog = self._scan_dialog
+        if dialog is None:
+            return
+        a = self._activity
+        dialog.add_entries([])
+        dialog.set_counters(a.folders, a.files, a.media)
+        details: list[str] = []
+        if self._verify_result is not None:
+            r = self._verify_result
+            summary = self._verify_summary(r)
+            details = [f"Warning: {w}" for w in r.warnings] + [f"Missing shortcut: {m}" for m in r.missing]
+        else:
+            result = self._scan_result
+            c = self.model.counts()
+            skipped = len(result.skipped) if result is not None else 0
+            summary = (f"Scanned {_plural(a.files, 'file')} · {self.session.pending_count} to rename · "
+                       f"{c['unchanged']} already compliant · {skipped} skipped")
+            details = [f"Warning: {w}" for w in (result.warnings if result is not None else [])]
+        if cancelled:
+            summary = "Cancelled · " + summary
+        dialog.finish(summary, details)
 
     def _ask(self, title: str, text: str) -> bool:
         answer = QMessageBox.question(self, title, text,
@@ -773,7 +874,9 @@ class MainWindow(QMainWindow):
             notes.append(f"{len(result.skipped)} skipped")
         text = ", ".join(notes)
         self._pending_message = text[:1].upper() + text[1:] + "." if text else ""
+        self._scan_result = result
         if result.limit_exceeded and not self._allow_exceed:
+            self._close_scan_dialog()
             limit = self.settings.scan.max_items
             if self._ask("Large folder", f"This folder contains more than {limit} items. Continue?"):
                 self._rescan_paths = list(self._current_paths)
@@ -812,6 +915,7 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_apply_finished(self, report: ExecutionReport) -> None:
+        self._badges.clear()
         self._pending_report = ("apply", report)
 
     @Slot(object)
@@ -850,10 +954,12 @@ class MainWindow(QMainWindow):
         self._on_model_changed()
         if self._history_dialog is not None:
             self._history_dialog.refresh()
+        self._refresh_shortcuts()
         if self._rescan_paths is not None:
             paths, self._rescan_paths = self._rescan_paths, None
             self.add_paths(paths, allow_exceed=True)
             return
+        self._finish_scan_dialog(cancelled)
         if self._pending_report is not None:
             self._present_report()
         elif cancelled:
@@ -863,6 +969,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_failed(self, message: str) -> None:
+        self._close_scan_dialog()
         self._show_error(f"{message}")
 
     # -- editing actions ---------------------------------------------------------------------
