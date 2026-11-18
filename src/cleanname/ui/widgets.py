@@ -1,65 +1,241 @@
-"""Small reusable widgets: segmented control, item tree view and drop-aware central area."""
+"""Reusable widgets painted by the design: buttons, dropdown, search, segmented control, drop zone."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QFont, QKeyEvent, QPainter, QPalette, QPen
-from PySide6.QtWidgets import QStatusBar, QStyle, QStyleOption
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QKeyEvent, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
+    QComboBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QSizePolicy,
     QStackedWidget,
+    QStatusBar,
     QTreeView,
+    QVBoxLayout,
     QWidget,
 )
 
 from cleanname.ui import style
 
 
+class ControlButton(QPushButton):
+    """Gradient button painted by the design (text or a vector glyph: menu, plus, minus)."""
+
+    def __init__(self, text: str = "", *, glyph: str | None = None, size: int | None = None,
+                 radius: float = style.CONTROL_RADIUS, parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self._glyph = glyph
+        self._radius = radius
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setFixedHeight(size or style.CONTROL_HEIGHT)
+        if size is not None:
+            self.setFixedWidth(size)
+        elif glyph:
+            self.setFixedWidth(style.CONTROL_HEIGHT)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        if self._glyph:
+            return QSize(self.width(), self.height())
+        return QSize(self.fontMetrics().horizontalAdvance(self.text()) + 32, self.height())
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        t = style.current_theme()
+        p = QPainter(self)
+        body = style.paint_control(p, self.rect(), t, radius=self._radius, hovered=self.underMouse(),
+                                   pressed=self.isDown(), enabled=self.isEnabled(),
+                                   focused=self.hasFocus())
+        color = t.text if self.isEnabled() else t.dim
+        if self._glyph:
+            style.paint_glyph(p, self._glyph, body.center(), color)
+        else:
+            p.setPen(color)
+            text = p.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight,
+                                              int(body.width()) - 12)
+            p.drawText(body, int(Qt.AlignmentFlag.AlignCenter), text)
+        p.end()
+
+
+class ApplyButton(QPushButton):
+    """Blue pill with a gradient and a bluish shadow; semi-bold white text."""
+
+    def __init__(self, text: str = "Apply", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        font = QFont(self.font())
+        font.setWeight(QFont.Weight.DemiBold)
+        self.setFont(font)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setFixedHeight(style.CONTROL_HEIGHT)
+        self.setMinimumWidth(104)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(max(104, self.fontMetrics().horizontalAdvance(self.text()) + 48), self.height())
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        t = style.current_theme()
+        p = QPainter(self)
+        body = style.paint_apply(p, self.rect(), t, hovered=self.underMouse(), pressed=self.isDown(),
+                                 enabled=self.isEnabled())
+        p.setPen(QColor("#ffffff") if self.isEnabled() else QColor(255, 255, 255, 190 if not t.dark else 120))
+        p.drawText(body, int(Qt.AlignmentFlag.AlignCenter), self.text())
+        p.end()
+
+
+class StyledComboBox(QComboBox):
+    """Dropdown drawn by the design (gradient, shadow, sharp chevron); the popup stays native."""
+
+    def __init__(self, parent: QWidget | None = None, *, compact: bool = False) -> None:
+        super().__init__(parent)
+        self._compact = compact
+        self._open = False
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if not compact:
+            self.setFixedHeight(style.CONTROL_HEIGHT)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        metrics = self.fontMetrics()
+        width = max((metrics.horizontalAdvance(self.itemText(i)) for i in range(self.count())),
+                    default=40)
+        return QSize(width + (14 if self._compact else 18) + 26,
+                     self.height() if not self._compact else 24)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return self.sizeHint()
+
+    def showPopup(self) -> None:  # noqa: N802
+        self._open = True
+        self.update()
+        super().showPopup()
+
+    def hidePopup(self) -> None:  # noqa: N802
+        super().hidePopup()
+        self._open = False
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        t = style.current_theme()
+        p = QPainter(self)
+        radius = 7 if self._compact else style.CONTROL_RADIUS
+        body = style.paint_control(p, self.rect(), t, radius=radius, hovered=self.underMouse(),
+                                   pressed=self._open, enabled=self.isEnabled(),
+                                   focused=self.hasFocus())
+        color = t.text if self.isEnabled() else t.dim
+        left = 10 if self._compact else 12
+        text_rect = QRectF(body.left() + left, body.top(), body.width() - left - 24, body.height())
+        p.setPen(color)
+        text = p.fontMetrics().elidedText(self.currentText(), Qt.TextElideMode.ElideRight,
+                                          int(text_rect.width()))
+        p.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text)
+        style.paint_chevron(p, QPointF(body.right() - 13, body.center().y()), t.dim)
+        p.end()
+
+
+class SearchField(QLineEdit):
+    """Search box: same surface as the buttons, magnifier on the left, clear button on the right."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(style.CONTROL_HEIGHT)
+        self.setClearButtonEnabled(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_MacShowFocusRect, False)
+        style.ThemeWatcher(self, lambda t: (
+            "QLineEdit { background: transparent; border: none; padding: 0 8px 1px 30px;"
+            f" color: {style.css(t.text)}; selection-background-color: {style.css(t.accent)};"
+            " selection-color: #ffffff; }"))
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        t = style.current_theme()
+        p = QPainter(self)
+        body = style.paint_control(p, self.rect(), t, hovered=self.underMouse(),
+                                   enabled=self.isEnabled(), focused=self.hasFocus())
+        style.paint_glyph(p, "search", QPointF(body.left() + 15, body.center().y() - 0.5), t.dim)
+        p.end()
+        super().paintEvent(event)
+
+
+class _SegmentButton(QPushButton):
+    """Checkable label of the segmented control (the control paints the background)."""
+
+    def __init__(self, text: str, parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setCheckable(True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(self.fontMetrics().horizontalAdvance(self.text()) + 34, 27)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        t = style.current_theme()
+        p = QPainter(self)
+        p.setPen(t.text if self.isChecked() or self.underMouse() else t.dim)
+        p.drawText(self.rect().adjusted(0, 0, 0, -2), int(Qt.AlignmentFlag.AlignCenter), self.text())
+        p.end()
+
+
 class SegmentedControl(QWidget):
-    """Exclusive row of checkable buttons; emits ``selected(index)`` on user clicks."""
+    """Exclusive segments in a sunken capsule rail; the active one is raised.
+
+    Same height as the buttons. Emits ``selected(index)`` on user clicks.
+    """
 
     selected = Signal(int)
 
     def __init__(self, labels: list[str], parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("segmented")
+        self.setFixedHeight(style.CONTROL_HEIGHT)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setContentsMargins(2, 2, 2, 3)
         layout.setSpacing(0)
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
         self.buttons: list[QPushButton] = []
         for index, label in enumerate(labels):
-            button = QPushButton(label)
-            button.setCheckable(True)
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button = _SegmentButton(label)
             self._group.addButton(button, index)
             layout.addWidget(button)
             self.buttons.append(button)
         self._group.idClicked.connect(self.selected)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        style.ThemeWatcher(self, style.segmented_qss)
+        self._group.idToggled.connect(lambda *_: self.update())
 
     def set_current(self, index: int) -> None:
         self.buttons[index].setChecked(True)
+        self.update()
 
     def current(self) -> int:
         return self._group.checkedId()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        t = style.current_theme()
+        p = QPainter(self)
+        style.paint_rail(p, self.rect(), t)
+        for button in self.buttons:
+            if button.isChecked():
+                style.paint_control(p, button.geometry(), t, radius=(button.height() - 3) / 2,
+                                    hovered=False, pressed=button.isDown())
+        p.end()
 
 
 class FooterBar(QStatusBar):
     """Status bar whose message honours the left margin (summary left, counters right)."""
 
     def paintEvent(self, event) -> None:  # noqa: N802
+        t = style.current_theme()
         painter = QPainter(self)
-        option = QStyleOption()
-        option.initFrom(self)
-        self.style().drawPrimitive(QStyle.PrimitiveElement.PE_PanelStatusBar, option, painter, self)
+        painter.fillRect(self.rect(), t.header_bottom)
+        painter.setPen(QPen(t.separator, 1))
+        painter.drawLine(0, 0, self.width(), 0)
         message = self.currentMessage()
         if message:
             rect = self.contentsRect()
@@ -119,20 +295,134 @@ class _DropOverlay(QWidget):
         painter.drawRoundedRect(QRectF(self.rect()).adjusted(4, 4, -4, -4), 8, 8)
 
 
+class _DropIcon(QWidget):
+    """Vector icon (tray and arrow) of the drop zone."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(88, 76)
+        self.active = False
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        t = style.current_theme()
+        p = QPainter(self)
+        style.paint_drop_icon(p, QRectF(self.rect()).adjusted(8, 4, -8, -4), t.accent if self.active else t.dim)
+        p.end()
+
+
+class DropZone(QWidget):
+    """Empty-list state: a big dashed rounded frame inviting to drop files or folders."""
+
+    def __init__(self, title: str, subtitle: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._active = False
+        box = QVBoxLayout(self)
+        box.setSpacing(8)
+        box.addStretch(1)
+        self.icon = _DropIcon()
+        self.title_label = QLabel(title)
+        font = self.title_label.font()
+        font.setPointSize(font.pointSize() + 7)
+        font.setWeight(QFont.Weight.DemiBold)
+        self.title_label.setFont(font)
+        self.subtitle_label = QLabel(subtitle)
+        subfont = self.subtitle_label.font()
+        subfont.setPointSize(subfont.pointSize() + 1)
+        self.subtitle_label.setFont(subfont)
+        for widget in (self.title_label, self.subtitle_label):
+            widget.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        box.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignHCenter)
+        box.addSpacing(6)
+        box.addWidget(self.title_label)
+        box.addWidget(self.subtitle_label)
+        box.addStretch(1)
+        style.ThemeHook(self, lambda _t: self._recolor())
+
+    def _recolor(self) -> None:
+        t = style.current_theme()
+        accent = self._active
+        self.icon.active = accent
+        self.icon.update()
+        self.title_label.setStyleSheet(f"color: {style.css(t.accent if accent else t.text)};")
+        self.subtitle_label.setStyleSheet(f"color: {style.css(t.accent if accent else t.dim)};")
+
+    def set_active(self, active: bool) -> None:
+        if active != self._active:
+            self._active = active
+            self._recolor()
+            self.update()
+
+    def is_active(self) -> bool:
+        return self._active
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        t = style.current_theme()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        frame = QRectF(self.rect()).adjusted(28, 20, -28, -28)
+        if self._active:
+            border = QColor(t.accent)
+            fill = QColor(t.accent)
+            fill.setAlpha(34 if t.dark else 24)
+        else:
+            border = QColor(t.dim)
+            border.setAlpha(150)
+            fill = QColor(t.text)
+            fill.setAlpha(8)
+        pen = QPen(border, 2.2)
+        pen.setStyle(Qt.PenStyle.CustomDashLine)
+        pen.setDashPattern([5, 5])
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.setBrush(fill)
+        p.drawRoundedRect(frame, 22, 22)
+        p.end()
+
+
+class _DropOverlay(QWidget):
+    """Transparent frame drawn over the list while a drag hovers the window."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.hide()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = style.current_theme().accent
+        pen = QPen(color, 3)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        fill = QColor(color)
+        fill.setAlpha(28)
+        painter.setBrush(fill)
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(4, 4, -4, -4), 12, 12)
+
+
 class CentralArea(QStackedWidget):
-    """Stacked empty-state/table area with a drop highlight."""
+    """Stacked drop-zone/list area with a drop highlight (accent colour while a drag hovers)."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._overlay = _DropOverlay(self)
+        self._drop_active = False
+        style.ThemeHook(self, lambda t: style.apply_window_background(self, t))
 
     def set_drop_active(self, active: bool) -> None:
-        self._overlay.setVisible(active)
+        self._drop_active = active
+        zone = self.currentWidget()
+        on_zone = isinstance(zone, DropZone)
+        for index in range(self.count()):
+            widget = self.widget(index)
+            if isinstance(widget, DropZone):
+                widget.set_active(active)
+        self._overlay.setVisible(active and not on_zone)
         if active:
             self._overlay.raise_()
 
     def drop_active(self) -> bool:
-        return self._overlay.isVisibleTo(self)
+        return self._drop_active
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -178,32 +468,31 @@ class ItemTreeView(QTreeView):
     @staticmethod
     def _build_qss(t: style.Theme) -> str:
         """Selection and alternate colours are painted by drawRow; the style stays out of it."""
-        return ("QTreeView { background: transparent; alternate-background-color: transparent;"
+        return (f"QTreeView {{ background: {t.window.name()}; alternate-background-color: transparent;"
                 " selection-background-color: transparent; selection-color: #ffffff; outline: 0;"
                 " show-decoration-selected: 0; }"
                 "QTreeView::item { border: none; }"
-                f"QHeaderView {{ background: transparent; }}"
-                f"QHeaderView::section {{ background: transparent; color: {t.dim.name()};"
-                f" font-weight: 600; border: none; border-bottom: 1px solid {t.separator.name()};"
+                f"QHeaderView {{ background: {t.window.name()}; }}"
+                f"QHeaderView::section {{ background: {t.window.name()}; color: {t.dim.name()};"
+                f" font-weight: 600; border: none; border-bottom: 1px solid {style.css(t.separator)};"
                 " padding: 6px 8px; }")
 
     def drawRow(self, painter, option, index) -> None:  # noqa: N802
-        """Rounded alternating background (inset by 2 px) and rounded accent selection."""
+        """Rounded alternating background (inset by 2 px) and rounded accent-gradient selection."""
         t = style.current_theme()
         selected = self.selectionModel() is not None and self.selectionModel().isSelected(index)
         if selected or index.row() % 2 == 1:
-            if selected:
-                color = t.accent
-            else:
-                color = t.row_alt
             width = max(self.viewport().width(), self.header().length() - self.horizontalOffset())
-            rect = QRect(0, option.rect.top(), width, option.rect.height()).adjusted(2, 2, -2, -2)
-            painter.save()
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(color)
-            painter.drawRoundedRect(QRectF(rect), 7, 7)
-            painter.restore()
+            rect = QRectF(0, option.rect.top(), width, option.rect.height()).adjusted(2, 2, -2, -2)
+            if selected:
+                style.paint_selection(painter, rect, t, 7)
+            else:
+                painter.save()
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(t.row_alt)
+                painter.drawRoundedRect(rect, 7, 7)
+                painter.restore()
         super().drawRow(painter, option, index)
 
     def is_editing(self) -> bool:

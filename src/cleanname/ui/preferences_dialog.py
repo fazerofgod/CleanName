@@ -1,4 +1,4 @@
-"""Settings dialog (tabs: Naming, Files, Safety, Parsing).
+"""Settings dialog (tabs: General, Naming, Files, Safety, Parsing).
 
 The dialog edits a private copy of the settings; the caller reads :meth:`result_settings` after
 ``exec()`` and applies it (persist + re-analyse).
@@ -64,6 +64,7 @@ class PreferencesDialog(QDialog):
         self._neurelease = (NeureleaseParser.is_available()
                             if neurelease_available is None else neurelease_available)
         self.tabs = QTabWidget()
+        self.tabs.addTab(self._general_tab(), "General")
         self.tabs.addTab(self._naming_tab(), "Naming")
         self.tabs.addTab(self._files_tab(), "Files")
         self.tabs.addTab(self._safety_tab(), "Safety")
@@ -92,6 +93,17 @@ class PreferencesDialog(QDialog):
         self._validate()
 
     # -- tabs --------------------------------------------------------------------------------
+    def _general_tab(self) -> QWidget:
+        page = QWidget()
+        form = QFormLayout(page)
+        self.startup_verify_check = QCheckBox("Verify shortcuts contents on startup")
+        note = QLabel("Checks every shortcut in the background when the app opens and tells you "
+                      "about new items to rename.")
+        note.setWordWrap(True)
+        form.addRow(self.startup_verify_check)
+        form.addRow(note)
+        return page
+
     def _naming_tab(self) -> QWidget:
         page = QWidget()
         form = QFormLayout(page)
@@ -157,6 +169,7 @@ class PreferencesDialog(QDialog):
 
     # -- model <-> widgets -------------------------------------------------------------------
     def _load(self, s: Settings) -> None:
+        self.startup_verify_check.setChecked(s.verify_shortcuts_on_startup)
         self.case_combo.setCurrentIndex(max(0, self.case_combo.findData(s.clean.title_case)))
         self.portable_check.setChecked(s.clean.portable_names)
         self.colon_edit.setText(s.clean.colon_replacement)
@@ -191,6 +204,7 @@ class PreferencesDialog(QDialog):
     def result_settings(self) -> Settings:
         """Copy of the settings with the dialog's values (valid only when there is no error)."""
         s = copy.deepcopy(self._original)
+        s.verify_shortcuts_on_startup = self.startup_verify_check.isChecked()
         s.clean.title_case = self.case_combo.currentData()
         s.clean.portable_names = self.portable_check.isChecked()
         s.clean.colon_replacement = self.colon_edit.text()

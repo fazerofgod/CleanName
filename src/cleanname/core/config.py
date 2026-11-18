@@ -130,6 +130,7 @@ class Settings:
     parsing: ParsingSettings = field(default_factory=ParsingSettings)
     rename_presets: dict[str, list[dict]] = field(default_factory=dict)
     bookmarks: list[str] = field(default_factory=list)  # folders re-scanned by "Verify"
+    verify_shortcuts_on_startup: bool = False  # check the shortcuts' contents at launch
 
 
 def _type_ok(value: Any, tp: Any) -> bool:

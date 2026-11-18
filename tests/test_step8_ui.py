@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 import pytest
+from PySide6.QtGui import QPalette
 
 from cleanname.core.config import Settings
 from cleanname.core.models import ItemStatus
@@ -15,6 +16,14 @@ from cleanname.ui.main_window import MainWindow
 from cleanname.ui.scan_dialog import MAX_LOG_LINES, ScanDialog, counters_text
 from cleanname.ui.table_model import COL_STATUS, DEFAULT_VISIBLE_COLUMNS, state_kind
 from helpers import wait_worker, MATRIX, build_plex_tree
+
+
+def _dark_palette():
+    from PySide6.QtGui import QColor, QPalette
+
+    palette = QPalette()
+    palette.setColor(QPalette.ColorRole.Window, QColor("#1e1e1e"))
+    return palette
 
 
 @pytest.fixture
@@ -109,16 +118,14 @@ def test_window_title_counts_items(window: MainWindow, qtbot, dl: Path) -> None:
 
 def test_header_footer_margins_and_blue_apply(window: MainWindow) -> None:
     header = window.header.layout().contentsMargins()
-    assert header.left() == header.right() == 20 and header.top() == header.bottom() == 14
-    filters = window.filter_bar.layout().contentsMargins()
-    assert filters.left() == filters.right() == 20
+    assert header.left() == header.right() == 20 and header.top() == header.bottom() == 12
     footer = window.statusBar().contentsMargins()
-    assert footer.left() > 0 and footer.right() > 0
+    assert footer.left() == footer.right() == 20
     assert window.search.width() <= 220 and window.search.placeholderText() == "Search"
-    sheet = window.header.styleSheet().lower()
-    match = re.search(r"qpushbutton#applybutton \{ background: (#[0-9a-f]{6})", sheet)
-    assert match and match.group(1) == style.ACCENT_LIGHT.lower()
-    assert "border-radius: 15px" in sheet and "padding: 0 22px" in sheet
+    assert window.apply_button.text() == "Apply"
+    light, dark = style.theme_for(QPalette()), style.theme_for(_dark_palette())
+    assert light.apply[0].name() == "#2e8bff" and light.apply[1].name() == "#0a6cff"
+    assert dark.apply[0].name() == "#3b9bff" and dark.apply[1].name() == "#0a84ff"
     assert window.type_combo.itemText(0) == "All types" and window.status_combo.itemText(0) == "All statuses"
     assert window.header.apply_caption.text() == "Nothing to apply"
 
@@ -202,8 +209,7 @@ def test_shortcut_badge_is_a_count_and_dark_detection(window: MainWindow) -> Non
     from cleanname.ui.shortcuts_panel import badge_text
 
     assert badge_text(4) == "4"
-    palette = QPalette()
-    palette.setColor(QPalette.ColorRole.Window, QColor("#1e1e1e"))
+    palette = _dark_palette()
     assert style.theme_for(palette).dark and style.theme_for(palette).accent.name() == "#0a84ff"
     assert not style.theme_for(QPalette()).dark
 

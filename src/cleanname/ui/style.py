@@ -1,12 +1,23 @@
-"""Palette-derived colours and compact metrics shared by the widgets (nothing decorative)."""
+"""Design of the UI: light and dark themes, painted surfaces (gradients, shadows) and metrics."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
+from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QGuiApplication,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import QLayout, QWidget
 
 from cleanname.core.models import ItemStatus
@@ -86,9 +97,13 @@ def compact(layout: QLayout, margin: int = MARGIN) -> None:
 
 # -- theme ---------------------------------------------------------------------------------------
 
+def _rgba(r: int, g: int, b: int, a: float) -> QColor:
+    return QColor(r, g, b, round(a * 255))
+
+
 @dataclass(frozen=True, slots=True)
 class Theme:
-    """Colours derived from a palette (light and dark variants)."""
+    """Every colour of the design, in a light and a dark variant (see :func:`theme_for`)."""
 
     dark: bool
     accent: QColor
@@ -97,15 +112,88 @@ class Theme:
     text: QColor
     dim: QColor
     window: QColor
+    sidebar: QColor
     base: QColor
-    control: QColor
-    control_hover: QColor
-    control_pressed: QColor
+    header_top: QColor
+    header_bottom: QColor
     separator: QColor
+    # controls (buttons, dropdowns, search field, active segment)
+    ctrl: tuple[QColor, QColor]
+    ctrl_hover: tuple[QColor, QColor]
+    ctrl_pressed: tuple[QColor, QColor]
+    ctrl_border: QColor
+    ctrl_highlight: QColor
+    ctrl_shadow: QColor
+    # segmented rail (slightly sunken)
+    rail: tuple[QColor, QColor]
+    rail_border: QColor
+    rail_inner_shadow: QColor
+    rail_inner_light: QColor
+    # Apply button (accent gradient, also used for the selection)
+    apply: tuple[QColor, QColor]
+    apply_hover: tuple[QColor, QColor]
+    apply_pressed: tuple[QColor, QColor]
+    apply_disabled: tuple[QColor, QColor]
+    apply_shadow: QColor
     row_alt: QColor
     green: QColor
     orange: QColor
     red: QColor
+
+    # kept for the few places that want a single flat colour
+    @property
+    def control(self) -> QColor:
+        return self.ctrl[1]
+
+    @property
+    def control_hover(self) -> QColor:
+        return self.ctrl_hover[1]
+
+    @property
+    def control_pressed(self) -> QColor:
+        return self.ctrl_pressed[1]
+
+
+def _make_theme(dark: bool) -> Theme:
+    def pair(top: str, bottom: str) -> tuple[QColor, QColor]:
+        return QColor(top), QColor(bottom)
+
+    if dark:
+        window, text = QColor("#1E1E20"), QColor("#ECECEE")
+        return Theme(
+            dark=True, accent=QColor(ACCENT_DARK), accent_hover=QColor("#2392FF"),
+            accent_pressed=QColor("#0873E6"), text=text, dim=blend(text, window, 0.42),
+            window=window, sidebar=QColor("#232326"), base=QColor("#262629"),
+            header_top=QColor("#2A2A2D"), header_bottom=QColor("#242427"),
+            separator=_rgba(255, 255, 255, 0.09),
+            ctrl=pair("#4A4A4F", "#3A3A3E"), ctrl_hover=pair("#56565B", "#454549"),
+            ctrl_pressed=pair("#34343A", "#2D2D31"), ctrl_border=_rgba(255, 255, 255, 0.10),
+            ctrl_highlight=_rgba(255, 255, 255, 0.14), ctrl_shadow=_rgba(0, 0, 0, 0.38),
+            rail=pair("#29292C", "#323235"), rail_border=_rgba(255, 255, 255, 0.07),
+            rail_inner_shadow=_rgba(0, 0, 0, 0.40), rail_inner_light=_rgba(255, 255, 255, 0.05),
+            apply=pair("#3B9BFF", "#0A84FF"), apply_hover=pair("#52A8FF", "#2392FF"),
+            apply_pressed=pair("#2F8CEB", "#0873E6"), apply_disabled=pair("#4A4C52", "#404247"),
+            apply_shadow=_rgba(10, 132, 255, 0.40), row_alt=_rgba(255, 255, 255, 0.04),
+            green=QColor("#30D158"), orange=QColor("#FF9F0A"), red=QColor("#FF453A"))
+    window, text = QColor("#F5F5F7"), QColor("#1D1D1F")
+    return Theme(
+        dark=False, accent=QColor(ACCENT_LIGHT), accent_hover=QColor("#0A6CE0"),
+        accent_pressed=QColor("#0559C0"), text=text, dim=blend(text, window, 0.45),
+        window=window, sidebar=QColor("#EEEEF1"), base=QColor("#FFFFFF"),
+        header_top=QColor("#FCFCFD"), header_bottom=QColor("#F1F1F4"),
+        separator=_rgba(0, 0, 0, 0.10),
+        ctrl=pair("#FFFFFF", "#F2F2F5"), ctrl_hover=pair("#FFFFFF", "#F8F8FA"),
+        ctrl_pressed=pair("#E3E3E8", "#EBEBEF"), ctrl_border=_rgba(0, 0, 0, 0.14),
+        ctrl_highlight=_rgba(255, 255, 255, 0.95), ctrl_shadow=_rgba(0, 0, 0, 0.10),
+        rail=pair("#E2E2E7", "#EAEAEE"), rail_border=_rgba(0, 0, 0, 0.09),
+        rail_inner_shadow=_rgba(0, 0, 0, 0.11), rail_inner_light=_rgba(255, 255, 255, 0.70),
+        apply=pair("#2E8BFF", "#0A6CFF"), apply_hover=pair("#4799FF", "#1F7BFF"),
+        apply_pressed=pair("#1F76EA", "#0559D6"), apply_disabled=pair("#CDD2DA", "#C2C8D0"),
+        apply_shadow=_rgba(10, 108, 255, 0.35), row_alt=_rgba(0, 0, 0, 0.035),
+        green=QColor("#34C759"), orange=QColor("#FF9500"), red=QColor("#FF3B30"))
+
+
+_THEMES = {False: _make_theme(False), True: _make_theme(True)}
 
 
 def current_theme() -> Theme:
@@ -114,93 +202,274 @@ def current_theme() -> Theme:
 
 
 def theme_for(palette: QPalette) -> Theme:
-    dark = is_dark(palette)
-    window = palette.color(QPalette.ColorRole.Window)
-    base = palette.color(QPalette.ColorRole.Base)
-    text = palette.color(QPalette.ColorRole.WindowText)
-    accent = QColor(ACCENT_DARK if dark else ACCENT_LIGHT)
-    white, black = QColor("#ffffff"), QColor("#000000")
-    return Theme(
-        dark=dark, accent=accent,
-        accent_hover=blend(accent, white, 0.15) if dark else blend(accent, black, 0.10),
-        accent_pressed=blend(accent, black, 0.25) if dark else blend(accent, black, 0.22),
-        text=text, dim=blend(text, window, 0.45), window=window, base=base,
-        control=blend(window, text, 0.08), control_hover=blend(window, text, 0.13),
-        control_pressed=blend(window, text, 0.19), separator=blend(window, text, 0.16),
-        row_alt=blend(base, text, 0.05 if dark else 0.035),
-        green=QColor("#30D158" if dark else "#34C759"),
-        orange=QColor("#FF9F0A" if dark else "#FF9500"),
-        red=QColor("#FF453A" if dark else "#FF3B30"),
-    )
+    return _THEMES[is_dark(palette)]
 
 
-def _c(color: QColor) -> str:
-    return color.name()
+def css(color: QColor) -> str:
+    """CSS notation of a colour, with its alpha."""
+    return f"rgba({color.red()}, {color.green()}, {color.blue()}, {color.alphaF():.3f})"
 
 
-def pill_qss(t: Theme, selector: str = "QPushButton") -> str:
-    """Discrete rounded button."""
-    return (f"{selector} {{ background: {_c(t.control)}; color: {_c(t.text)}; border: none;"
-            f" border-radius: 13px; padding: 4px 14px; min-height: 18px; }}"
-            f"{selector}:hover {{ background: {_c(t.control_hover)}; }}"
-            f"{selector}:pressed {{ background: {_c(t.control_pressed)}; }}"
-            f"{selector}:disabled {{ color: {_c(t.dim)}; }}")
+def _vgradient(rect: QRectF, colors: tuple[QColor, QColor]) -> QLinearGradient:
+    gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+    gradient.setColorAt(0, colors[0])
+    gradient.setColorAt(1, colors[1])
+    return gradient
 
 
-def apply_button_qss(t: Theme) -> str:
-    disabled = blend(t.window, t.text, 0.25)
-    return (f"QPushButton#applyButton {{ background: {_c(t.accent)}; color: #ffffff; border: none;"
-            f" border-radius: 15px; font-weight: 600; min-height: 32px; max-height: 32px;"
-            f" padding: 0 22px; }}"
-            f"QPushButton#applyButton:hover {{ background: {_c(t.accent_hover)}; }}"
-            f"QPushButton#applyButton:pressed {{ background: {_c(t.accent_pressed)}; }}"
-            f"QPushButton#applyButton:disabled {{ background: {_c(disabled)};"
-            f" color: rgba(255, 255, 255, 0.75); }}")
+def vgradient_brush(rect: QRectF | QRect, top: QColor, bottom: QColor) -> QBrush:
+    return QBrush(_vgradient(QRectF(rect), (top, bottom)))
 
 
-def segmented_qss(t: Theme) -> str:
-    return (f"QWidget#segmented {{ background: {_c(t.control)}; border-radius: 15px; }}"
-            f"QWidget#segmented QPushButton {{ background: transparent; color: {_c(t.text)};"
-            f" border: none; border-radius: 13px; padding: 0 16px; min-height: 26px;"
-            f" max-height: 26px; }}"
-            f"QWidget#segmented QPushButton:checked {{ background: {_c(t.accent)}; color: #ffffff;"
-            f" font-weight: 600; }}"
-            f"QWidget#segmented QPushButton:hover:!checked {{ background: {_c(t.control_hover)}; }}")
+def window_gradient(rect: QRectF | QRect, t: Theme) -> QBrush:
+    """Light top-to-bottom gradient of the header."""
+    return vgradient_brush(rect, t.header_top, t.header_bottom)
 
 
-def field_qss(t: Theme) -> str:
-    return (f"QLineEdit {{ background: {_c(t.control)}; color: {_c(t.text)}; border: none;"
-            f" border-radius: 14px; padding: 4px 12px; min-height: 20px; }}"
-            f"QComboBox {{ background: {_c(t.control)}; color: {_c(t.text)}; border: none;"
-            f" border-radius: 12px; padding: 3px 12px; min-height: 18px; }}"
-            f"QComboBox:hover {{ background: {_c(t.control_hover)}; }}"
-            f"QComboBox::drop-down {{ border: none; width: 16px; }}")
+# -- painted surfaces ----------------------------------------------------------------------------
+
+CONTROL_HEIGHT = 32  # widget height of every header control (the painted body is ~29 px)
+CONTROL_RADIUS = 8
 
 
-class ThemeWatcher(QObject):
-    """Re-applies a themed stylesheet when the light/dark appearance of ``widget`` changes."""
+def _body(rect: QRectF, bottom: float = 2.0) -> QRectF:
+    """Painted body of a control: 1 px around for the focus ring, ``bottom`` px for the shadow."""
+    return rect.adjusted(1, 1, -1, -bottom)
+
+
+def _shadow(p: QPainter, body: QRectF, radius: float, color: QColor) -> None:
+    p.setPen(Qt.PenStyle.NoPen)
+    for offset, factor in ((1.6, 0.45), (1.0, 1.0)):
+        shade = QColor(color)
+        shade.setAlpha(round(color.alpha() * factor))
+        p.setBrush(shade)
+        p.drawRoundedRect(body.translated(0, offset), radius, radius)
+
+
+def _focus_ring(p: QPainter, body: QRectF, radius: float, t: Theme) -> None:
+    ring = QColor(t.accent)
+    ring.setAlpha(170)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(ring, 2))
+    p.drawRoundedRect(body, radius, radius)
+
+
+def paint_control(p: QPainter, rect: QRectF | QRect, t: Theme, *, radius: float = CONTROL_RADIUS,
+                  hovered: bool = False, pressed: bool = False, enabled: bool = True,
+                  focused: bool = False) -> QRectF:
+    """Button-like surface: vertical gradient, 1 px border, top highlight, soft drop shadow.
+
+    Returns the painted body (the room around it holds the shadow and the focus ring).
+    """
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    body = _body(QRectF(rect))
+    if enabled:
+        _shadow(p, body, radius, t.ctrl_shadow)
+    colors = t.ctrl_pressed if pressed and enabled else t.ctrl_hover if hovered and enabled else t.ctrl
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(_vgradient(body, colors))
+    p.drawRoundedRect(body, radius, radius)
+    path = QPainterPath()
+    path.addRoundedRect(body, radius, radius)
+    p.setClipPath(path)
+    p.setPen(QPen(t.ctrl_highlight, 1))
+    p.drawLine(QPointF(body.left() + radius * 0.6, body.top() + 1.5),
+               QPointF(body.right() - radius * 0.6, body.top() + 1.5))
+    p.setClipping(False)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(t.ctrl_border, 1))
+    edge = body.adjusted(0.5, 0.5, -0.5, -0.5)
+    p.drawRoundedRect(edge, radius - 0.5, radius - 0.5)
+    if focused and enabled:
+        _focus_ring(p, body, radius, t)
+    p.restore()
+    return body
+
+
+def paint_rail(p: QPainter, rect: QRectF | QRect, t: Theme) -> QRectF:
+    """Slightly sunken capsule holding the segments (inner shadow at the top, light edge below)."""
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    body = _body(QRectF(rect), 1.0)
+    radius = body.height() / 2
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(_vgradient(body, t.rail))
+    p.drawRoundedRect(body, radius, radius)
+    path = QPainterPath()
+    path.addRoundedRect(body, radius, radius)
+    p.setClipPath(path)
+    p.setPen(QPen(t.rail_inner_shadow, 1.6))
+    p.drawLine(QPointF(body.left() + radius, body.top() + 0.8),
+               QPointF(body.right() - radius, body.top() + 0.8))
+    p.setPen(QPen(t.rail_inner_light, 1))
+    p.drawLine(QPointF(body.left() + radius, body.bottom() - 0.5),
+               QPointF(body.right() - radius, body.bottom() - 0.5))
+    p.setClipping(False)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(t.rail_border, 1))
+    p.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), radius - 0.5, radius - 0.5)
+    p.restore()
+    return body
+
+
+def paint_apply(p: QPainter, rect: QRectF | QRect, t: Theme, *, hovered: bool = False,
+                pressed: bool = False, enabled: bool = True) -> QRectF:
+    """Blue gradient pill with a soft bluish shadow (grey and flat when disabled)."""
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    body = _body(QRectF(rect), 3.0)
+    radius = body.height() / 2
+    if enabled:
+        _shadow(p, body.translated(0, 0.6), radius, t.apply_shadow)
+    colors = (t.apply_disabled if not enabled else t.apply_pressed if pressed
+              else t.apply_hover if hovered else t.apply)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(_vgradient(body, colors))
+    p.drawRoundedRect(body, radius, radius)
+    if enabled:
+        path = QPainterPath()
+        path.addRoundedRect(body, radius, radius)
+        p.setClipPath(path)
+        p.setPen(QPen(QColor(255, 255, 255, 60), 1))
+        p.drawLine(QPointF(body.left() + radius * 0.7, body.top() + 1.5),
+                   QPointF(body.right() - radius * 0.7, body.top() + 1.5))
+        p.setClipping(False)
+    p.restore()
+    return body
+
+
+def paint_selection(p: QPainter, rect: QRectF, t: Theme, radius: float = 7) -> None:
+    """Rounded selection in an accent gradient (list rows, shortcuts)."""
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(_vgradient(rect, t.apply))
+    p.drawRoundedRect(rect, radius, radius)
+    p.restore()
+
+
+def paint_pill(p: QPainter, rect: QRectF, top: QColor, bottom: QColor) -> None:
+    """Pill (capsule) with a light vertical gradient and a hairline border."""
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    radius = rect.height() / 2
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(_vgradient(rect, (top, bottom)))
+    p.drawRoundedRect(rect, radius, radius)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(QColor(0, 0, 0, 45), 1))
+    p.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius - 0.5, radius - 0.5)
+    p.restore()
+
+
+def _glyph_pen(color: QColor, width: float = 1.7) -> QPen:
+    return QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+
+
+def paint_chevron(p: QPainter, center: QPointF, color: QColor, half_width: float = 3.6) -> None:
+    """Sharp vector chevron pointing down (dropdown indicator)."""
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(_glyph_pen(color, 1.6))
+    p.drawPolyline([QPointF(center.x() - half_width, center.y() - half_width * 0.45),
+                    QPointF(center.x(), center.y() + half_width * 0.55),
+                    QPointF(center.x() + half_width, center.y() - half_width * 0.45)])
+    p.restore()
+
+
+def paint_glyph(p: QPainter, kind: str, center: QPointF, color: QColor) -> None:
+    """Small vector glyphs: ``menu`` (three bars), ``plus``, ``minus``, ``search`` (magnifier)."""
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(_glyph_pen(color))
+    cx, cy = center.x(), center.y()
+    if kind == "menu":
+        for dy in (-4.5, 0, 4.5):
+            p.drawLine(QPointF(cx - 6.5, cy + dy), QPointF(cx + 6.5, cy + dy))
+    elif kind == "plus":
+        p.drawLine(QPointF(cx - 5, cy), QPointF(cx + 5, cy))
+        p.drawLine(QPointF(cx, cy - 5), QPointF(cx, cy + 5))
+    elif kind == "minus":
+        p.drawLine(QPointF(cx - 5, cy), QPointF(cx + 5, cy))
+    elif kind == "search":
+        p.setPen(_glyph_pen(color, 1.5))
+        p.drawEllipse(QPointF(cx - 1.2, cy - 1.2), 4.3, 4.3)
+        p.drawLine(QPointF(cx + 1.9, cy + 1.9), QPointF(cx + 5.4, cy + 5.4))
+    p.restore()
+
+
+def paint_drop_icon(p: QPainter, rect: QRectF, color: QColor) -> None:
+    """Vector icon of a tray receiving a downward arrow (drop zone)."""
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(_glyph_pen(color, 3.0))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    cx = rect.center().x()
+    w, h = rect.width(), rect.height()
+    tray = QPainterPath()
+    left, right = rect.left() + w * 0.08, rect.right() - w * 0.08
+    top, bottom, r = rect.top() + h * 0.56, rect.bottom() - h * 0.04, 9.0
+    tray.moveTo(left, top)
+    tray.lineTo(left, bottom - r)
+    tray.quadTo(left, bottom, left + r, bottom)
+    tray.lineTo(right - r, bottom)
+    tray.quadTo(right, bottom, right, bottom - r)
+    tray.lineTo(right, top)
+    p.drawPath(tray)
+    p.drawLine(QPointF(cx, rect.top() + h * 0.04), QPointF(cx, rect.top() + h * 0.64))
+    p.drawPolyline([QPointF(cx - w * 0.17, rect.top() + h * 0.47),
+                    QPointF(cx, rect.top() + h * 0.66),
+                    QPointF(cx + w * 0.17, rect.top() + h * 0.47)])
+    p.restore()
+
+
+def apply_window_background(widget: QWidget, t: Theme) -> None:
+    """Window colour (never pure black); only the Window role is set so the rest follows the system."""
+    palette = QPalette()
+    palette.setColor(QPalette.ColorRole.Window, t.window)
+    widget.setPalette(palette)
+    widget.setAutoFillBackground(True)
+
+
+class ThemeHook(QObject):
+    """Calls ``apply(theme)`` now and whenever the light/dark appearance of the application changes.
+
+    Triggers: ``QStyleHints.colorSchemeChanged`` and the palette-change events of ``widget``.
+    """
 
     _EVENTS = (QEvent.Type.PaletteChange, QEvent.Type.ApplicationPaletteChange,
                QEvent.Type.ThemeChange)
 
-    def __init__(self, widget: QWidget, build: Callable[[Theme], str]) -> None:
+    def __init__(self, widget: QWidget, apply: Callable[[Theme], None]) -> None:
         super().__init__(widget)
         self._widget = widget
-        self._build = build
+        self._apply = apply
         self._dark: bool | None = None
         widget.installEventFilter(self)
+        hints = QGuiApplication.styleHints()
+        if hints is not None:
+            hints.colorSchemeChanged.connect(lambda _scheme: QTimer.singleShot(0, self.refresh))
         self.refresh()
 
     def refresh(self) -> None:
         theme = current_theme()
         if theme.dark != self._dark:
             self._dark = theme.dark
-            self._widget.setStyleSheet(self._build(theme))
+            self._apply(theme)
+            self._widget.update()
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if event.type() in self._EVENTS:
             self.refresh()
         return False
+
+
+class ThemeWatcher(ThemeHook):
+    """Re-applies a themed stylesheet when the light/dark appearance of ``widget`` changes."""
+
+    def __init__(self, widget: QWidget, build: Callable[[Theme], str]) -> None:
+        super().__init__(widget, lambda theme: widget.setStyleSheet(build(theme)))
 
 
 # -- vector status icons -------------------------------------------------------------------------

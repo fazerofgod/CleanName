@@ -12,11 +12,24 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QItemSelectionModel, QMimeData, QModelIndex, QPoint, Qt, QThread, Slot
+from PySide6.QtCore import (
+    QByteArray,
+    QDateTime,
+    QItemSelectionModel,
+    QLocale,
+    QMimeData,
+    QModelIndex,
+    QPoint,
+    Qt,
+    QThread,
+    QTimer,
+    Slot,
+)
 from PySide6.QtGui import QAction, QActionGroup, QGuiApplication
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
     QDockWidget,
     QFileDialog,
     QHeaderView,
@@ -24,7 +37,6 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
-    QFrame,
     QProgressBar,
     QPushButton,
     QSplitter,
@@ -40,13 +52,22 @@ from cleanname.core.history import HistoryStore
 from cleanname.core.models import MediaItem, OpState
 from cleanname.core.scanner import ScanResult
 from cleanname.core.session import Session, VerifyResult
+from cleanname.core.shortcut_state import (
+    ShortcutRecord,
+    ShortcutState,
+    load_shortcut_state,
+    save_shortcut_state,
+    shortcut_state_path,
+    tooltip_text,
+)
 from cleanname.logging_setup import setup_logging
 from cleanname.ui.delegates import ContentTypeDelegate, RowDelegate
-from cleanname.ui.header import FilterBar, HeaderBar
+from cleanname.ui.header import HeaderBar
 from cleanname.ui.scan_dialog import PHASE_ANALYZING, PHASE_SCANNING, ScanDialog
 from cleanname.ui.app_icon import load_app_icon
 from cleanname.ui.details_panel import DetailsPanel
 from cleanname.ui.history_dialog import HistoryDialog
+from cleanname.ui.new_items_dialog import NewItemsDialog
 from cleanname.ui.preferences_dialog import PreferencesDialog
 from cleanname.ui.shortcuts_panel import ShortcutsPanel
 from cleanname.ui.table_model import (
@@ -68,7 +89,7 @@ from cleanname.ui.table_model import (
     target_path_of,
 )
 from cleanname.ui.ui_state import load_ui_state, save_ui_state, ui_state_path
-from cleanname.ui.widgets import CentralArea, FooterBar, ItemTreeView, SegmentedControl
+from cleanname.ui.widgets import CentralArea, DropZone, FooterBar, ItemTreeView
 from cleanname.ui import style
 from cleanname.ui.workers import PHASE_ANALYZE, AnalysisWorker, ScanActivity
 
@@ -95,11 +116,31 @@ def _plural(count: int, word: str) -> str:
     return f"{count} {word}" if count == 1 else f"{count} {word}s"
 
 
+def shortcut_tooltip(path: str, record: ShortcutRecord | None) -> str:
+    """Path, then ``Last verified <local date> — N to rename · M compliant`` once verified."""
+    if record is None:
+        return path
+    when = record.verified_at()
+    text = QLocale().toString(QDateTime(when), QLocale.FormatType.ShortFormat) if when else "?"
+    return f"{path}\n{tooltip_text(record, text)}"
+
+
+@dataclasses.dataclass(slots=True)
+class _StartupCheck:
+    """A background verification of every shortcut started at launch."""
+
+    previous: ShortcutState
+
+
+NOTHING_NEW_TEXT = "Shortcuts verified: nothing new"
+
+
 class MainWindow(QMainWindow):
     """Top-level window. It only presents the Session and forwards user intents to it."""
 
     def __init__(self, settings: Settings, *, state_path: Path | None = None,
-                 history: HistoryStore | None = None, settings_file: Path | None = None) -> None:
+                 history: HistoryStore | None = None, settings_file: Path | None = None,
+                 shortcut_state_file: Path | None = None) -> None:
         super().__init__()
         self.settings = settings
         self._state_path = state_path or ui_state_path()
@@ -114,7 +155,9 @@ class MainWindow(QMainWindow):
         self._pending_message = ""
         self._pending_report: tuple[str, ExecutionReport | None] | None = None
         self._verify_targets: list[str] = []
-        self._badges: dict[str, int] = {}
+        self._shortcut_state_file = shortcut_state_file or shortcut_state_path()
+        self.shortcut_state = load_shortcut_state(self._shortcut_state_file)
+        self._startup_check: _StartupCheck | None = None
         self._expanded: set[str] = set()
         self._auto_seen: set[str] = set()
         self._restoring = False
@@ -136,7 +179,7 @@ class MainWindow(QMainWindow):
         if icon is not None:
             self.setWindowIcon(icon)
         self.setAcceptDrops(True)
-        self.setAutoFillBackground(True)  # also when rendered with grab() without being shown
+        style.ThemeHook(self, lambda t: style.apply_window_background(self, t))  # also for grab()
         self.resize(1180, 720)
         if hasattr(self, "setUnifiedTitleAndToolBarOnMac"):
             self.setUnifiedTitleAndToolBarOnMac(True)
@@ -147,6 +190,7 @@ class MainWindow(QMainWindow):
         self.folder_model = FolderTableModel(self.session, self)
         self.folder_proxy = FolderFilterProxy(self)
         self.folder_proxy.setSourceModel(self.folder_model)
+        self.shortcut_state.prune(self.session.bookmarks)
         self._build_central()
         self._build_actions()
         self._build_header()
@@ -175,21 +219,7 @@ class MainWindow(QMainWindow):
 
     def _build_central(self) -> None:
         self.central = CentralArea(self)
-        empty = QWidget()
-        box = QVBoxLayout(empty)
-        box.addStretch(1)
-        title = QLabel("Drop files or folders here")
-        font = title.font()
-        font.setPointSize(font.pointSize() + 8)
-        title.setFont(font)
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        subtitle = QLabel("or use Add Files… / Add Folder…, or Verify your shortcuts")
-        subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        subtitle.setEnabled(False)
-        box.addWidget(title)
-        box.addWidget(subtitle)
-        box.addStretch(1)
-        self.empty_state = empty
+        self.empty_state = DropZone("Drop files or folders here", "or add a shortcut in the sidebar")
         self.tree = ItemTreeView()
         self.tree.setModel(self.proxy)
         self.tree.setItemDelegate(RowDelegate(self.tree))
@@ -213,6 +243,7 @@ class MainWindow(QMainWindow):
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setSizes([_SIDEBAR_WIDTH, 950])
+        style.ThemeWatcher(self.splitter, lambda t: f"QSplitter::handle {{ background: {t.window.name()}; }}")
         self._configure_headers()
 
     def _action(self, text: str, slot, shortcut: str | list[str] | None = None, *,
@@ -270,33 +301,41 @@ class MainWindow(QMainWindow):
         self.act_shortcuts = self._action("Show Shortcuts", self.toggle_shortcuts, "Ctrl+Alt+S")
         self.act_shortcuts.setCheckable(True)
         self.act_shortcuts.setChecked(True)
+        self.act_toggle_sidebar = self._action("Hide Shortcuts", self.toggle_shortcuts)
 
     def _build_header(self) -> None:
-        self.header = HeaderBar([_VIEW_LABELS[v] for v in VIEWS])
+        self.header = HeaderBar([_VIEW_LABELS[v] for v in VIEWS], TYPE_FILTERS, STATUS_FILTERS)
         self.segmented = self.header.segmented
         for button, view in zip(self.segmented.buttons, VIEWS, strict=True):
             button.setToolTip(f"{_VIEW_LABELS[view]} ({self.view_actions[view].shortcut().toString()})")
         self.segmented.selected.connect(lambda i: self.view_actions[VIEWS[i]].trigger())
-        self.header.add_files_button.clicked.connect(self.add_files_dialog)
-        self.header.add_folder_button.clicked.connect(self.add_folder_dialog)
         self.search = self.header.search
         self.apply_button = self.header.apply_button
-        self.filter_bar = FilterBar(TYPE_FILTERS, STATUS_FILTERS)
-        self.type_combo = self.filter_bar.type_combo
-        self.status_combo = self.filter_bar.status_combo
-        rule = QFrame()
-        rule.setFrameShape(QFrame.Shape.HLine)
-        rule.setFrameShadow(QFrame.Shadow.Plain)
-        rule.setFixedHeight(1)
-        rule.setEnabled(False)
+        self.type_combo = self.header.type_combo
+        self.status_combo = self.header.status_combo
+        self.header.set_menu(self._build_header_menu())
         body = QWidget()
         box = QVBoxLayout(body)
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(0)
-        for widget in (self.header, self.filter_bar, rule):
-            box.addWidget(widget)
+        box.addWidget(self.header)
         box.addWidget(self.splitter, 1)
         self.setCentralWidget(body)
+
+    def _header_menu_entries(self) -> list[QAction | None]:
+        """Entries of the ☰ menu (None: separator). Add new ones here, e.g. the junk-file cleanup."""
+        return [self.act_settings, self.act_history, self.act_undo, None,
+                self.act_toggle_sidebar, self.act_about]
+
+    def _build_header_menu(self) -> QMenu:
+        menu = QMenu(self)
+        for entry in self._header_menu_entries():
+            if entry is None:
+                menu.addSeparator()
+            else:
+                menu.addAction(entry)
+        self.header_menu = menu
+        return menu
 
     def _build_menus(self) -> None:
         bar = self.menuBar()
@@ -456,6 +495,7 @@ class MainWindow(QMainWindow):
             self.splitter.setSizes(sizes)
         self.shortcuts.setVisible(bool(self._state.get("shortcuts_visible", True)))
         self.act_shortcuts.setChecked(self.shortcuts.isVisibleTo(self))
+        self._sync_sidebar_action()
 
     def _save_state(self) -> None:
         self._state.update({
@@ -621,8 +661,6 @@ class MainWindow(QMainWindow):
         self.act_apply.setEnabled(can_apply)
         for action in (self.act_add_files, self.act_add_folder, self.act_undo, self.act_settings):
             action.setEnabled(not busy)
-        self.header.add_files_button.setEnabled(not busy)
-        self.header.add_folder_button.setEnabled(not busy)
         self.act_verify.setEnabled(not busy and bool(self.session.bookmarks))
         self.act_reanalyze.setEnabled(not busy and bool(self.session.items))
         for action in (self.act_edit, self.act_reset, self.act_reanalyze_selected):
@@ -680,9 +718,18 @@ class MainWindow(QMainWindow):
     # -- shortcuts (bookmarks) ---------------------------------------------------------------
     def _refresh_shortcuts(self) -> None:
         paths = self.session.bookmarks
-        missing = {p for p in paths if not Path(p).is_dir()}
-        self.shortcuts.set_bookmarks(paths, {p: n for p, n in self._badges.items() if n > 0}, missing)
+        records = {p: self.shortcut_state.get(p) for p in paths}
+        missing = {p for p in paths if not Path(p).is_dir() or (records[p] is not None and records[p].missing)}
+        badges = {p: r.to_rename for p, r in records.items() if r is not None and not r.missing}
+        tooltips = {p: shortcut_tooltip(p, r) for p, r in records.items() if r is not None}
+        self.shortcuts.set_bookmarks(paths, badges, missing, tooltips)
         self._update_actions()
+
+    def _save_shortcut_state(self) -> None:
+        try:
+            save_shortcut_state(self.shortcut_state, self._shortcut_state_file)
+        except OSError as exc:
+            log.warning("Could not save the shortcut results: %s", exc)
 
     def toggle_shortcuts(self) -> None:
         self.shortcuts.setVisible(not self.shortcuts.isVisibleTo(self))
@@ -693,6 +740,7 @@ class MainWindow(QMainWindow):
         if visible and self.isVisible():
             visible = self.splitter.sizes()[0] > 0  # dragged shut counts as hidden
         self.act_shortcuts.setChecked(visible)
+        self.act_toggle_sidebar.setText("Hide Shortcuts" if visible else "Show Shortcuts")
 
     def add_shortcut_dialog(self) -> None:
         name = QFileDialog.getExistingDirectory(self, "Add Shortcut", self._last_dir())
@@ -710,24 +758,40 @@ class MainWindow(QMainWindow):
     def remove_shortcuts(self, paths: list[str]) -> None:
         for path in paths:
             self.session.remove_bookmark(path)
-            self._badges.pop(path, None)
+            self.shortcut_state.remove(str(Path(path).expanduser().absolute()))
+        self._save_shortcut_state()
         self._refresh_shortcuts()
 
-    def verify(self, bookmarks: list[str] | None = None) -> None:
-        """Scan every shortcut (or only ``bookmarks``) and list what must be renamed."""
+    def verify(self, bookmarks: list[str] | None = None, *, background: bool = False) -> None:
+        """Scan every shortcut (or only ``bookmarks``) and list what must be renamed.
+
+        ``background``: no scan sheet, progress in the footer only (startup verification).
+        """
         if self._busy or not self.session.bookmarks:
             return
-        self._verify_targets = list(bookmarks if bookmarks is not None else self.session.bookmarks)
         self._pending_message = ""
         self._verify_result = None
-        self._begin_task("Verifying", dialog_title="Verifying Shortcuts")
+        if background:
+            self._begin_task("Verifying")
+        else:
+            self._begin_task("Verifying", dialog_title="Verifying Shortcuts")
         self.worker.verify(bookmarks)
+
+    def run_startup_verify(self) -> bool:
+        """Verify every shortcut in the background if the setting is on (call once the window is up)."""
+        if (self._busy or self._startup_check is not None
+                or not self.settings.verify_shortcuts_on_startup or not self.session.bookmarks):
+            return False
+        self._startup_check = _StartupCheck(previous=self.shortcut_state.copy())
+        self.verify(background=True)
+        return True
 
     @Slot(object)
     def _on_verify_finished(self, result: VerifyResult) -> None:
         self._verify_result = result
-        for path in self._verify_targets:
-            self._badges[path] = result.to_rename.get(path, 0)
+        for path, record in result.records.items():
+            self.shortcut_state.set(path, record)
+        self._save_shortcut_state()
         self._pending_message = self._verify_summary(result)
         self._refresh_shortcuts()
 
@@ -915,12 +979,25 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_apply_finished(self, report: ExecutionReport) -> None:
-        self._badges.clear()
+        self._sync_shortcut_state(report)
         self._pending_report = ("apply", report)
 
     @Slot(object)
     def _on_undo_finished(self, report: ExecutionReport | None) -> None:
+        self._sync_shortcut_state(report)
         self._pending_report = ("undo", report)
+
+    def _sync_shortcut_state(self, report: ExecutionReport | None) -> None:
+        """Drop renamed items from the saved results and follow renamed or moved shortcuts."""
+        changed = False
+        if report is not None:
+            done = [r.source for r in report.results if r.state is OpState.DONE]
+            changed = self.shortcut_state.forget_done(done)
+        moves = self.session.take_bookmark_moves()
+        if moves:
+            changed = self.shortcut_state.remap(moves) or changed
+        if changed:
+            self._save_shortcut_state()
 
     def _present_report(self) -> None:
         kind, report = self._pending_report or ("", None)
@@ -959,6 +1036,9 @@ class MainWindow(QMainWindow):
             paths, self._rescan_paths = self._rescan_paths, None
             self.add_paths(paths, allow_exceed=True)
             return
+        if self._startup_check is not None:
+            self._finish_startup_verify(cancelled)
+            return
         self._finish_scan_dialog(cancelled)
         if self._pending_report is not None:
             self._present_report()
@@ -966,6 +1046,46 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Cancelled.", 6000)
         elif self._pending_message:
             self.statusBar().showMessage(self._pending_message)
+
+    def _finish_startup_verify(self, cancelled: bool) -> None:
+        """Compare with the previous results: a window for new items, a discreet note otherwise."""
+        check, self._startup_check = self._startup_check, None
+        result = self._verify_result
+        if check is None or result is None or cancelled:
+            self.statusBar().showMessage("Cancelled." if cancelled else "", 6000)
+            self._drop_verified_items(result)
+            return
+        new = self.shortcut_state.new_items(check.previous)
+        if not new:
+            self._drop_verified_items(result)
+            self.statusBar().showMessage(NOTHING_NEW_TEXT, 10000)
+            return
+        if self._show_new_items(new):
+            self.raise_()
+            self.activateWindow()
+            total = sum(len(v) for v in new.values())
+            self.statusBar().showMessage(f"Showing {_plural(total, 'new item')} from your shortcuts")
+        else:
+            self._drop_verified_items(result)
+
+    def _show_new_items(self, new: dict[str, list[str]]) -> bool:
+        """Open the « New items detected » window; True when the user chose Show."""
+        dialog = NewItemsDialog(new, self)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        dialog.deleteLater()
+        return accepted
+
+    def _drop_verified_items(self, result: VerifyResult | None) -> None:
+        """Take the items listed by the startup verification out of the list again."""
+        if result is None or not result.added:
+            return
+        self.session.remove([i.id for i in result.added])
+        if not self.session.items:
+            self.session.clear()
+        self.session.refresh_plan()
+        self.model.reset()
+        self.folder_model.reset()
+        self._on_model_changed()
 
     @Slot(str)
     def _on_failed(self, message: str) -> None:
@@ -1139,6 +1259,7 @@ def run_gui(argv: list[str]) -> int:
     settings = load_settings()
     window = MainWindow(settings)
     window.show()
+    QTimer.singleShot(300, window.run_startup_verify)  # once the window is up
     try:
         return int(app.exec())
     finally:

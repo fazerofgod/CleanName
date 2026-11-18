@@ -259,7 +259,7 @@ def test_verify_lists_only_what_must_be_renamed(window: MainWindow, qtbot, tmp_p
     assert any(MATRIX in str(i.source) for i in window.session.items)
     message = window.statusBar().currentMessage()
     assert message.startswith("Verified 2 shortcuts · ") and "1 already compliant" in message
-    assert window.shortcuts.badge_of(str(dl)) > 0 and window.shortcuts.badge_of(str(lib)) is None
+    assert window.shortcuts.badge_of(str(dl)) > 0 and window.shortcuts.badge_of(str(lib)) == 0  # verified, nothing to rename: green check
     assert window.header.apply_caption.text() == f"{window.session.pending_count} changes"
     assert window.session.pending_count > 0
 

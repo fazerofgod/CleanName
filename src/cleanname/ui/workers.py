@@ -149,7 +149,7 @@ class AnalysisWorker(QObject):
 
     def _fail(self, what: str, exc: Exception) -> None:
         log.exception("%s failed", what)
-        self.failed.emit(f"{what}: {exc}")
+        self.failed.emit(f"{what} failed ({type(exc).__name__}): {exc}")
         self.finished.emit(False)
 
     # -- tasks (run in the worker thread) ----------------------------------------------------

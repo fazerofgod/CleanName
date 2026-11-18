@@ -28,6 +28,7 @@ from cleanname.core.normalize import sanitize_component
 from cleanname.core.plex import build_sidecar_target
 from cleanname.core.planner import build_plan, protected_dirs_for
 from cleanname.core.rename_rules import Rule
+from cleanname.core.shortcut_state import ShortcutRecord, now_iso
 from cleanname.core.scanner import ScanResult, scan
 
 _TOGGLEABLE = (ItemStatus.READY, ItemStatus.REVIEW)
@@ -50,6 +51,8 @@ class VerifyResult:
     missing: list[str] = field(default_factory=list)  # bookmarks whose folder no longer exists
     files_scanned: int = 0
     folders_scanned: int = 0
+    records: dict[str, ShortcutRecord] = field(default_factory=dict)  # bookmark -> its own outcome
+
 
 
 @dataclass(slots=True)
@@ -68,6 +71,14 @@ class FolderRow:
     target: Path | None = None
     item: MediaItem | None = None
     virtual: bool = False
+
+
+def _relative(path: Path, base: Path) -> str:
+    """``path`` relative to ``base`` ("." for the folder itself); the absolute path if outside."""
+    try:
+        return str(path.relative_to(base))
+    except ValueError:
+        return str(path)
 
 
 def _changes(item: MediaItem) -> bool:
@@ -92,6 +103,7 @@ class Session:
         self.inclusion_overrides: dict[str, bool] = {}
         self._previous_status: dict[str, ItemStatus] = {}
         self._ctx: AnalysisContext | None = None
+        self.bookmark_moves: list[tuple[str, str]] = []  # (old, new) of renamed/moved bookmarks, until taken
 
     # -- configuration -----------------------------------------------------------------------
     def set_mode(self, mode: Mode) -> None:
@@ -370,11 +382,15 @@ class Session:
         known = {os.path.realpath(i.source) for i in self.items}
         containers = self._container_dirs()
 
+        current_files = 0
+
         def seen(path: Path, is_dir: bool) -> None:
+            nonlocal current_files
             if is_dir:
                 out.folders_scanned += 1
             else:
                 out.files_scanned += 1
+                current_files += 1
             if on_path is not None:
                 on_path(path, is_dir)
 
@@ -382,11 +398,13 @@ class Session:
             folder = Path(raw).expanduser().absolute()
             if not folder.exists():
                 out.missing.append(str(folder))
+                out.records[str(folder)] = ShortcutRecord(last_verified=now_iso(), missing=True)
                 continue
             if not folder.is_dir():
                 out.skipped.append(f"{folder}: not a folder")
                 continue
             container = folder in containers or is_generic_folder(folder.name)
+            current_files = 0
             result = scan([folder], self.settings, Mode.PLEX, cancel=cancel,
                           folder_behavior="contents" if container else "both", on_path=seen)
             out.folders += 1
@@ -401,10 +419,16 @@ class Session:
             for item in result.items:
                 if item.group_id is not None:
                     groups.setdefault(item.group_id, []).append(item)
+            record = ShortcutRecord(last_verified=now_iso())
             for members in groups.values():
                 if not any(_changes(m) or m.status is ItemStatus.ERROR for m in members):
                     out.compliant += 1
+                    record.compliant += 1
                     continue
+                record.to_rename += 1
+                record.pending.extend(
+                    _relative(m.source, folder) for m in members
+                    if _changes(m) or m.status is ItemStatus.ERROR)
                 fresh = False
                 for m in members:
                     real = os.path.realpath(m.source)
@@ -414,6 +438,9 @@ class Session:
                         fresh = True
                 if fresh:
                     out.to_rename[str(folder)] = out.to_rename.get(str(folder), 0) + 1
+            record.files_scanned = current_files
+            record.pending = sorted(set(record.pending))
+            out.records[str(folder)] = record
         if out.added:
             self.add_items(out.added, [])
             if self.mode is Mode.PLEX:
@@ -571,7 +598,15 @@ class Session:
                 elif result.source in b.parents:
                     current[pos] = result.target / b.relative_to(result.source)
         if [str(b) for b in current] != list(self.settings.bookmarks):
+            self.bookmark_moves.extend(
+                (old, str(new)) for old, new in zip(self.settings.bookmarks, current, strict=True)
+                if old != str(new))
             self.set_bookmarks(current)
+
+    def take_bookmark_moves(self) -> list[tuple[str, str]]:
+        """Bookmarks renamed or moved since the last call (for the persisted shortcut results)."""
+        moves, self.bookmark_moves = self.bookmark_moves, []
+        return moves
 
     def _remap(self, source: Path, target: Path) -> None:
         for item in self.items:

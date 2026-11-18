@@ -43,7 +43,11 @@ def _parse_language(text: str) -> Language | None:
 
 
 def _language_code(lang: Language) -> str:
-    base = lang.alpha2 if lang.alpha2 else lang.alpha3
+    """Shortest code of ``lang``: alpha-2, else alpha-3 (``und``, ``mul``... have no alpha-2)."""
+    try:
+        base = lang.alpha2
+    except Exception:  # babelfish raises LanguageConvertError (str: the alpha-3 code) without alpha-2
+        base = lang.alpha3
     return f"{base}-{lang.country.alpha2}" if lang.country else base
 
 

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QModelIndex, QPersistentModelIndex, QRect, Qt, QTimer, Signal
-from PySide6.QtCore import QRectF, QSize
-from PySide6.QtGui import QColor, QPainter, QPalette, QPen
+from PySide6.QtCore import QPointF, QRectF, QSize
+from PySide6.QtGui import QColor, QPainter, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -16,10 +16,11 @@ from PySide6.QtWidgets import (
 )
 
 from cleanname.ui import style
+from cleanname.ui.widgets import StyledComboBox
 from cleanname.ui.table_model import CONTENT_CHOICES, ContentKeyRole, EditableTypeRole
 
 
-class _PopupCombo(QComboBox):
+class _PopupCombo(StyledComboBox):
     """Combo box that reports when its popup closes (so the editor can be dismissed)."""
 
     popup_closed = Signal()
@@ -64,26 +65,16 @@ class ContentTypeDelegate(RowDelegate):
         if not self._editable(index):
             super().paint(painter, option, index)
             return
-        selected = bool(option.state & QStyle.StateFlag.State_Selected)
         theme = style.current_theme()
-        rect = QRectF(option.rect).adjusted(2, 4, -2, -4)
+        rect = QRectF(option.rect).adjusted(2, 2, -2, -1)
         painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 255, 255, 55) if selected else theme.control)
-        painter.drawRoundedRect(rect, 8, 8)
-        fg = QColor("#ffffff") if selected else theme.text
-        painter.setPen(fg)
-        text_rect = rect.adjusted(10, 0, -24, 0)
+        body = style.paint_control(painter, rect, theme, radius=7)
+        painter.setPen(theme.text)
+        text_rect = body.adjusted(10, 0, -22, 0)
         text = option.fontMetrics.elidedText(str(index.data(Qt.ItemDataRole.DisplayRole) or ""),
                                              Qt.TextElideMode.ElideRight, int(text_rect.width()))
         painter.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text)
-        pen = QPen(fg if selected else theme.dim, 1.5)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        painter.setPen(pen)
-        cx, cy = rect.right() - 12, rect.center().y()
-        painter.drawLine(int(cx - 3), int(cy - 1), int(cx), int(cy + 2))
-        painter.drawLine(int(cx), int(cy + 2), int(cx + 3), int(cy - 1))
+        style.paint_chevron(painter, QPointF(body.right() - 12, body.center().y()), theme.dim, 3.2)
         painter.restore()
 
     def editorEvent(self, event: QEvent, model, option: QStyleOptionViewItem,  # noqa: N802
@@ -104,12 +95,7 @@ class ContentTypeDelegate(RowDelegate):
                      index: QModelIndex | QPersistentModelIndex) -> QWidget | None:
         if not self._editable(index):
             return None
-        combo = _PopupCombo(parent)
-        theme = style.current_theme()
-        combo.setStyleSheet(
-            f"QComboBox {{ background: {theme.control_hover.name()}; border: none;"
-            f" border-radius: 8px; padding: 2px 10px; }}"
-            "QComboBox::drop-down { border: none; width: 18px; }")
+        combo = _PopupCombo(parent, compact=True)
         for key, label in CONTENT_CHOICES:
             combo.addItem(label, key)
         combo.setCurrentIndex(combo.findData(index.data(ContentKeyRole)))
@@ -142,4 +128,4 @@ class ContentTypeDelegate(RowDelegate):
             super().setModelData(editor, model, index)
 
     def updateEditorGeometry(self, editor: QWidget, option: QStyleOptionViewItem, index) -> None:  # noqa: N802
-        editor.setGeometry(option.rect.adjusted(2, 3, -2, -3))
+        editor.setGeometry(option.rect.adjusted(2, 2, -2, -1))

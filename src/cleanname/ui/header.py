@@ -1,24 +1,16 @@
-"""Window header (view switch, add buttons, search, Apply) and the filter bar below it."""
+"""Single-line window header: view switch, filters, search, Apply (with its caption) and the menu button."""
 
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (
-    QComboBox,
-    QFrame,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QPushButton,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtGui import QPainter, QPen
+from PySide6.QtWidgets import QGridLayout, QLabel, QMenu, QWidget
 
 from cleanname.ui import style
-from cleanname.ui.widgets import SegmentedControl
+from cleanname.ui.widgets import ApplyButton, ControlButton, SearchField, SegmentedControl, StyledComboBox
 
-_HEADER_V_MARGIN = 14
-_SEARCH_WIDTH = 220
+HEADER_V_MARGIN = 12
+SEARCH_WIDTH = 220
 
 
 def changes_text(count: int) -> str:
@@ -28,86 +20,70 @@ def changes_text(count: int) -> str:
     return f"{count} change" if count == 1 else f"{count} changes"
 
 
-def _header_qss(t: style.Theme) -> str:
-    return (style.pill_qss(t, "QPushButton#pill") + style.apply_button_qss(t) + style.field_qss(t)
-            + f"QFrame#vline {{ background: {t.separator.name()}; border: none; }}"
-            f"QLabel#caption {{ color: {t.dim.name()}; font-size: 11px; }}")
-
-
 class HeaderBar(QWidget):
-    """Custom header replacing the toolbar: generous 20 px side margins, 14 px top and bottom."""
+    """One row, 20 px side margins and 12 px top and bottom.
 
-    def __init__(self, labels: list[str], parent: QWidget | None = None) -> None:
+    Left to right: Files | Folders, type filter, status filter, stretch, search, Apply (caption
+    below it) and the ☰ menu button. All controls are 32 px high and share the vertical centre of
+    the Apply button (they sit in the same grid row; only the caption has a row of its own).
+    """
+
+    def __init__(self, labels: list[str], type_filters: list[tuple[str, str]],
+                 status_filters: list[tuple[str, str]], parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("headerBar")
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(style.PAGE_MARGIN, _HEADER_V_MARGIN, style.PAGE_MARGIN,
-                                  _HEADER_V_MARGIN)
-        layout.setSpacing(10)
+        grid = QGridLayout(self)
+        grid.setContentsMargins(style.PAGE_MARGIN, HEADER_V_MARGIN, style.PAGE_MARGIN, HEADER_V_MARGIN)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(3)
         self.segmented = SegmentedControl(labels)
-        layout.addWidget(self.segmented)
-        layout.addSpacing(6)
-        self.add_files_button = self._pill("Add Files…")
-        self.add_folder_button = self._pill("Add Folder…")
-        layout.addWidget(self.add_files_button)
-        layout.addWidget(self.add_folder_button)
-        layout.addStretch(1)
-        self.search = QLineEdit()
+        self.type_combo = StyledComboBox()
+        for label, key in type_filters:
+            self.type_combo.addItem(label, key)
+        self.type_combo.setToolTip("Filter by type")
+        self.status_combo = StyledComboBox()
+        for label, key in status_filters:
+            self.status_combo.addItem(label, key)
+        self.status_combo.setToolTip("Filter by status")
+        self.search = SearchField()
         self.search.setPlaceholderText("Search")
-        self.search.setClearButtonEnabled(True)
-        self.search.setFixedWidth(_SEARCH_WIDTH)
-        layout.addWidget(self.search)
-        self.separator = QFrame()
-        self.separator.setObjectName("vline")
-        self.separator.setFixedWidth(1)
-        self.separator.setFixedHeight(28)
-        layout.addWidget(self.separator)
-        block = QVBoxLayout()
-        block.setSpacing(3)
-        self.apply_button = QPushButton("Apply")
-        self.apply_button.setObjectName("applyButton")
+        self.search.setFixedWidth(SEARCH_WIDTH)
+        self.apply_button = ApplyButton("Apply")
         self.apply_button.setToolTip("Rename everything now (⌘↩)")
         self.apply_button.setDefault(True)
-        self.apply_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.apply_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.apply_caption = QLabel(changes_text(0))
-        self.apply_caption.setObjectName("caption")
         self.apply_caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        block.addWidget(self.apply_button)
-        block.addWidget(self.apply_caption)
-        layout.addLayout(block)
-        style.ThemeWatcher(self, _header_qss)
+        self.menu_button = ControlButton(glyph="menu")
+        self.menu_button.setToolTip("Menu")
+        self._menu: QMenu | None = None
+        row = [self.segmented, self.type_combo, self.status_combo, None, self.search,
+               self.apply_button, self.menu_button]
+        for column, widget in enumerate(row):
+            if widget is not None:
+                grid.addWidget(widget, 0, column, Qt.AlignmentFlag.AlignVCenter)
+        grid.setColumnStretch(3, 1)
+        grid.addWidget(self.apply_caption, 1, 5)
+        style.ThemeHook(self, self._recolor)
 
-    @staticmethod
-    def _pill(text: str) -> QPushButton:
-        button = QPushButton(text)
-        button.setObjectName("pill")
-        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        return button
+    def _recolor(self, t: style.Theme) -> None:
+        self.apply_caption.setStyleSheet(f"color: {style.css(t.dim)}; font-size: 11px;")
+
+    def set_menu(self, menu: QMenu) -> None:
+        """Attach the ☰ menu (built by the window)."""
+        self._menu = menu
+        self.menu_button.setMenu(menu)
+
+    @property
+    def menu(self) -> QMenu | None:
+        return self._menu
 
     def set_pending(self, count: int) -> None:
         self.apply_caption.setText(changes_text(count))
 
-
-class FilterBar(QWidget):
-    """Thin secondary bar with the Type and Status filters (same 20 px side margins)."""
-
-    def __init__(self, type_filters: list[tuple[str, str]], status_filters: list[tuple[str, str]],
-                 parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("filterBar")
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(style.PAGE_MARGIN, 0, style.PAGE_MARGIN, 10)
-        layout.setSpacing(8)
-        self.type_combo = QComboBox()
-        for label, key in type_filters:
-            self.type_combo.addItem(label, key)
-        self.type_combo.setToolTip("Filter by type")
-        self.status_combo = QComboBox()
-        for label, key in status_filters:
-            self.status_combo.addItem(label, key)
-        self.status_combo.setToolTip("Filter by status")
-        layout.addWidget(self.type_combo)
-        layout.addWidget(self.status_combo)
-        layout.addStretch(1)
-        style.ThemeWatcher(self, style.field_qss)
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        t = style.current_theme()
+        p = QPainter(self)
+        p.fillRect(self.rect(), style.window_gradient(self.rect(), t))
+        p.setPen(QPen(t.separator, 1))
+        p.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
+        p.end()
