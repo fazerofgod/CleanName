@@ -144,8 +144,10 @@ def _extra_shots(dark, app, work: Path, out: Path) -> None:
     drop.close()
 
 
-def _cleanup_shots(app, work: Path, out: Path) -> None:
+def _cleanup_shots(app, work: Path, out: Path, dark: bool = True) -> None:
     """Clean Directory (tree, then report) and Settings > Cleanup, on a throw-away tree."""
+    from PySide6.QtCore import Qt
+
     from cleanname.core.config import Settings
     from cleanname.core.history import HistoryStore
     from cleanname.core.session import Session
@@ -173,7 +175,18 @@ def _cleanup_shots(app, work: Path, out: Path) -> None:
         time.sleep(0.01)
     dialog.show_protected_check.setChecked(True)
     dialog.tree.expandAll()
+    # a partially checked category (tri-state): check one file of a category, uncheck its sibling
+    for i in range(dialog.tree.topLevelItemCount()):
+        for j in range(dialog.tree.topLevelItem(i).childCount()):
+            cat = dialog.tree.topLevelItem(i).child(j)
+            if cat.childCount() >= 2:
+                cat.child(0).setCheckState(0, Qt.CheckState.Checked)
+                cat.child(1).setCheckState(0, Qt.CheckState.Unchecked)
     dialog.refresh_summary()
+    if not dark:
+        _grab(dialog, app, out / "cleanup_light.png")
+        dialog.deleteLater()
+        return
     _grab(dialog, app, out / "cleanup_dark.png")
     dialog.clean_button.click()
     while dialog.state != "report" and time.monotonic() < deadline:
@@ -241,6 +254,8 @@ def main() -> int:
     _scan_shots(dark, app, work, out)
     _extra_shots(dark, app, work, out)
     _cleanup_shots(app, work, out)
+    _set_scheme(app, dark=False)
+    _cleanup_shots(app, work, out, dark=False)
     dark.close()
     return 0
 

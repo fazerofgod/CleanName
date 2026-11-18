@@ -10,6 +10,7 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QGuiApplication,
+    QImage,
     QIcon,
     QLinearGradient,
     QPainter,
@@ -424,17 +425,81 @@ def paint_drop_icon(p: QPainter, rect: QRectF, color: QColor) -> None:
     p.restore()
 
 
+_INDICATOR = 16  # logical size of a check indicator, in px
+
+
+def _indicator_image(t: Theme, state: str, scale: int) -> QImage:
+    """Draw one check indicator: state is unchecked, checked, partial or the *_disabled variants."""
+    size = _INDICATOR * scale
+    img = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
+    img.setDevicePixelRatio(1)
+    img.fill(Qt.GlobalColor.transparent)
+    disabled = state.endswith("_disabled")
+    kind = state.removesuffix("_disabled")
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    if disabled:
+        p.setOpacity(0.4)
+    box = QRectF(0.5 * scale, 0.5 * scale, size - scale, size - scale)
+    radius = 4.0 * scale
+    if kind == "unchecked":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(t.dim, 1.2 * scale))
+        p.drawRoundedRect(box, radius, radius)
+    else:
+        p.setBrush(t.accent)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(box, radius, radius)
+        pen = QPen(QColor("#ffffff"), 2.0 * scale)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        u = scale
+        if kind == "checked":
+            p.drawPolyline([QPointF(4.3 * u, 8.4 * u), QPointF(7.0 * u, 11.0 * u), QPointF(11.8 * u, 5.0 * u)])
+        else:
+            p.drawLine(QPointF(4.6 * u, 8.0 * u), QPointF(11.4 * u, 8.0 * u))
+    p.end()
+    return img
+
+
+def indicator_images(t: Theme) -> dict[str, str]:
+    """PNG files (1x and @2x) of every indicator state for ``t``; returns state -> 1x path.
+
+    Written once per colour set into the temp directory (PNG needs no Qt image plug-in, unlike SVG).
+    """
+    import tempfile
+    from pathlib import Path
+
+    key = f"{t.accent.rgba():08x}{t.dim.rgba():08x}"
+    folder = Path(tempfile.gettempdir()) / f"cleanname-indicators-{key}"
+    folder.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, str] = {}
+    for state in ("unchecked", "checked", "partial",
+                  "unchecked_disabled", "checked_disabled", "partial_disabled"):
+        path = folder / f"{state}.png"
+        if not path.exists() or not path.with_name(f"{state}@2x.png").exists():
+            _indicator_image(t, state, 1).save(str(path))
+            _indicator_image(t, state, 2).save(str(path.with_name(f"{state}@2x.png")))
+        paths[state] = path.as_posix()
+    return paths
+
+
 def check_indicator_css(t: Theme, views: str = "QTreeView, QTableView") -> str:
-    """Visible check boxes in item views (the native indicator vanishes on a dark background)."""
+    """Check boxes drawn as images (rounded box, white tick / dash on the accent colour)."""
+    img = indicator_images(t)
+    size = f"width: {_INDICATOR}px; height: {_INDICATOR}px;"
     parts = []
     for sel in views.split(","):
         sel = sel.strip()
         parts.append(
-            f"{sel}::indicator {{ width: 13px; height: 13px; border-radius: 3px; "
-            f"border: 1px solid {css(t.dim)}; background: transparent; }}"
-            f"{sel}::indicator:checked {{ background: {css(t.accent)}; border-color: {css(t.accent)}; }}"
-            f"{sel}::indicator:indeterminate {{ background: {css(blend(t.window, t.accent, 0.5))}; "
-            f"border-color: {css(t.accent)}; }}")
+            f"{sel}::indicator {{ {size} image: url({img['unchecked']}); }}"
+            f"{sel}::indicator:disabled {{ image: url({img['unchecked_disabled']}); }}"
+            f"{sel}::indicator:checked {{ image: url({img['checked']}); }}"
+            f"{sel}::indicator:checked:disabled {{ image: url({img['checked_disabled']}); }}"
+            f"{sel}::indicator:indeterminate {{ image: url({img['partial']}); }}"
+            f"{sel}::indicator:indeterminate:disabled {{ image: url({img['partial_disabled']}); }}")
     return " ".join(parts)
 
 
