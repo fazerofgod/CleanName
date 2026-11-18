@@ -10,6 +10,7 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import stat
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -18,7 +19,7 @@ from pathlib import Path
 
 from cleanname.core import fsops
 from cleanname.core.config import Settings
-from cleanname.core.history import KIND_APPLY, HistoryStore
+from cleanname.core.history import KIND_APPLY, KIND_UNDO, PERMANENT_DELETE_NOTE, HistoryStore
 from cleanname.core.models import ConflictKind, Operation, OperationPlan, OpState, OpType
 from cleanname.core.planner import _nearest_existing, revalidate
 
@@ -84,7 +85,7 @@ def preflight(plan: OperationPlan, settings: Settings, *, kind: str = KIND_APPLY
     """
     revalidate(plan, settings)
     report = PreflightReport()
-    if kind != KIND_APPLY:
+    if kind == KIND_UNDO:
         for op in plan.operations:
             op.conflicts = [c for c in op.conflicts if c.kind is not ConflictKind.OUTSIDE_ROOT]
             if op.state in (OpState.PENDING, OpState.VALID, OpState.BLOCKED):
@@ -95,7 +96,7 @@ def preflight(plan: OperationPlan, settings: Settings, *, kind: str = KIND_APPLY
             blocked[op.id] = _block_message(op)
     copies: dict[int, list[tuple[Operation, int]]] = {}
     for op in plan.selected_ops():
-        if op.id in blocked:
+        if op.id in blocked or op.op_type is OpType.DELETE:
             continue
         try:
             src_stat = os.lstat(op.source)
@@ -124,6 +125,15 @@ def preflight(plan: OperationPlan, settings: Settings, *, kind: str = KIND_APPLY
                                   f"({free} free, {total} needed)")
     report.blocking = list(blocked.items())
     return report
+
+
+def _delete_file(path: Path) -> str:
+    """Permanently unlink a regular file (never a folder or a symlink); return the method name."""
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EPERM, "refusing to delete: not a regular file", str(path))
+    os.unlink(path)
+    return "delete"
 
 
 def _cancelled(cancel: threading.Event | None) -> bool:
@@ -191,7 +201,7 @@ def execute(
     # the journal is opened before any change: failure here raises and nothing is touched
     journal = history.begin_batch(plan, kind=kind, undo_of=undo_of)
     report = ExecutionReport(journal.batch_id, kind, datetime.now(timezone.utc),
-                             warnings=list(pre.warnings))
+                             warnings=[*plan.warnings, *pre.warnings])
     by_id = {op.id: op for op in plan.operations}
     selected = plan.selected_ops()
     total = len(selected)
@@ -201,7 +211,7 @@ def execute(
         mkdir_errors: dict[str, str] = {}
         created: list[Path] = []
         for op in selected:
-            if op.id in blocked or _cancelled(cancel):
+            if op.id in blocked or _cancelled(cancel) or op.op_type is OpType.DELETE:
                 continue
             try:
                 fsops.make_dirs(op.target.parent, on_create=created.append)
@@ -227,6 +237,15 @@ def execute(
                 state, message = OpState.FAILED, mkdir_errors[op.id]
             else:
                 try:
+                    if op.op_type is OpType.DELETE:
+                        method = _delete_file(op.source)
+                        message = PERMANENT_DELETE_NOTE
+                        op.state = state = OpState.DONE
+                        journal.record_op(op, state=state, method=method, message=message)
+                        report.results.append(OpResult(op.id, state, message, op.source, op.target, method))
+                        if progress is not None:
+                            progress(pos, total, op)
+                        continue
                     is_dir = _is_dir(op.source)
                     if not os.path.lexists(op.source):
                         raise FileNotFoundError(errno.ENOENT, "source no longer exists", str(op.source))

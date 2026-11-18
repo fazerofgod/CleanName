@@ -310,17 +310,39 @@ def _roots_real(roots: LibraryRoots) -> list[str]:
     return [os.path.realpath(r) for r in (roots.movies, roots.tv) if r]
 
 
+def _revalidate_delete(op: Operation, plan: OperationPlan) -> None:
+    """Checks of a permanent DELETE: existing regular file, writable folder, inside its scope."""
+    op.conflicts = [c for c in op.conflicts if c.kind is ConflictKind.CHANGED_SINCE_PLAN]
+    source = op.source
+    if not os.path.lexists(source):
+        op.conflicts.append(Conflict(ConflictKind.SOURCE_MISSING, f"source no longer exists: {source}"))
+    elif os.path.islink(source) or not os.path.isfile(source):
+        op.errors = [e for e in op.errors if e != "not a regular file"] + ["not a regular file"]
+    if not _writable(source.parent):
+        op.conflicts.append(Conflict(ConflictKind.PERMISSION, "no write permission on the folder"))
+    if op.scope_root is not None and not _under(
+            os.path.realpath(source), os.path.realpath(op.scope_root)):
+        op.conflicts.append(Conflict(ConflictKind.OUTSIDE_ROOT, "path is outside the cleaned folder"))
+    if op.state in (OpState.PENDING, OpState.VALID, OpState.BLOCKED):
+        op.state = OpState.BLOCKED if op.is_blocked else OpState.VALID
+
+
 def revalidate(plan: OperationPlan, settings: Settings, *, roots: LibraryRoots | None = None) -> None:
     """Recompute the conflicts of every operation (read-only filesystem checks)."""
     roots = roots or settings.roots
     real_roots = _roots_real(roots)
     ops = plan.operations
-    sources = {_key(op.source): op for op in ops}
+    sources = {_key(op.source): op for op in ops if op.op_type is not OpType.DELETE}
     by_target: dict[str, list[Operation]] = {}
     for op in ops:
+        if op.op_type is OpType.DELETE:
+            continue
         by_target.setdefault(_key(op.target), []).append(op)
 
     for op in ops:
+        if op.op_type is OpType.DELETE:
+            _revalidate_delete(op, plan)
+            continue
         # CHANGED_SINCE_PLAN is decided outside the planner (undo plans): keep it
         op.conflicts = [c for c in op.conflicts if c.kind is ConflictKind.CHANGED_SINCE_PLAN]
         op.warnings = [w for w in op.warnings if w != CASE_ONLY_WARNING]
@@ -355,6 +377,12 @@ def revalidate(plan: OperationPlan, settings: Settings, *, roots: LibraryRoots |
                     os.path.realpath(target), os.path.realpath(op.scope_root)):
                 op.conflicts.append(Conflict(
                     ConflictKind.OUTSIDE_ROOT, "target is outside the analysed folder"))
+        elif plan.mode is Mode.CLEANUP:
+            if op.scope_root is not None:
+                scope = os.path.realpath(op.scope_root)
+                if not (_under(os.path.realpath(source), scope) and _under(os.path.realpath(target), scope)):
+                    op.conflicts.append(Conflict(
+                        ConflictKind.OUTSIDE_ROOT, "path is outside the cleaned folder"))
         elif plan.mode is Mode.ORGANIZE:
             anchor = os.path.realpath(_nearest_existing(target.parent))
             if not any(_under(anchor, r) for r in real_roots):

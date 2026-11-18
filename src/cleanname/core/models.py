@@ -16,6 +16,7 @@ class Mode(str, Enum):
     RENAME = "rename"
     ORGANIZE = "organize"
     PLEX = "plex"  # in-place Plex organisation: nothing leaves the analysed folder
+    CLEANUP = "cleanup"  # junk-file cleanup: quarantine moves or permanent deletes
 
 
 class FileRole(str, Enum):
@@ -103,6 +104,7 @@ class OpType(str, Enum):
     RENAME = "rename"
     MOVE = "move"
     MKDIR = "mkdir"
+    DELETE = "delete"  # permanent removal of a file (``target`` equals ``source``); never undoable
 
 
 class OpState(str, Enum):
@@ -262,6 +264,8 @@ class Operation:
     reason: str = ""
     #: PLEX mode: the target must stay under this folder (checked on real paths)
     scope_root: Path | None = None
+    #: free-form journal metadata (cleanup: level, category, rule, date)
+    meta: dict[str, Any] = field(default_factory=dict)
 
     @property
     def is_blocked(self) -> bool:
@@ -281,6 +285,8 @@ class OperationPlan:
     cleanup_dirs: list[Path] = field(default_factory=list)
     #: folders (and their ancestors) that must never be removed: user inputs, library roots
     protected_dirs: list[Path] = field(default_factory=list)
+    #: plan-level notes (e.g. operations an undo plan cannot reverse)
+    warnings: list[str] = field(default_factory=list)
 
     def selected_ops(self) -> list[Operation]:
         return [op for op in self.operations if op.selected]

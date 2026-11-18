@@ -33,6 +33,9 @@ log = logging.getLogger(__name__)
 
 KIND_APPLY = "apply"
 KIND_UNDO = "undo"
+KIND_CLEANUP = "cleanup"
+KIND_EMPTY_QUARANTINE = "empty_quarantine"
+PERMANENT_DELETE_NOTE = "permanently deleted — cannot be restored"
 
 
 @dataclass(slots=True)
@@ -48,6 +51,7 @@ class OpRecord:
     message: str = ""
     signature: dict[str, int] | None = None
     is_dir: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -111,6 +115,7 @@ class BatchJournal:
             "type": "op", "op_id": op.id, "op_type": op.op_type, "source": op.source,
             "target": op.target, "method": method, "state": state, "message": message,
             "signature": signature, "is_dir": is_dir,
+            **({"meta": op.meta} if op.meta else {}),
         })
 
     def record_dirs_removed(self, dirs: list[Path]) -> None:
@@ -210,7 +215,8 @@ class HistoryStore:
                     source=Path(row["source"]), target=Path(row["target"]),
                     method=row.get("method", ""), state=row.get("state", ""),
                     message=row.get("message", ""), signature=row.get("signature"),
-                    is_dir=bool(row.get("is_dir", False))))
+                    is_dir=bool(row.get("is_dir", False)),
+                    meta=row.get("meta") if isinstance(row.get("meta"), dict) else {}))
             elif kind == "dirs_created":
                 created.extend(Path(d) for d in row.get("dirs", []))
             elif kind == "dirs_removed":
@@ -262,16 +268,19 @@ class HistoryStore:
 
         Files are restored in reverse order, then renamed folders in their original order
         (deepest first). Every path is expressed in the *current* state of the disk, so the
-        whole plan can be validated up front. ``settings`` is kept for API symmetry.
+        whole plan can be validated up front. ``settings`` gives the quarantine folder name.
         """
-        del settings
         record = self.load_batch(batch_id)
-        done = [o for o in record.ops if o.state == OpState.DONE.value]
+        all_done = [o for o in record.ops if o.state == OpState.DONE.value]
+        done = [o for o in all_done if o.op_type != OpType.DELETE.value]
         try:
             mode = Mode(record.summary.mode)
         except ValueError:
             mode = Mode.CLEAN
         plan = OperationPlan(mode)
+        for gone in all_done:
+            if gone.op_type == OpType.DELETE.value:
+                plan.warnings.append(f"{PERMANENT_DELETE_NOTE}: {gone.source}")
         dir_ops = [(i, o) for i, o in enumerate(done) if o.is_dir]
 
         def later_renames(index: int) -> list[tuple[Path, Path]]:
@@ -304,5 +313,9 @@ class HistoryStore:
             op.state = OpState.BLOCKED if op.is_blocked else OpState.VALID
             plan.operations.append(op)
         _refresh_dirs(plan)
-        plan.cleanup_dirs = sorted(set(record.dirs_created), key=lambda p: (-len(p.parts), str(p)))
+        cleanup = set(record.dirs_created)
+        if record.summary.kind == KIND_CLEANUP:  # tidy a quarantine folder left empty by this restore
+            qname = settings.cleanup.quarantine_dir_name
+            cleanup.update(q for o in done for q in o.target.parents if q.name == qname)
+        plan.cleanup_dirs = sorted(cleanup, key=lambda p: (-len(p.parts), str(p)))
         return plan

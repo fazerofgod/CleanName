@@ -93,6 +93,21 @@ La variable d'environnement `CLEANNAME_HOME` redirige les réglages et l'histori
 
 Affiche le plan d'opérations sans rien modifier. Options : `--mode {clean,organize,plex,rename}`, `--json`, `--depth`, `--movies-root`, `--tv-root`, `--rules`. L'interface graphique n'utilise que le mode `plex`. `python -m cleanname --self-test` vérifie le moteur sur des exemples, `--version` affiche la version.
 
+## Nettoyage des fichiers parasites
+
+`cleanname-cli clean PATHS...` détecte les fichiers inutiles (`.DS_Store`, `.url`, `.nfo`,
+extraits certifiés...) sans jamais toucher aux vidéos, sous-titres, audio, archives ni
+illustrations Plex. Dry run par défaut ; `--confirm` met en quarantaine
+(`<dossier>/.cleanname-quarantine`, réversible avec `cleanname-cli restore BATCH_ID`) ;
+`--delete` supprime définitivement (irréversible, confirmation tapée). Voir
+[docs/CLEANUP.md](docs/CLEANUP.md).
+
+```sh
+.venv/bin/cleanname-cli clean ~/Downloads/MonDossier             # dry run
+.venv/bin/cleanname-cli clean ~/Downloads/MonDossier --confirm   # avec confirmation
+.venv/bin/cleanname-cli history && .venv/bin/cleanname-cli restore BATCH_ID
+```
+
 ## Tests
 
 ```
@@ -114,3 +129,4 @@ Les tests d'interface tournent en mode `offscreen` (aucune fenêtre affichée) e
 - `docs/ARCHITECTURE.md` : modules, flux, invariants, extension future.
 - `docs/PLEX_CONVENTIONS.md` : conventions Plex appliquées.
 - `docs/PARSER_EVALUATION.md` : évaluation des parseurs de noms.
+- `docs/CLEANUP.md` : nettoyage des fichiers parasites (règles, quarantaine, CLI).

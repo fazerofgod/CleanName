@@ -13,6 +13,13 @@ from pathlib import Path
 from cleanname.core.analysis import AnalysisContext, is_generic_folder, analyze_items, make_context, refresh_item_proposal
 from cleanname.core.config import Settings, save_settings
 from cleanname.core.executor import ExecutionReport, execute
+from cleanname.core.cleanup import (
+    CleanupCandidate,
+    CleanupReport,
+    empty_quarantine,
+    execute_cleanup,
+)
+from cleanname.core.cleanup import detect as cleanup_detect
 from cleanname.core.history import KIND_APPLY, KIND_UNDO, BatchSummary, HistoryStore
 from cleanname.core.inplace import CONTENT_TYPES, IGNORE, analyze_plex
 from cleanname.core.models import (
@@ -565,6 +572,35 @@ class Session:
         report = execute(plan, self.settings, history=history, kind=KIND_UNDO, undo_of=batch_id)
         self.apply_report(report)
         return report
+
+    # -- junk-file cleanup -------------------------------------------------------------------
+    def cleanup_roots(self) -> list[Path]:
+        """Default cleanup roots: the dropped folders and the bookmarks (explicit folders only)."""
+        out: list[Path] = []
+        for p in [*self.input_paths, *(Path(b) for b in self.settings.bookmarks)]:
+            if p.is_dir() and p not in out:
+                out.append(p)
+        return out
+
+    def cleanup_detect(self, roots: Iterable[str | Path] | None = None, *,
+                       cancel: threading.Event | None = None,
+                       on_path: Callable[[Path], None] | None = None) -> CleanupReport:
+        """Read-only detection of junk files in ``roots`` (default: list folders and bookmarks)."""
+        chosen = list(roots) if roots is not None else self.cleanup_roots()
+        return cleanup_detect(chosen, self.settings, on_path=on_path, cancel=cancel)
+
+    def cleanup_execute(
+        self, report: CleanupReport, selection: Iterable[CleanupCandidate | Path | str] | None,
+        action: str | None, history: HistoryStore, *, cancel: threading.Event | None = None,
+        progress: Callable[[int, int, Operation], None] | None = None,
+    ) -> ExecutionReport | None:
+        """Quarantine or delete the selection (one journaled ``cleanup`` batch)."""
+        return execute_cleanup(report, selection, self.settings, history, action=action,
+                               cancel=cancel, progress=progress)
+
+    def empty_quarantine(self, root: str | Path, history: HistoryStore | None = None):
+        """PERMANENT deletion of a root's quarantine; returns (listing, execution report)."""
+        return empty_quarantine(root, self.settings, history or HistoryStore())
 
     def apply_report(self, report: ExecutionReport) -> None:
         """Move the sources of the done operations to their new paths, then re-analyse (idempotent)."""

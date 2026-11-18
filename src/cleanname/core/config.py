@@ -14,6 +14,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from cleanname.core import cleanup_rules as _rules
+
 log = logging.getLogger(__name__)
 
 ENV_HOME = "CLEANNAME_HOME"
@@ -115,6 +117,60 @@ class ParsingSettings:
 
 
 @dataclass(slots=True)
+class CleanupCategorySettings:
+    """One cleanup category: ``enabled`` = detected and shown, ``auto`` = eligible to auto mode."""
+
+    enabled: bool = True
+    auto: bool = False
+    extensions: list[str] = field(default_factory=list)  # lower case, no dot
+    names: list[str] = field(default_factory=list)  # exact file names (case-insensitive)
+
+
+def _category(name: str) -> CleanupCategorySettings:
+    d = _rules.CATEGORIES[name]
+    return CleanupCategorySettings(d.enabled, d.auto, list(d.extensions), list(d.names))
+
+
+def _cat_field(name: str):  # noqa: ANN202
+    return field(default_factory=lambda: _category(name))
+
+
+@dataclass(slots=True)
+class CleanupCategories:
+    """Settings of every category (level 1 first); defaults come from ``cleanup_rules``."""
+
+    system_files: CleanupCategorySettings = _cat_field("system_files")
+    web_shortcuts: CleanupCategorySettings = _cat_field("web_shortcuts")
+    release_checks: CleanupCategorySettings = _cat_field("release_checks")
+    logs: CleanupCategorySettings = _cat_field("logs")
+    text_metadata: CleanupCategorySettings = _cat_field("text_metadata")
+    images: CleanupCategorySettings = _cat_field("images")
+    parity: CleanupCategorySettings = _cat_field("parity")
+    torrents: CleanupCategorySettings = _cat_field("torrents")
+    samples: CleanupCategorySettings = _cat_field("samples")
+    proofs_screens: CleanupCategorySettings = _cat_field("proofs_screens")
+    promo_names: CleanupCategorySettings = _cat_field("promo_names")
+
+
+@dataclass(slots=True)
+class CleanupSettings:
+    """Junk-file cleanup. Scan depth reuses ``scan.max_depth``."""
+
+    mode: str = _rules.DEFAULT_MODE  # dry_run | confirm | auto
+    action: str = _rules.DEFAULT_ACTION  # quarantine | delete
+    quarantine_dir_name: str = _rules.QUARANTINE_DIR_NAME
+    recent_seconds: int = _rules.RECENT_SECONDS
+    partial_markers: list[str] = field(default_factory=lambda: list(_rules.PARTIAL_MARKERS))
+    extra_excludes: list[str] = field(default_factory=list)  # fnmatch patterns
+    strong_patterns: list[str] = field(default_factory=lambda: list(_rules.STRONG_PATTERNS))
+    weak_patterns: list[str] = field(default_factory=lambda: list(_rules.WEAK_PATTERNS))
+    sample_folders: list[str] = field(default_factory=lambda: list(_rules.SAMPLE_FOLDERS))
+    proof_folders: list[str] = field(default_factory=lambda: list(_rules.PROOF_FOLDERS))
+    screenshot_folders: list[str] = field(default_factory=lambda: list(_rules.SCREENSHOT_FOLDERS))
+    categories: CleanupCategories = field(default_factory=CleanupCategories)
+
+
+@dataclass(slots=True)
 class Settings:
     version: int = 1
     default_mode: str = "clean"
@@ -128,6 +184,7 @@ class Settings:
     execution: ExecutionSettings = field(default_factory=ExecutionSettings)
     metadata: MetadataSettings = field(default_factory=MetadataSettings)
     parsing: ParsingSettings = field(default_factory=ParsingSettings)
+    cleanup: CleanupSettings = field(default_factory=CleanupSettings)
     rename_presets: dict[str, list[dict]] = field(default_factory=dict)
     bookmarks: list[str] = field(default_factory=list)  # folders re-scanned by "Verify"
     verify_shortcuts_on_startup: bool = False  # check the shortcuts' contents at launch
