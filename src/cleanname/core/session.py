@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
+import time
 import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -38,6 +40,8 @@ from cleanname.core.planner import build_plan, protected_dirs_for
 from cleanname.core.rename_rules import Rule
 from cleanname.core.shortcut_state import ShortcutRecord, now_iso
 from cleanname.core.scanner import ScanResult, scan
+
+log = logging.getLogger(__name__)
 
 _TOGGLEABLE = (ItemStatus.READY, ItemStatus.REVIEW)
 
@@ -111,6 +115,9 @@ class Session:
         self.inclusion_overrides: dict[str, bool] = {}
         self._previous_status: dict[str, ItemStatus] = {}
         self._ctx: AnalysisContext | None = None
+        #: folder listings used by the in-place analysis, per (folder, excluded folder); dropped
+        #: whenever the disk or the item list may have changed
+        self._siblings: dict[tuple[Path, Path | None], list[str]] = {}
         self.bookmark_moves: list[tuple[str, str]] = []  # (old, new) of renamed/moved bookmarks, until taken
 
     # -- configuration -----------------------------------------------------------------------
@@ -140,7 +147,12 @@ class Session:
                     existing={i.source for i in self.items}, cancel=cancel, progress=progress,
                     allow_exceed_limit=allow_exceed_limit)
 
+    def invalidate_caches(self) -> None:
+        """Forget the cached folder listings (the disk or the item list changed)."""
+        self._siblings.clear()
+
     def add_items(self, items: list[MediaItem], paths: Iterable[Path]) -> None:
+        self.invalidate_caches()
         self.items.extend(items)
         for path in paths:
             if path not in self.input_paths:
@@ -153,6 +165,7 @@ class Session:
     ) -> bool:
         """Analyse every item; keep user names and inclusion overrides. False if cancelled."""
         self._ctx = None
+        self.invalidate_caches()
         self._previous_status.clear()
         self._conflicts.clear()
         if self.mode is Mode.PLEX:
@@ -169,6 +182,7 @@ class Session:
 
     def remove(self, ids: Iterable[str]) -> None:
         """Drop items and their linked sidecars from the session (disk untouched)."""
+        self.invalidate_caches()
         doomed = set(ids)
         by_id = {i.id: i for i in self.items}
         for item_id in list(doomed):
@@ -202,6 +216,7 @@ class Session:
             self.inclusion_overrides.pop(item_id, None)
 
     def clear(self) -> None:
+        self.invalidate_caches()
         self.items = []
         self.input_paths = []
         self.inclusion_overrides.clear()
@@ -386,6 +401,7 @@ class Session:
         release folder; a container (library root, generic folder) is only scanned for its contents.
         """
         out = VerifyResult()
+        self.invalidate_caches()
         parser = self._context().parser
         known = {os.path.realpath(i.source) for i in self.items}
         containers = self._container_dirs()
@@ -457,22 +473,56 @@ class Session:
 
     def set_content_type(self, item_id: str, value: str | None) -> list[MediaItem]:
         """Set (or clear with None) the content type of a video and re-analyse its group."""
-        item = next((i for i in self.items if i.id == item_id), None)
-        if item is None:
-            return []
+        return self.set_content_types([item_id], value)
+
+    def set_content_types(self, item_ids: Iterable[str], value: str | None) -> list[MediaItem]:
+        """Set the content type of several videos; each affected group is re-analysed once.
+
+        Returns the items of the affected groups whose proposal changed. Only those groups are
+        compared and re-analysed (no pass over the whole list per call).
+        """
         if value is not None and value not in CONTENT_TYPES:
             raise ValueError(f"unknown content type: {value!r}")
-        before = {i.id: self._fingerprint(i) for i in self.items}
-        item.content_override = value
-        if self.mode is Mode.PLEX:
+        wanted = set(item_ids)
+        chosen = [i for i in self.items if i.id in wanted]
+        if not chosen:
+            return []
+        if self.mode is not Mode.PLEX:
+            for item in chosen:
+                item.content_override = value
+            return []
+        by_group: dict[str, list[MediaItem]] = {}
+        needed = {i.group_id for i in chosen if i.group_id is not None}
+        for i in self.items:
+            if i.group_id in needed:
+                by_group.setdefault(i.group_id, []).append(i)
+        groups: list[list[MediaItem]] = []
+        seen: set[str] = set()
+        for item in chosen:
+            if item.group_id is None:
+                groups.append([item])
+            elif item.group_id not in seen:
+                seen.add(item.group_id)
+                groups.append(by_group[item.group_id])
+        before = {i.id: self._fingerprint(i) for g in groups for i in g}
+        for item in chosen:
+            item.content_override = value
             item.user_name = None  # the name follows the new type
-            self._reanalyze_group(item)
-        return [i for i in self.items if self._fingerprint(i) != before[i.id]]
+        for group in groups:
+            self._reanalyze_group(group=group)
+        return [i for g in groups for i in g if self._fingerprint(i) != before[i.id]]
 
-    def _reanalyze_group(self, item: MediaItem) -> None:
+    def _group_of(self, item: MediaItem) -> list[MediaItem]:
         group = [i for i in self.items if item.group_id is not None and i.group_id == item.group_id]
-        group = group or [item]
-        analyze_plex(group, self.settings, self._context().parser)
+        return group or [item]
+
+    def _reanalyze_group(self, item: MediaItem | None = None, *,
+                         group: list[MediaItem] | None = None) -> None:
+        """Re-run the in-place analysis on one group; names are not parsed again, only the override changed."""
+        if group is None:
+            group = self._group_of(item)
+        analyze_plex(group, self.settings, self._context().parser, reuse_release=True,
+                     siblings_cache=self._siblings)
         self._apply_manual_names(group)
 
     def _set_user_name_plex(self, item: MediaItem, name: str | None) -> list[MediaItem]:
@@ -486,10 +536,11 @@ class Session:
             clean = "/".join(parts)
         else:
             clean = sanitize_component(raw, **opts) if raw else ""
-        before = {i.id: self._fingerprint(i) for i in self.items}
+        group = self._group_of(item)
+        before = {i.id: self._fingerprint(i) for i in group}
         item.user_name = clean or None
-        self._reanalyze_group(item)
-        changed = [i for i in self.items if self._fingerprint(i) != before[i.id]]
+        self._reanalyze_group(group=group)
+        changed = [i for i in group if self._fingerprint(i) != before[i.id]]
         for extra in (item, *self.linked(item)):
             if extra not in changed:
                 changed.append(extra)
@@ -530,6 +581,7 @@ class Session:
 
     def refresh_plan(self) -> OperationPlan:
         """Rebuild the plan (read-only), flag conflicting items and cache ``pending_count``."""
+        started = time.perf_counter()
         self._clear_conflicts()
         plan = self.build_plan()
         by_id = {i.id: i for i in self.items}
@@ -543,6 +595,8 @@ class Session:
             item.errors = [*item.errors, message]
         self.pending_count = sum(1 for op in plan.operations if op.selected and not op.is_blocked)
         self.plan = plan
+        log.debug("refresh_plan: %d operations in %.1f ms", len(plan.operations),
+                  (time.perf_counter() - started) * 1000)
         return plan
 
     def apply(
@@ -551,6 +605,7 @@ class Session:
     ) -> ExecutionReport:
         """Execute the plan (conflicts are skipped and reported), then update the session."""
         plan = self.refresh_plan()
+        self.invalidate_caches()
         report = execute(plan, self.settings, history=history, progress=progress, cancel=cancel)
         self.apply_report(report)
         return report
@@ -570,6 +625,7 @@ class Session:
     def undo_batch(self, history: HistoryStore, batch_id: str) -> ExecutionReport:
         """Undo one given apply batch (blocked operations are skipped and reported)."""
         plan = history.build_undo_plan(batch_id, self.settings)
+        self.invalidate_caches()
         report = execute(plan, self.settings, history=history, kind=KIND_UNDO, undo_of=batch_id)
         self.apply_report(report)
         return report
@@ -654,6 +710,7 @@ class Session:
         if report.batch_id in self._reported:
             return
         self._reported.add(report.batch_id)
+        self.invalidate_caches()
         for result in report.results:
             if result.state is OpState.DONE:
                 self._remap(result.source, result.target)

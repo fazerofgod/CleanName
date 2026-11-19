@@ -1,0 +1,348 @@
+"""Content-type edit: no freeze on a large list (worker, cheap planner, delegate, watchdog, golden plans)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from PySide6.QtCore import QEvent, QPointF, Qt, QTimer
+from PySide6.QtGui import QMouseEvent
+from PySide6.QtWidgets import QApplication, QComboBox, QStyleOptionViewItem
+
+from cleanname.core.config import Settings
+from cleanname.core.models import MediaItem, Mode, Operation
+from cleanname.core.planner import build_plan
+from cleanname.core.session import Session
+from cleanname.diagnostics import UiWatchdog
+from cleanname.ui.main_window import MainWindow
+from cleanname.ui.table_model import COL_CONTENT
+from helpers import BB, MATRIX, build_plex_tree, wait_worker
+
+GOLDEN = Path(__file__).parent / "data" / "planner_golden.json"
+MIXED = "Mixed.Movie.2012.1080p.BluRay.x264-GRP"
+
+
+def build_big_tree(root: Path, films: int = 600, shows: int = 25, episodes: int = 24) -> Path:
+    """~3 000 entries: film folders (.mkv .srt .nfo), series folders, and one mixed film folder."""
+    base = root / "lib"
+    for n in range(films):
+        folder = base / f"Movie.{n:04d}.{1950 + n % 70}.1080p.BluRay.x264-GRP"
+        folder.mkdir(parents=True)
+        stem = folder.name
+        (folder / f"{stem}.mkv").write_bytes(b"v")
+        (folder / f"{stem}.en.srt").write_bytes(b"s")
+        (folder / f"{stem}.nfo").write_bytes(b"n")
+    for s in range(shows):
+        folder = base / f"Show.{s:02d}.S01.1080p.WEB-DL-GRP"
+        folder.mkdir(parents=True)
+        for e in range(1, episodes + 1):
+            (folder / f"Show.{s:02d}.S01E{e:02d}.1080p.WEB-DL-GRP.mkv").write_bytes(b"e")
+    mixed = base / MIXED
+    (mixed / "Subs").mkdir(parents=True)
+    (mixed / f"{MIXED}.mkv").write_bytes(b"m")
+    (mixed / "Gag Reel.mkv").write_bytes(b"g")
+    (mixed / "Trailer.mkv").write_bytes(b"t")
+    (mixed / "Subs" / "English.srt").write_bytes(b"s")
+    return base
+
+
+def _index(window: MainWindow, name: str, column: int = 0):
+    def walk(parent):
+        for row in range(window.proxy.rowCount(parent)):
+            index = window.proxy.index(row, 0, parent)
+            yield index
+            yield from walk(index)
+
+    found = next(i for i in walk(window.proxy.index(-1, -1))
+                 if window.model.node_item(window.proxy.mapToSource(i)).source.name == name)
+    return found.sibling(found.row(), column)
+
+
+@pytest.fixture(scope="module")
+def analyzed(tmp_path_factory) -> tuple[Path, list[MediaItem]]:
+    """The big tree scanned and analysed once (guessit costs ~13 ms per name): tests work on copies."""
+    from cleanname.core import parsing
+
+    base = build_big_tree(tmp_path_factory.mktemp("big"))
+    settings = Settings()
+    settings.scan.max_items = 100_000
+    session = Session(settings)
+    session.add_paths([base])
+    parsing._make_second_opinion = lambda: None
+    assert session.analyze()
+    return base, session.items
+
+
+@pytest.fixture
+def big_window(analyzed, qtbot) -> MainWindow:
+    base, items = analyzed
+    settings = Settings()
+    settings.scan.max_items = 100_000
+    win = MainWindow(settings)
+    qtbot.addWidget(win)
+    win.session.items = copy.deepcopy(items)
+    win.session.input_paths = [base]
+    win.session.refresh_plan()
+    win.model.reset()
+    win._on_model_changed()
+    return win
+
+
+def _open_editor(win: MainWindow, name: str) -> tuple[QComboBox, object]:
+    """Open the combo of ``name`` through the view (so the delegate signals reach the model)."""
+    col = win.model.column_of(COL_CONTENT)
+    index = _index(win, name, col)
+    win.tree.edit(index)
+    assert win.tree.is_editing()
+    editor = win.tree.viewport().findChild(QComboBox)
+    assert editor is not None
+    return editor, win.tree.itemDelegateForColumn(col)
+
+
+class FsMeter:
+    """Counts the filesystem calls made by the main thread and slows every call down by 0.2 ms."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.main_calls = 0
+        self.active = False
+        self._main = threading.main_thread()
+        for name in ("lstat", "stat", "access", "scandir"):
+            monkeypatch.setattr(os, name, self._wrap(getattr(os, name)))
+
+    def _wrap(self, real):
+        def call(*args, **kwargs):
+            if self.active:
+                if threading.current_thread() is self._main:
+                    self.main_calls += 1
+                time.sleep(0.0002)
+            return real(*args, **kwargs)
+
+        return call
+
+
+def test_content_type_choice_does_not_block_the_ui(big_window: MainWindow, qtbot, monkeypatch) -> None:
+    win = big_window
+    assert len(win.session.items) > 2900
+    meter = FsMeter(monkeypatch)
+    resets: list[int] = []
+    win.model.modelReset.connect(lambda: resets.append(1))
+    editor, _delegate = _open_editor(win, "Gag Reel.mkv")
+    editor.setCurrentIndex(editor.findData("trailer"))
+
+    meter.active = True
+    started = time.perf_counter()
+    editor.activated.emit(editor.currentIndex())
+    QApplication.processEvents()  # the deferred commit runs here
+    slot_seconds = time.perf_counter() - started
+    main_calls = meter.main_calls
+    assert win.is_busy  # handed over to the worker
+    assert slot_seconds < 0.150
+    assert main_calls <= 20
+
+    qtbot.waitUntil(lambda: not win.is_busy, timeout=60000)
+    qtbot.wait(50)
+    meter.active = False
+    assert len(resets) <= 1
+    item = win.model.node_item(win.proxy.mapToSource(_index(win, "Gag Reel.mkv")))
+    assert item.final_name == "Gag Reel-trailer.mkv"
+    pending = win.session.pending_count
+    win.session.refresh_plan()
+    assert win.session.pending_count == pending
+
+
+def test_clicks_are_ignored_while_the_edit_runs(big_window: MainWindow, qtbot) -> None:
+    win = big_window
+    col = win.model.column_of(COL_CONTENT)
+    delegate = win.tree.itemDelegateForColumn(col)
+    reel = _index(win, "Gag Reel.mkv", col)
+    win._begin_edit_task("Applying the content type…")
+    rejected: list[int] = []
+    win.model.edit_rejected.connect(lambda: rejected.append(1))
+    option = QStyleOptionViewItem()
+    option.widget = win.tree
+    release = QMouseEvent(QEvent.Type.MouseButtonRelease, QPointF(5, 5), QPointF(5, 5),
+                          Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton,
+                          Qt.KeyboardModifier.NoModifier)
+    assert delegate.editorEvent(release, win.proxy, option, reel)
+    assert rejected and not win.tree.is_editing()
+    assert "Please wait" in win.statusBar().currentMessage()
+    win._set_busy(False)
+    win.model.set_pending(False)
+
+
+def test_selection_survives_a_structural_edit(big_window: MainWindow, qtbot) -> None:
+    win = big_window
+    keep = _index(win, f"{MIXED}.mkv")
+    win.tree.setCurrentIndex(keep)
+    win.tree.selectionModel().select(
+        keep, win.tree.selectionModel().SelectionFlag.ClearAndSelect | win.tree.selectionModel().SelectionFlag.Rows)
+    victim = win.model.node_item(win.proxy.mapToSource(_index(win, "Trailer.mkv")))
+    with wait_worker(qtbot, win.worker.edit_finished, timeout=60000):
+        win.model.set_content_type(victim, "movie")  # a trailer becomes a movie: the tree is rebuilt
+    qtbot.waitUntil(lambda: not win.is_busy, timeout=60000)
+    qtbot.wait(50)
+    selected = win.selected_items()
+    assert [i.source.name for i in selected] == [f"{MIXED}.mkv"]
+
+
+# -- delegate race -----------------------------------------------------------------------------------
+
+def test_popup_closed_after_activated_still_commits(big_window: MainWindow, qtbot) -> None:
+    win = big_window
+    editor, delegate = _open_editor(win, "Gag Reel.mkv")
+    commits: list[QComboBox] = []
+    delegate.commitData.connect(lambda e: commits.append(e))
+    editor.setCurrentIndex(editor.findData("trailer"))
+    editor.popup_closed.emit()  # scheduled first: it used to win the race
+    editor.activated.emit(editor.currentIndex())
+    qtbot.waitUntil(lambda: bool(commits), timeout=3000)
+    qtbot.waitUntil(lambda: not win.is_busy, timeout=60000)
+    assert commits == [editor]
+
+
+def test_popup_closed_alone_closes_without_commit(big_window: MainWindow, qtbot) -> None:
+    win = big_window
+    editor, delegate = _open_editor(win, "Gag Reel.mkv")
+    commits: list[int] = []
+    closed: list[int] = []
+    delegate.commitData.connect(lambda _e: commits.append(1))
+    delegate.closeEditor.connect(lambda *_: closed.append(1))
+    editor.popup_closed.emit()
+    qtbot.waitUntil(lambda: bool(closed), timeout=3000)
+    assert not commits and not win.is_busy
+
+
+# -- planner -----------------------------------------------------------------------------------------
+
+def _synthetic_items(n: int) -> list[MediaItem]:
+    items: list[MediaItem] = []
+    base = Path("/nonexistent-cleanname/lib")
+    for i in range(n // 2):
+        video = MediaItem(source=base / f"f{i}" / f"v{i}.mkv", target_path=base / f"f{i}" / f"V {i}.mkv",
+                          proposed_name=f"V {i}.mkv", scope_root=base)
+        sub = MediaItem(source=base / f"f{i}" / f"v{i}.srt", target_path=base / f"f{i}" / f"V {i}.srt",
+                        proposed_name=f"V {i}.srt", parent_id=video.id, scope_root=base)
+        from cleanname.core.models import FileRole
+        sub.role = FileRole.SUBTITLE
+        video.linked_ids = [sub.id]
+        items += [video, sub]
+    return items
+
+
+def _eq_calls(n: int, monkeypatch: pytest.MonkeyPatch) -> int:
+    items = _synthetic_items(n)
+    count = 0
+    originals = {cls: cls.__eq__ for cls in (MediaItem, Operation)}
+
+    def counting(cls):
+        def eq(self, other):
+            nonlocal count
+            count += 1
+            return originals[cls](self, other)
+        return eq
+
+    for cls in originals:
+        monkeypatch.setattr(cls, "__eq__", counting(cls))
+    try:
+        build_plan(items, Mode.PLEX, Settings())
+    finally:
+        monkeypatch.undo()
+    return count
+
+
+def test_build_plan_equality_checks_are_linear(monkeypatch) -> None:
+    small = _eq_calls(1000, monkeypatch)
+    large = _eq_calls(4000, monkeypatch)
+    assert large / max(small, 1) < 6
+
+
+def _serialize(plan, root: Path) -> dict:
+    def rel(text: str) -> str:
+        return text.replace(str(root), "<root>")
+
+    return {
+        "mode": plan.mode.value,
+        "dirs_to_create": [rel(str(p)) for p in plan.dirs_to_create],
+        "cleanup_dirs": [rel(str(p)) for p in plan.cleanup_dirs],
+        "ops": [{
+            "source": rel(str(o.source)), "target": rel(str(o.target)), "type": o.op_type.value,
+            "state": o.state.value, "selected": o.selected, "warnings": o.warnings, "errors": o.errors,
+            "conflicts": sorted([c.kind.value, rel(c.message), c.blocking] for c in o.conflicts),
+            "dirs": [rel(str(p)) for p in o.dirs_to_create], "depends_on": bool(o.depends_on),
+        } for o in plan.operations],
+    }
+
+
+def _scenario_plans(tmp_path: Path) -> dict:
+    out: dict = {}
+    root = build_plex_tree(tmp_path / "a").parent
+    session = Session(Settings())
+    session.add_paths([root / "dl"])
+    assert session.analyze()
+    out["plex_tree"] = _serialize(session.refresh_plan(), root)
+
+    root2 = build_plex_tree(tmp_path / "b").parent
+    (root2 / "dl" / "Dune (2021).mkv").write_bytes(b"in the way")  # an existing target
+    link_target = root2 / "dl" / "Linked.mkv"
+    (root2 / "dl" / "Elsewhere").mkdir()
+    link_target.symlink_to(root2 / "dl" / "Elsewhere")
+    session = Session(Settings())
+    session.add_paths([root2 / "dl"])
+    assert session.analyze()
+    episodes = [i for i in session.items if i.source.name.startswith("Breaking.Bad.S02E0") and i.source.suffix == ".mkv"]
+    session.set_user_name(episodes[0].id, "Same.mkv")
+    session.set_user_name(episodes[1].id, "Same.mkv")  # duplicate target
+    out["plex_conflicts"] = _serialize(session.refresh_plan(), root2)
+    ids = [i.id for i in session.items if i.source.name == "Gag Reel.mkv"]
+    session.set_content_types(ids, "trailer")
+    out["plex_content_type"] = _serialize(session.refresh_plan(), root2)
+    for mode in (Mode.CLEAN, Mode.ORGANIZE):
+        root3 = build_plex_tree(tmp_path / f"c{mode.value}").parent
+        s = Session(Settings(), mode=mode)
+        s.settings.roots.movies = str(root3 / "Movies")
+        s.settings.roots.tv = str(root3 / "TV")
+        s.add_paths([root3 / "dl"])
+        assert s.analyze()
+        out[f"mode_{mode.value}"] = _serialize(s.refresh_plan(), root3)
+    return out
+
+
+def test_plans_match_the_pre_optimisation_golden_file(tmp_path: Path) -> None:
+    plans = json.loads(json.dumps(_scenario_plans(tmp_path)))
+    if os.environ.get("UPDATE_PLANNER_GOLDEN"):
+        GOLDEN.write_text(json.dumps(plans, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    assert plans == golden
+    assert any(p["ops"] for p in plans.values())
+
+
+# -- watchdog ----------------------------------------------------------------------------------------
+
+def test_watchdog_dumps_the_stacks_when_the_ui_thread_sleeps(qapp, tmp_path: Path) -> None:
+    log_file = tmp_path / "logs" / "cleanname.log"
+    dog = UiWatchdog(log_file=log_file, threshold=0.3, heartbeat_ms=50)
+    dog.start()
+    try:
+        QApplication.processEvents()
+        time.sleep(0.9)  # a frozen UI thread: the heartbeat timer cannot fire
+        deadline = time.monotonic() + 3
+        while dog.dumps == 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert dog.dumps == 1  # one dump for one freeze
+        text = log_file.read_text(encoding="utf-8")
+        assert "UI thread blocked" in text and "Current thread" in text or "Thread 0x" in text
+        assert "test_watchdog_dumps_the_stacks" in text
+        # re-armed by the next heartbeat
+        QTimer.singleShot(0, lambda: None)
+        end = time.monotonic() + 0.3
+        while time.monotonic() < end:
+            QApplication.processEvents()
+            time.sleep(0.01)
+        assert dog.dumps == 1
+    finally:
+        dog.stop()

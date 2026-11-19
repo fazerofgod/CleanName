@@ -13,7 +13,7 @@ from PySide6.QtCore import QObject, QThread, Signal, Slot
 from cleanname.core.cleanup import CleanupReport, quarantine_roots, list_quarantine
 from cleanname.core.history import HistoryStore
 from cleanname.core.models import FileRole, MediaItem
-from cleanname.core.session import Session
+from cleanname.core.session import RowNode, Session
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +38,21 @@ class ScanActivity:
     path: str = ""
 
 
+EDIT_CONTENT = "content"
+EDIT_RESET_NAMES = "reset_names"
+EDIT_REMOVE = "remove"
+
+
+@dataclass(slots=True)
+class EditResult:
+    """Outcome of a background edit: the rows to repaint and the new rows of the tree."""
+
+    kind: str
+    ids: list[str]  # items to repaint (changed ones and the requested ones)
+    rows: list[RowNode]  # session.tree() after the edit (computed once, off the UI thread)
+    seconds: float = 0.0
+
+
 class AnalysisWorker(QObject):
     """Runs session tasks off the UI thread.
 
@@ -52,6 +67,7 @@ class AnalysisWorker(QObject):
     apply_finished = Signal(object)  # ExecutionReport
     auto_cleanup_finished = Signal(object)  # (CleanupReport, ExecutionReport | None), before the renames
     undo_finished = Signal(object)  # ExecutionReport | None
+    edit_finished = Signal(object)  # EditResult (content type, reset names, remove)
     finished = Signal(bool)  # cancelled
     failed = Signal(str)
 
@@ -61,6 +77,7 @@ class AnalysisWorker(QObject):
     _request_apply = Signal(object)
     _request_undo = Signal(object)
     _request_undo_batch = Signal(object, str)
+    _request_edit = Signal(str, object, object)
 
     def __init__(self, session: Session, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -76,6 +93,7 @@ class AnalysisWorker(QObject):
         self._request_apply.connect(self._run_apply)
         self._request_undo.connect(self._run_undo)
         self._request_undo_batch.connect(self._run_undo_batch)
+        self._request_edit.connect(self._run_edit)
 
     # -- UI-thread API -----------------------------------------------------------------------
     def add_paths(self, paths: list[Path], allow_exceed_limit: bool = False) -> None:
@@ -102,6 +120,18 @@ class AnalysisWorker(QObject):
     def undo_batch(self, history: HistoryStore, batch_id: str) -> None:
         self._cancel.clear()
         self._request_undo_batch.emit(history, batch_id)
+
+    def set_content_type(self, ids: list[str], key: str | None) -> None:
+        """Set the content type of ``ids`` (one plan refresh for all of them), off the UI thread."""
+        self._request_edit.emit(EDIT_CONTENT, list(ids), key)
+
+    def reset_names(self, ids: list[str]) -> None:
+        """Forget the manual name of ``ids``."""
+        self._request_edit.emit(EDIT_RESET_NAMES, list(ids), None)
+
+    def remove(self, ids: list[str]) -> None:
+        """Take ``ids`` (and their sidecars) out of the list."""
+        self._request_edit.emit(EDIT_REMOVE, list(ids), None)
 
     def cancel(self) -> None:
         """Request cancellation of the running task (thread-safe)."""
@@ -205,6 +235,33 @@ class AnalysisWorker(QObject):
             self.finished.emit(not ok)
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The analysis", exc)
+
+    @Slot(str, object, object)
+    def _run_edit(self, kind: str, ids: list[str], value: str | None) -> None:
+        try:
+            started = time.perf_counter()
+            session = self.session
+            changed: list[MediaItem] = []
+            if kind == EDIT_CONTENT:
+                changed = session.set_content_types(ids, value)
+            elif kind == EDIT_RESET_NAMES:
+                seen: dict[str, MediaItem] = {}
+                for item_id in ids:
+                    for item in session.set_user_name(item_id, None):
+                        seen[item.id] = item
+                changed = list(seen.values())
+            elif kind == EDIT_REMOVE:
+                session.remove(ids)
+                if not session.items:
+                    session.clear()
+            session.refresh_plan()
+            rows = session.tree()
+            touched = list(dict.fromkeys([*ids, *(i.id for i in changed)])) if kind != EDIT_REMOVE else []
+            elapsed = time.perf_counter() - started
+            log.debug("edit %s on %d item(s): %.1f ms", kind, len(ids), elapsed * 1000)
+            self.edit_finished.emit(EditResult(kind, touched, rows, elapsed))
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            self._fail("The edit", exc)
 
     @Slot(object)
     def _run_verify(self, bookmarks: list[str] | None) -> None:

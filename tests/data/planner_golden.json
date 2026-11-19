@@ -1,0 +1,835 @@
+{
+ "mode_clean": {
+  "cleanup_dirs": [],
+  "dirs_to_create": [],
+  "mode": "clean",
+  "ops": [
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv",
+    "state": "valid",
+    "target": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking Bad - S02E03.mkv",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": true,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.fr.srt",
+    "state": "valid",
+    "target": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking Bad - S02E03.fr.srt",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E04.1080p.BluRay.x264-GROUP.mkv",
+    "state": "valid",
+    "target": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking Bad - S02E04.mkv",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Dune.2021.2160p.BluRay-GRP.mkv",
+    "state": "valid",
+    "target": "<root>/dl/Dune (2021).mkv",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The Matrix (1999).mkv",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": true,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The.Matrix.1999.1080p.BluRay.x264-GROUP.nfo",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The Matrix (1999).nfo",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP",
+    "state": "valid",
+    "target": "<root>/dl/Breaking Bad - Season 02",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP",
+    "state": "valid",
+    "target": "<root>/dl/The Matrix (1999)",
+    "type": "rename",
+    "warnings": []
+   }
+  ]
+ },
+ "mode_organize": {
+  "cleanup_dirs": [],
+  "dirs_to_create": [
+   "<root>/Movies",
+   "<root>/TV",
+   "<root>/Movies/Dune (2021)",
+   "<root>/Movies/Gag Reel",
+   "<root>/Movies/The Matrix (1999)",
+   "<root>/TV/Breaking Bad",
+   "<root>/Movies/The Matrix (1999)/Featurettes",
+   "<root>/TV/Breaking Bad/Season 02"
+  ],
+  "mode": "organize",
+  "ops": [
+   {
+    "conflicts": [
+     [
+      "outside_root",
+      "target is outside the configured library roots",
+      true
+     ]
+    ],
+    "depends_on": false,
+    "dirs": [
+     "<root>/TV",
+     "<root>/TV/Breaking Bad",
+     "<root>/TV/Breaking Bad/Season 02"
+    ],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv",
+    "state": "blocked",
+    "target": "<root>/TV/Breaking Bad/Season 02/Breaking Bad - S02E03.mkv",
+    "type": "move",
+    "warnings": []
+   },
+   {
+    "conflicts": [
+     [
+      "outside_root",
+      "target is outside the configured library roots",
+      true
+     ]
+    ],
+    "depends_on": true,
+    "dirs": [
+     "<root>/TV",
+     "<root>/TV/Breaking Bad",
+     "<root>/TV/Breaking Bad/Season 02"
+    ],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.fr.srt",
+    "state": "blocked",
+    "target": "<root>/TV/Breaking Bad/Season 02/Breaking Bad - S02E03.fr.srt",
+    "type": "move",
+    "warnings": []
+   },
+   {
+    "conflicts": [
+     [
+      "outside_root",
+      "target is outside the configured library roots",
+      true
+     ]
+    ],
+    "depends_on": false,
+    "dirs": [
+     "<root>/TV",
+     "<root>/TV/Breaking Bad",
+     "<root>/TV/Breaking Bad/Season 02"
+    ],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E04.1080p.BluRay.x264-GROUP.mkv",
+    "state": "blocked",
+    "target": "<root>/TV/Breaking Bad/Season 02/Breaking Bad - S02E04.mkv",
+    "type": "move",
+    "warnings": []
+   },
+   {
+    "conflicts": [
+     [
+      "outside_root",
+      "target is outside the configured library roots",
+      true
+     ]
+    ],
+    "depends_on": false,
+    "dirs": [
+     "<root>/Movies",
+     "<root>/Movies/Dune (2021)"
+    ],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Dune.2021.2160p.BluRay-GRP.mkv",
+    "state": "blocked",
+    "target": "<root>/Movies/Dune (2021)/Dune (2021).mkv",
+    "type": "move",
+    "warnings": []
+   },
+   {
+    "conflicts": [
+     [
+      "outside_root",
+      "target is outside the configured library roots",
+      true
+     ]
+    ],
+    "depends_on": false,
+    "dirs": [
+     "<root>/Movies",
+     "<root>/Movies/The Matrix (1999)",
+     "<root>/Movies/The Matrix (1999)/Featurettes"
+    ],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Featurettes/Visual.Effects.mkv",
+    "state": "blocked",
+    "target": "<root>/Movies/The Matrix (1999)/Featurettes/Visual Effects.mkv",
+    "type": "move",
+    "warnings": [
+     "year missing"
+    ]
+   },
+   {
+    "conflicts": [
+     [
+      "outside_root",
+      "target is outside the configured library roots",
+      true
+     ]
+    ],
+    "depends_on": false,
+    "dirs": [
+     "<root>/Movies",
+     "<root>/Movies/Gag Reel"
+    ],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Gag Reel.mkv",
+    "state": "blocked",
+    "target": "<root>/Movies/Gag Reel/Gag Reel.mkv",
+    "type": "move",
+    "warnings": [
+     "year missing",
+     "no year recognized: folder and file have no year"
+    ]
+   },
+   {
+    "conflicts": [
+     [
+      "outside_root",
+      "target is outside the configured library roots",
+      true
+     ]
+    ],
+    "depends_on": false,
+    "dirs": [
+     "<root>/Movies",
+     "<root>/Movies/The Matrix (1999)"
+    ],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv",
+    "state": "blocked",
+    "target": "<root>/Movies/The Matrix (1999)/The Matrix (1999).mkv",
+    "type": "move",
+    "warnings": []
+   },
+   {
+    "conflicts": [
+     [
+      "outside_root",
+      "target is outside the configured library roots",
+      true
+     ]
+    ],
+    "depends_on": true,
+    "dirs": [
+     "<root>/Movies",
+     "<root>/Movies/The Matrix (1999)"
+    ],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The.Matrix.1999.1080p.BluRay.x264-GROUP.nfo",
+    "state": "blocked",
+    "target": "<root>/Movies/The Matrix (1999)/The Matrix (1999).nfo",
+    "type": "move",
+    "warnings": []
+   }
+  ]
+ },
+ "plex_conflicts": {
+  "cleanup_dirs": [
+   "<root>/dl/The Matrix (1999)/Featurettes",
+   "<root>/dl/The Matrix (1999)/Subs"
+  ],
+  "dirs_to_create": [
+   "<root>/dl/Breaking Bad",
+   "<root>/dl/Dune (2021)"
+  ],
+  "mode": "plex",
+  "ops": [
+   {
+    "conflicts": [
+     [
+      "duplicate_target",
+      "same target as another operation: <root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Same.mkv",
+      true
+     ]
+    ],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv",
+    "state": "blocked",
+    "target": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Same.mkv",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [
+     [
+      "duplicate_target",
+      "same target as another operation: <root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Same.mkv",
+      true
+     ]
+    ],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E04.1080p.BluRay.x264-GROUP.mkv",
+    "state": "blocked",
+    "target": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Same.mkv",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [
+     [
+      "duplicate_target",
+      "same target as another operation: <root>/dl/Dune (2021)/Dune (2021).mkv",
+      true
+     ]
+    ],
+    "depends_on": false,
+    "dirs": [
+     "<root>/dl/Dune (2021)"
+    ],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Dune (2021).mkv",
+    "state": "blocked",
+    "target": "<root>/dl/Dune (2021)/Dune (2021).mkv",
+    "type": "move",
+    "warnings": []
+   },
+   {
+    "conflicts": [
+     [
+      "duplicate_target",
+      "same target as another operation: <root>/dl/Dune (2021)/Dune (2021).mkv",
+      true
+     ]
+    ],
+    "depends_on": false,
+    "dirs": [
+     "<root>/dl/Dune (2021)"
+    ],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Dune.2021.2160p.BluRay-GRP.mkv",
+    "state": "blocked",
+    "target": "<root>/dl/Dune (2021)/Dune (2021).mkv",
+    "type": "move",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Featurettes/Visual.Effects.mkv",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Visual Effects-featurette.mkv",
+    "type": "move",
+    "warnings": [
+     "year missing"
+    ]
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Gag Reel.mkv",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Gag Reel-other.mkv",
+    "type": "rename",
+    "warnings": [
+     "year missing",
+     "not the main video: classified as other"
+    ]
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The Matrix (1999).mkv",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": true,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.fr.srt",
+    "state": "valid",
+    "target": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Same.fr.srt",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": true,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Subs/English.srt",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The Matrix (1999).en.srt",
+    "type": "move",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": true,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The.Matrix.1999.1080p.BluRay.x264-GROUP.nfo",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The Matrix (1999).nfo",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [
+     "<root>/dl/Breaking Bad"
+    ],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP",
+    "state": "valid",
+    "target": "<root>/dl/Breaking Bad/Season 02",
+    "type": "move",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP",
+    "state": "valid",
+    "target": "<root>/dl/The Matrix (1999)",
+    "type": "rename",
+    "warnings": []
+   }
+  ]
+ },
+ "plex_content_type": {
+  "cleanup_dirs": [
+   "<root>/dl/The Matrix (1999)/Featurettes",
+   "<root>/dl/The Matrix (1999)/Subs"
+  ],
+  "dirs_to_create": [
+   "<root>/dl/Breaking Bad",
+   "<root>/dl/Dune (2021)"
+  ],
+  "mode": "plex",
+  "ops": [
+   {
+    "conflicts": [
+     [
+      "duplicate_target",
+      "same target as another operation: <root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Same.mkv",
+      true
+     ]
+    ],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv",
+    "state": "blocked",
+    "target": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Same.mkv",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [
+     [
+      "duplicate_target",
+      "same target as another operation: <root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Same.mkv",
+      true
+     ]
+    ],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E04.1080p.BluRay.x264-GROUP.mkv",
+    "state": "blocked",
+    "target": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Same.mkv",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [
+     [
+      "duplicate_target",
+      "same target as another operation: <root>/dl/Dune (2021)/Dune (2021).mkv",
+      true
+     ]
+    ],
+    "depends_on": false,
+    "dirs": [
+     "<root>/dl/Dune (2021)"
+    ],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Dune (2021).mkv",
+    "state": "blocked",
+    "target": "<root>/dl/Dune (2021)/Dune (2021).mkv",
+    "type": "move",
+    "warnings": []
+   },
+   {
+    "conflicts": [
+     [
+      "duplicate_target",
+      "same target as another operation: <root>/dl/Dune (2021)/Dune (2021).mkv",
+      true
+     ]
+    ],
+    "depends_on": false,
+    "dirs": [
+     "<root>/dl/Dune (2021)"
+    ],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Dune.2021.2160p.BluRay-GRP.mkv",
+    "state": "blocked",
+    "target": "<root>/dl/Dune (2021)/Dune (2021).mkv",
+    "type": "move",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Featurettes/Visual.Effects.mkv",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Visual Effects-featurette.mkv",
+    "type": "move",
+    "warnings": [
+     "year missing"
+    ]
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Gag Reel.mkv",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Gag Reel-trailer.mkv",
+    "type": "rename",
+    "warnings": [
+     "year missing"
+    ]
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The Matrix (1999).mkv",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": true,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.fr.srt",
+    "state": "valid",
+    "target": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Same.fr.srt",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": true,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Subs/English.srt",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The Matrix (1999).en.srt",
+    "type": "move",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": true,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The.Matrix.1999.1080p.BluRay.x264-GROUP.nfo",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The Matrix (1999).nfo",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [
+     "<root>/dl/Breaking Bad"
+    ],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP",
+    "state": "valid",
+    "target": "<root>/dl/Breaking Bad/Season 02",
+    "type": "move",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP",
+    "state": "valid",
+    "target": "<root>/dl/The Matrix (1999)",
+    "type": "rename",
+    "warnings": []
+   }
+  ]
+ },
+ "plex_tree": {
+  "cleanup_dirs": [
+   "<root>/dl/The Matrix (1999)/Featurettes",
+   "<root>/dl/The Matrix (1999)/Subs"
+  ],
+  "dirs_to_create": [
+   "<root>/dl/Breaking Bad",
+   "<root>/dl/Dune (2021)"
+  ],
+  "mode": "plex",
+  "ops": [
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv",
+    "state": "valid",
+    "target": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking Bad - S02E03.mkv",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E04.1080p.BluRay.x264-GROUP.mkv",
+    "state": "valid",
+    "target": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking Bad - S02E04.mkv",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [
+     "<root>/dl/Dune (2021)"
+    ],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Dune.2021.2160p.BluRay-GRP.mkv",
+    "state": "valid",
+    "target": "<root>/dl/Dune (2021)/Dune (2021).mkv",
+    "type": "move",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Featurettes/Visual.Effects.mkv",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Visual Effects-featurette.mkv",
+    "type": "move",
+    "warnings": [
+     "year missing"
+    ]
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Gag Reel.mkv",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Gag Reel-other.mkv",
+    "type": "rename",
+    "warnings": [
+     "year missing",
+     "not the main video: classified as other"
+    ]
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The Matrix (1999).mkv",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": true,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.fr.srt",
+    "state": "valid",
+    "target": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking Bad - S02E03.fr.srt",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": true,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Subs/English.srt",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The Matrix (1999).en.srt",
+    "type": "move",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": true,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The.Matrix.1999.1080p.BluRay.x264-GROUP.nfo",
+    "state": "valid",
+    "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/The Matrix (1999).nfo",
+    "type": "rename",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [
+     "<root>/dl/Breaking Bad"
+    ],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP",
+    "state": "valid",
+    "target": "<root>/dl/Breaking Bad/Season 02",
+    "type": "move",
+    "warnings": []
+   },
+   {
+    "conflicts": [],
+    "depends_on": false,
+    "dirs": [],
+    "errors": [],
+    "selected": true,
+    "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP",
+    "state": "valid",
+    "target": "<root>/dl/The Matrix (1999)",
+    "type": "rename",
+    "warnings": []
+   }
+  ]
+ }
+}

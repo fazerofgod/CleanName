@@ -5,10 +5,14 @@ The models only present the Session and forward edits to it: no business logic l
 
 from __future__ import annotations
 
+import logging
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import (
     QFileInfo,
+    QObject,
     QAbstractItemModel,
     QAbstractTableModel,
     QModelIndex,
@@ -25,6 +29,8 @@ from cleanname.core.inplace import CONTENT_TYPES
 from cleanname.core.models import ExtraCategory, FileRole, ItemStatus, MediaItem, MediaType
 from cleanname.core.session import FolderRow, RowNode, Session
 from cleanname.ui import style
+
+log = logging.getLogger(__name__)
 
 ItemRole = Qt.ItemDataRole.UserRole + 1
 SortRole = Qt.ItemDataRole.UserRole + 2
@@ -247,11 +253,37 @@ class _Node:
         self.row = row
 
 
+class ResetCoalescer(QObject):
+    """One shared zero-delay timer: every model asking for a reset in the same event-loop turn is reset once."""
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._pending: dict[int, Callable[[], None]] = {}
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(0)
+        self._timer.timeout.connect(self._flush)
+
+    def request(self, key: object, callback: Callable[[], None]) -> None:
+        self._pending[id(key)] = callback
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def _flush(self) -> None:
+        pending, self._pending = list(self._pending.values()), {}
+        for callback in pending:
+            callback()
+
+
 class FileTreeModel(QAbstractItemModel):
     """One parent row per movie, episode or orphan file; extras and sidecars are its children."""
 
     #: emitted after a manual edit was applied to the session and the plan recomputed
     edited = Signal()
+    #: deferred mode: the content type of ``(item ids, key)`` is to be set by a background task
+    content_type_requested = Signal(object, object)
+    #: an edit was attempted while a background task still runs (it is ignored)
+    edit_rejected = Signal()
 
     def __init__(self, session: Session, parent=None) -> None:
         super().__init__(parent)
@@ -260,7 +292,26 @@ class FileTreeModel(QAbstractItemModel):
         self._by_id: dict[str, _Node] = {}
         self._signature: tuple = ()
         self._editable = True
+        self._deferred = False
+        self._pending = False
+        self._coalescer = ResetCoalescer(self)
+        self._pending_rows: list[RowNode] | None = None
         self.reset()
+
+    def set_deferred(self, deferred: bool) -> None:
+        """Deferred mode: content-type edits are requested through a signal instead of run here."""
+        self._deferred = deferred
+
+    def set_pending(self, pending: bool) -> None:
+        """A background edit is running: the cells keep their look but refuse new edits."""
+        self._pending = pending
+
+    @property
+    def edit_pending(self) -> bool:
+        return self._pending
+
+    def set_coalescer(self, coalescer: ResetCoalescer) -> None:
+        self._coalescer = coalescer
 
     # -- structure ---------------------------------------------------------------------------
     @staticmethod
@@ -275,14 +326,28 @@ class FileTreeModel(QAbstractItemModel):
     def column_of(key: str) -> int:
         return FILE_COLUMNS.index(key) if key in FILE_COLUMNS else -1
 
-    def reset(self) -> None:
-        """Rebuild the tree from ``session.tree()``."""
-        rows = self.session.tree()
+    def reset(self, rows: list[RowNode] | None = None) -> None:
+        """Rebuild the tree from ``session.tree()`` (or from ``rows`` already computed)."""
+        started = time.perf_counter()
+        if rows is None:
+            rows = self.session.tree()
+        built = time.perf_counter()
         self.beginResetModel()
         self._by_id = {}
         self._roots = [self._build(n, None, r) for r, n in enumerate(rows)]
         self._signature = self._compute_signature(rows)
         self.endResetModel()
+        log.debug("tree %.1f ms, reset %.1f ms (%d rows)", (built - started) * 1000,
+                  (time.perf_counter() - built) * 1000, len(self._by_id))
+
+    def schedule_reset(self, rows: list[RowNode] | None = None) -> None:
+        """Reset once the event loop is idle (requests of the same turn share one reset)."""
+        self._pending_rows = rows
+        self._coalescer.request(self, self._flush_reset)
+
+    def _flush_reset(self) -> None:
+        rows, self._pending_rows = self._pending_rows, None
+        self.reset(rows)
 
     def _build(self, row_node: RowNode, parent: _Node | None, row: int) -> _Node:
         node = _Node(row_node.item, parent, row)
@@ -304,6 +369,10 @@ class FileTreeModel(QAbstractItemModel):
 
     def index_of(self, item: MediaItem, column: int = 0) -> QModelIndex:
         node = self._by_id.get(item.id)
+        return self.createIndex(node.row, column, node) if node is not None else QModelIndex()
+
+    def index_of_id(self, item_id: str, column: int = 0) -> QModelIndex:
+        node = self._by_id.get(item_id)
         return self.createIndex(node.row, column, node) if node is not None else QModelIndex()
 
     def top_level_items(self) -> list[MediaItem]:
@@ -342,9 +411,12 @@ class FileTreeModel(QAbstractItemModel):
     # -- refresh -----------------------------------------------------------------------------
     def refresh_items(self, items: list[MediaItem]) -> None:
         """Emit dataChanged for the rows of ``items`` (a sidecar of an item is not a row of its own)."""
+        self.refresh_ids([i.id for i in items])
+
+    def refresh_ids(self, ids: list[str]) -> None:
         last = len(FILE_COLUMNS) - 1
-        for item in items:
-            node = self._by_id.get(item.id)
+        for item_id in ids:
+            node = self._by_id.get(item_id)
             if node is None:
                 continue
             parent = self.createIndex(node.parent.row, 0, node.parent) if node.parent else QModelIndex()
@@ -364,9 +436,21 @@ class FileTreeModel(QAbstractItemModel):
     def _after_edit(self, changed: list[MediaItem]) -> None:
         self.session.refresh_plan()
         self.refresh_all()
-        if self._compute_signature(self.session.tree()) != self._signature:
-            QTimer.singleShot(0, self.reset)  # structure changed: rebuild once the editor is closed
+        rows = self.session.tree()
+        if self._compute_signature(rows) != self._signature:
+            self.schedule_reset(rows)  # structure changed: rebuild once the editor is closed
         self.edited.emit()
+
+    def apply_edit_result(self, ids: list[str], rows: list[RowNode]) -> bool:
+        """Show the outcome of a background edit; True when the structure changed (reset scheduled)."""
+        if len(ids) > 300:
+            self.refresh_all()
+        else:
+            self.refresh_ids(ids)
+        if self._compute_signature(rows) != self._signature:
+            self.schedule_reset(rows)
+            return True
+        return False
 
     # -- edits -------------------------------------------------------------------------------
     def set_user_name(self, item: MediaItem, name: str | None) -> bool:
@@ -376,8 +460,16 @@ class FileTreeModel(QAbstractItemModel):
         return True
 
     def set_content_type(self, item: MediaItem, key: str | None) -> bool:
-        if not self._editable or not is_video(item) or key == content_key(item):
+        if not is_video(item) or key == content_key(item):
             return False
+        if self._pending:
+            self.edit_rejected.emit()
+            return False
+        if not self._editable:
+            return False
+        if self._deferred:
+            self.content_type_requested.emit([item.id], key)
+            return True
         self._after_edit(self.session.set_content_type(item.id, key))
         return True
 
@@ -461,7 +553,7 @@ class FileTreeModel(QAbstractItemModel):
         if role == ContentKeyRole:
             return content_key(item) if key == COL_CONTENT else None
         if role == EditableTypeRole:
-            return key == COL_CONTENT and is_video(item) and self._editable
+            return key == COL_CONTENT and is_video(item) and (self._editable or self._pending)
         if role == Qt.ItemDataRole.DisplayRole:
             return self._display(item, key)
         if role == Qt.ItemDataRole.EditRole:

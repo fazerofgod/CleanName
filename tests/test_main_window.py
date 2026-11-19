@@ -179,7 +179,10 @@ def test_content_type_delegate_edit_and_paint(window: MainWindow, qtbot, dl: Pat
     assert isinstance(editor, QComboBox) and editor.count() == 11
     assert [editor.itemText(i) for i in range(3)] == ["Movie", "Episode", "Trailer"]
     editor.setCurrentIndex(editor.findData("behindthescenes"))
-    delegate.setModelData(editor, window.proxy, reel)
+    with wait_worker(qtbot, window.worker.edit_finished):
+        delegate.setModelData(editor, window.proxy, reel)
+    qtbot.waitUntil(lambda: not window.is_busy)
+    reel = _index(window, "Gag Reel.mkv", col)  # the tree may have been rebuilt
     item = window.model.node_item(window.proxy.mapToSource(reel))
     assert item.final_name == "Gag Reel-behindthescenes.mkv"
     assert reel.sibling(reel.row(), 1).data() == "Gag Reel-behindthescenes.mkv"
@@ -209,8 +212,10 @@ def test_single_click_opens_the_combo(window: MainWindow, qtbot, dl: Path) -> No
     editor = window.tree.viewport().findChild(QComboBox)
     assert editor is not None and editor.currentText() == "Other"
     editor.setCurrentIndex(editor.findData("trailer"))
-    editor.activated.emit(editor.currentIndex())
-    qtbot.waitUntil(lambda: not window.tree.is_editing(), timeout=3000)
+    with wait_worker(qtbot, window.worker.edit_finished):
+        editor.activated.emit(editor.currentIndex())
+    qtbot.waitUntil(lambda: not window.tree.is_editing() and not window.is_busy, timeout=3000)
+    reel = _index(window, "Gag Reel.mkv", col)
     assert window.model.node_item(window.proxy.mapToSource(reel)).final_name == "Gag Reel-trailer.mkv"
 
 
@@ -404,7 +409,9 @@ def test_remove_from_list_does_not_touch_disk(window: MainWindow, qtbot, tmp_pat
     _load(window, qtbot, dl)
     before = file_contents(dl), dir_names(dl)
     _select(window, f"{MATRIX}.mkv")
-    window.remove_selected()
+    with wait_worker(qtbot, window.worker.edit_finished):
+        window.remove_selected()
+    qtbot.waitUntil(lambda: not window.is_busy)
     assert all(MATRIX not in str(i.source) for i in window.session.items if not i.is_dir)
     assert (file_contents(dl), dir_names(dl)) == before
     assert all(MATRIX not in str(op.source) for op in window.session.plan.operations)
@@ -465,7 +472,8 @@ def test_reset_name(window: MainWindow, qtbot, dl: Path) -> None:
     item = window.selected_items()[0]
     window.model.set_user_name(item, "Mine.mkv")
     assert item.target_path.name == "Mine.mkv"
-    window.reset_names()
+    with wait_worker(qtbot, window.worker.edit_finished):
+        window.reset_names()
     assert item.user_name is None and item.target_path.name == "Breaking Bad - S02E03.mkv"
 
 

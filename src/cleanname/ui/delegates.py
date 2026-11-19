@@ -83,6 +83,12 @@ class ContentTypeDelegate(RowDelegate):
                 and event.button() == Qt.MouseButton.LeftButton
                 and not (event.modifiers() & (Qt.KeyboardModifier.ControlModifier
                                               | Qt.KeyboardModifier.ShiftModifier))):
+            source = index.model()
+            while hasattr(source, "sourceModel"):
+                source = source.sourceModel()
+            if getattr(source, "edit_pending", False):
+                source.edit_rejected.emit()  # a previous change is still being applied
+                return True
             view = option.widget
             if view is not None and hasattr(view, "edit"):
                 persistent = QPersistentModelIndex(index)
@@ -99,10 +105,27 @@ class ContentTypeDelegate(RowDelegate):
         for key, label in CONTENT_CHOICES:
             combo.addItem(label, key)
         combo.setCurrentIndex(combo.findData(index.data(ContentKeyRole)))
-        combo.activated.connect(lambda _i, c=combo: self._finish(c, commit=True))
-        combo.popup_closed.connect(lambda c=combo: QTimer.singleShot(0, lambda: self._finish(c, commit=False)))
+        combo.activated.connect(lambda _i, c=combo: self._picked(c))
+        combo.popup_closed.connect(lambda c=combo: QTimer.singleShot(0, lambda: self._dismissed(c)))
         QTimer.singleShot(0, combo.showPopup)
         return combo
+
+    def _picked(self, combo: QComboBox) -> None:
+        """A choice was made: remember it at once, commit once the popup has finished closing."""
+        try:
+            combo.setProperty("picked", True)
+        except RuntimeError:  # editor already deleted
+            return
+        QTimer.singleShot(0, lambda: self._finish(combo, commit=True))
+
+    def _dismissed(self, combo: QComboBox) -> None:
+        """The popup closed: close the editor without commit, unless a choice was made."""
+        try:
+            if combo.property("picked"):
+                return  # the pending commit of the choice closes the editor
+        except RuntimeError:
+            return
+        self._finish(combo, commit=False)
 
     def _finish(self, combo: QComboBox, *, commit: bool) -> None:
         try:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ from pathlib import Path
 from PySide6.QtCore import (
     QByteArray,
     QDateTime,
+    QItemSelection,
     QItemSelectionModel,
     QLocale,
     QMimeData,
@@ -61,6 +63,7 @@ from cleanname.core.shortcut_state import (
     shortcut_state_path,
     tooltip_text,
 )
+from cleanname.diagnostics import UiWatchdog, install_excepthook
 from cleanname.logging_setup import setup_logging
 from cleanname.ui.cleanup_dialog import CleanupDialog
 from cleanname.ui.delegates import ContentTypeDelegate, RowDelegate
@@ -89,12 +92,13 @@ from cleanname.ui.table_model import (
     FolderFilterProxy,
     FolderTableModel,
     ItemFilterProxy,
+    ResetCoalescer,
     target_path_of,
 )
 from cleanname.ui.ui_state import load_ui_state, save_ui_state, ui_state_path
 from cleanname.ui.widgets import CentralArea, DropZone, FooterBar, ItemTreeView
 from cleanname.ui import style
-from cleanname.ui.workers import PHASE_ANALYZE, AnalysisWorker, ScanActivity
+from cleanname.ui.workers import PHASE_ANALYZE, AnalysisWorker, EditResult, ScanActivity
 
 log = logging.getLogger(__name__)
 
@@ -151,6 +155,8 @@ class MainWindow(QMainWindow):
         self.session = Session(settings, settings_file=settings_file)
         self.history = history or HistoryStore()
         self._busy = False
+        self._folders_dirty = False  # the folders list is out of date (rebuilt when it is shown)
+        self._keep_selection: tuple[list[str], str | None] | None = None
         self._executing = False  # Apply or Undo running: the window cannot be closed
         self._allow_exceed = False
         self._current_paths: list[Path] = []
@@ -192,6 +198,9 @@ class MainWindow(QMainWindow):
             self.setUnifiedTitleAndToolBarOnMac(True)
 
         self.model = FileTreeModel(self.session, self)
+        self._coalescer = ResetCoalescer(self)  # one reset per event-loop turn, whoever asks
+        self.model.set_coalescer(self._coalescer)
+        self.model.set_deferred(True)  # content types are set by the worker, not in the click slot
         self.proxy = ItemFilterProxy(self)
         self.proxy.setSourceModel(self.model)
         self.folder_model = FolderTableModel(self.session, self)
@@ -461,6 +470,7 @@ class MainWindow(QMainWindow):
         self.worker.apply_finished.connect(self._on_apply_finished)
         self.worker.auto_cleanup_finished.connect(self._on_auto_cleanup_finished)
         self.worker.undo_finished.connect(self._on_undo_finished)
+        self.worker.edit_finished.connect(self._on_edit_finished)
         self.worker.finished.connect(self._on_finished)
         self.worker.failed.connect(self._on_failed)
         self._thread.start()
@@ -488,6 +498,8 @@ class MainWindow(QMainWindow):
         self.tree.expanded.connect(lambda idx: self._track_expansion(idx, True))
         self.tree.collapsed.connect(lambda idx: self._track_expansion(idx, False))
         self.model.edited.connect(self._on_files_edited)
+        self.model.content_type_requested.connect(self._request_content_type)
+        self.model.edit_rejected.connect(self._notify_edit_running)
         self.folder_model.edited.connect(self._on_folders_edited)
         self.dock.visibilityChanged.connect(lambda _v: self._refresh_details())
         self.splitter.splitterMoved.connect(lambda *_: self._sync_sidebar_action())
@@ -699,8 +711,78 @@ class MainWindow(QMainWindow):
         self._refresh_details()
 
     def _on_files_edited(self) -> None:
-        self.folder_model.reset()
+        self._reset_folders(coalesce=True)
         self._on_model_changed()
+
+    def _reset_folders(self, *, coalesce: bool = False) -> None:
+        """Rebuild the folders list only when it is on screen; otherwise when it is shown."""
+        if self._view != VIEW_FOLDERS:
+            self._folders_dirty = True
+        elif coalesce:
+            self._folders_dirty = False
+            self._coalescer.request(self.folder_model, self.folder_model.reset)
+        else:
+            self._folders_dirty = False
+            self.folder_model.reset()
+
+    # -- background edits (content type, reset names, remove) --------------------------------
+    def _begin_edit_task(self, message: str) -> None:
+        """Light busy state: no dialog, the rows stay visible but refuse new edits."""
+        self._set_busy(True)
+        self.model.set_pending(True)
+        self.cancel_button.setVisible(False)
+        self.progress_bar.setRange(0, 0)
+        self.progress_label.setText(message)
+        self.statusBar().clearMessage()
+
+    def _request_content_type(self, ids: list[str], key: str | None) -> None:
+        if self._busy:
+            self._notify_edit_running()
+            return
+        self._begin_edit_task("Applying the content type…")
+        self.worker.set_content_type(ids, key)
+
+    def _notify_edit_running(self) -> None:
+        self.statusBar().showMessage("Please wait: the previous change is still being applied…", 4000)
+
+    @Slot(object)
+    def _on_edit_finished(self, result: EditResult) -> None:
+        current = self._current_item() if self._view == VIEW_FILES else None
+        keep = ([i.id for i in self.selected_items()], current.id if current is not None else None)
+        self._set_busy(False)
+        self.model.set_pending(False)
+        structure = self.model.apply_edit_result(result.ids, result.rows)
+        self._reset_folders(coalesce=True)
+        if structure:
+            self._keep_selection = keep
+            self._coalescer.request(self, self._finish_edit_view)  # after the model reset
+        else:
+            self._on_model_changed()
+
+    def _finish_edit_view(self) -> None:
+        keep, self._keep_selection = self._keep_selection, None
+        if keep is not None and self._view == VIEW_FILES:
+            self._restore_selection(*keep)
+        self._on_model_changed()
+
+    def _restore_selection(self, ids: list[str], current: str | None) -> None:
+        """Select again the rows that survived a rebuild of the tree."""
+        selection = QItemSelection()
+        last = self.model.columnCount() - 1
+        for item_id in ids:
+            source = self.model.index_of_id(item_id)
+            if not source.isValid():
+                continue
+            first = self.proxy.mapFromSource(source)
+            if first.isValid():
+                selection.select(first, first.siblingAtColumn(last))
+        model = self.tree.selectionModel()
+        model.select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect
+                     | QItemSelectionModel.SelectionFlag.Rows)
+        if current is not None:
+            index = self.proxy.mapFromSource(self.model.index_of_id(current))
+            if index.isValid():
+                model.setCurrentIndex(index, QItemSelectionModel.SelectionFlag.NoUpdate)
 
     def _on_folders_edited(self) -> None:
         self.model.refresh_all()
@@ -726,6 +808,8 @@ class MainWindow(QMainWindow):
             return
         self._view = view
         self._state["view"] = view
+        if view == VIEW_FOLDERS and self._folders_dirty:
+            self._reset_folders()
         self._sync_view_widgets()
         self._on_selection_changed()
 
@@ -1061,8 +1145,9 @@ class MainWindow(QMainWindow):
     def _on_finished(self, cancelled: bool) -> None:
         self._executing = False
         self._set_busy(False)
+        self.model.set_pending(False)
         self.model.reset()
-        self.folder_model.reset()
+        self._reset_folders()
         self._on_model_changed()
         if self._history_dialog is not None:
             self._history_dialog.refresh()
@@ -1145,16 +1230,17 @@ class MainWindow(QMainWindow):
     def reset_names(self) -> None:
         if self._busy:
             return
-        model = self.model if self._view == VIEW_FILES else self.folder_model
-        for item in self.selected_items():
-            if item.user_name is not None:
-                model.set_user_name(item, None)
+        ids = [i.id for i in self.selected_items() if i.user_name is not None]
+        if ids:
+            self._begin_edit_task("Resetting names…")
+            self.worker.reset_names(ids)
 
     def remove_selected(self) -> None:
         items = self.selected_items()
         if self._busy or not items or self._view != VIEW_FILES or self.tree.is_editing():
             return
-        self.model.remove_items(items)
+        self._begin_edit_task("Removing…")
+        self.worker.remove([i.id for i in self.model.subtree_items(items)])
 
     def _copy(self, field: int) -> None:
         rows = self._selected_rows()
@@ -1339,9 +1425,15 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
-def run_gui(argv: list[str]) -> int:
-    """Create the QApplication, show the main window and run the event loop."""
-    setup_logging()
+def run_gui(argv: list[str], *, diagnostics: bool | None = None) -> int:
+    """Create the QApplication, show the main window and run the event loop.
+
+    ``diagnostics`` (default: on, except under pytest) installs the UI-freeze watchdog and the
+    exception hook; ``CLEANNAME_DEBUG=1`` turns on the DEBUG timings of the log.
+    """
+    setup_logging(logging.DEBUG if os.environ.get("CLEANNAME_DEBUG") else logging.INFO)
+    if diagnostics is None:
+        diagnostics = "PYTEST_CURRENT_TEST" not in os.environ
     app = QApplication.instance() or QApplication(["cleanname", *argv])
     app.setApplicationName("CleanName")
     app.setApplicationDisplayName("CleanName")
@@ -1352,9 +1444,16 @@ def run_gui(argv: list[str]) -> int:
     window = MainWindow(settings)
     window.show()
     QTimer.singleShot(300, window.run_startup_verify)  # once the window is up
+    watchdog = None
+    if diagnostics:
+        install_excepthook()
+        watchdog = UiWatchdog(app)
+        watchdog.start()
     try:
         return int(app.exec())
     finally:
+        if watchdog is not None:
+            watchdog.stop()
         window.close()
         window.shutdown()
 

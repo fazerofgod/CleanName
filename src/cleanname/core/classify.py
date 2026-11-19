@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 from pathlib import Path
 
@@ -123,22 +124,32 @@ def detect_extra(path: Path, release: ReleaseInfo | None, settings: Settings) ->
     return None
 
 
-def classify_item(item: MediaItem, settings: Settings, parser: ReleaseParser | None = None) -> None:
-    """Fill role, sidecar, release, media type, extra, confidence, warnings and status."""
-    parser = parser or get_parser(settings.parsing.second_opinion)
+def classify_item(item: MediaItem, settings: Settings, parser: ReleaseParser | None = None, *,
+                  reuse_release: bool = False) -> None:
+    """Fill role, sidecar, release, media type, extra, confidence, warnings and status.
+
+    ``reuse_release``: the item keeps the release it was already parsed into (its file name did not
+    change), so the parser is not called again.
+    """
     path = item.source
     item.role = file_role(path, item.is_dir, settings)
     stem, _ext = split_extension(path.name, item.is_dir, known_extensions(settings))
+    previous = item.release if reuse_release else None
     item.release = None
     item.extra = None
     item.warnings = []
     release: ReleaseInfo | None = None
 
+    def parse(text: str, **kwargs) -> ReleaseInfo:
+        if previous is not None:
+            return copy.deepcopy(previous)
+        return (parser or get_parser(settings.parsing.second_opinion)).parse(text, **kwargs)
+
     if item.role is FileRole.SUBTITLE:
         base, item.sidecar = split_sidecar_suffix(stem)
-        release = parser.parse(base)
+        release = parse(base)
     elif item.role in (FileRole.VIDEO, FileRole.FOLDER):
-        release = parser.parse(stem, is_dir=item.is_dir)
+        release = parse(stem, is_dir=item.is_dir)
     item.release = release
 
     if release is None:  # metadata, images, unknown files: nothing to parse

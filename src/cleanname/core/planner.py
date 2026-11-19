@@ -44,35 +44,92 @@ def _key(path: Path) -> str:
     return _nfc(str(path)).casefold()
 
 
+class _Probe:
+    """Memoised read-only filesystem probes, valid for one planning / validation pass.
+
+    Nothing is written during a pass, so an answer stays true for its whole duration; on a network
+    volume this turns thousands of repeated stat calls into one per distinct path.
+    """
+
+    def __init__(self) -> None:
+        self._isdir: dict[Path, bool] = {}
+        self._lexists: dict[Path, bool] = {}
+        self._access: dict[Path, bool] = {}
+        self._real: dict[Path, str] = {}
+
+    def isdir(self, path: Path) -> bool:
+        hit = self._isdir.get(path)
+        if hit is None:
+            hit = self._isdir[path] = os.path.isdir(path)
+        return hit
+
+    def lexists(self, path: Path) -> bool:
+        hit = self._lexists.get(path)
+        if hit is None:
+            hit = self._lexists[path] = os.path.lexists(path)
+        return hit
+
+    def writable(self, path: Path) -> bool:
+        hit = self._access.get(path)
+        if hit is None:
+            hit = self._access[path] = os.access(path, os.W_OK)
+        return hit
+
+    def realpath(self, path: Path) -> str:
+        """``os.path.realpath`` with the parent folder resolved once (leaf links still followed)."""
+        hit = self._real.get(path)
+        if hit is not None:
+            return hit
+        parent = path.parent
+        name = path.name
+        if parent == path or name in ("", ".", ".."):
+            result = os.path.realpath(path)
+        else:
+            candidate = os.path.join(self.realpath(parent), name)
+            if self.lexists(path) and os.path.islink(candidate):
+                result = os.path.realpath(path)  # the leaf is a link: let the OS resolve it
+            else:
+                result = candidate
+        self._real[path] = result
+        return result
+
+    def nearest_existing(self, path: Path) -> Path:
+        """Closest ancestor of ``path`` (itself included) that is an existing directory."""
+        current = path
+        while not self.isdir(current):
+            if current.parent == current:
+                break
+            current = current.parent
+        return current
+
+    def missing_dirs(self, target_parent: Path) -> list[Path]:
+        """Directories to create for ``target_parent``, shallowest first."""
+        missing: list[Path] = []
+        current = target_parent
+        while not self.isdir(current) and current.parent != current:
+            missing.append(current)
+            current = current.parent
+        missing.reverse()
+        return missing
+
+
 def _nearest_existing(path: Path) -> Path:
-    """Closest ancestor of ``path`` (itself included) that is an existing directory."""
-    current = path
-    while not os.path.isdir(current):
-        if current.parent == current:
-            break
-        current = current.parent
-    return current
+    return _Probe().nearest_existing(path)
 
 
 def _missing_dirs(target_parent: Path) -> list[Path]:
-    """Directories to create for ``target_parent``, shallowest first."""
-    missing: list[Path] = []
-    current = target_parent
-    while not os.path.isdir(current) and current.parent != current:
-        missing.append(current)
-        current = current.parent
-    missing.reverse()
-    return missing
+    return _Probe().missing_dirs(target_parent)
 
 
 def _op_type(source: Path, target: Path) -> OpType:
     return OpType.RENAME if source.parent == target.parent else OpType.MOVE
 
 
-def _refresh_dirs(plan: OperationPlan) -> None:
+def _refresh_dirs(plan: OperationPlan, probe: _Probe | None = None) -> None:
+    probe = probe or _Probe()
     union: set[Path] = set()
     for op in plan.operations:
-        op.dirs_to_create = _missing_dirs(op.target.parent)
+        op.dirs_to_create = probe.missing_dirs(op.target.parent)
         union.update(op.dirs_to_create)
     plan.dirs_to_create = sorted(union, key=lambda p: (len(p.parts), str(p)))
 
@@ -126,29 +183,46 @@ def _make_op(item: MediaItem, target: Path, reason: str, selected: bool,
     )
 
 
-def _forward(pairs: list[tuple[Path, Path]], path: Path) -> Path:
-    """Final location of ``path`` once the folder operations ``pairs`` (current, final) are done."""
-    best: tuple[Path, Path] | None = None
-    for current, final in pairs:
-        if path == current or path.is_relative_to(current):
-            if best is None or len(current.parts) > len(best[0].parts):
-                best = (current, final)
-    return path if best is None else best[1] / path.relative_to(best[0])
+class _Forward:
+    """Final location of a path once the folder operations (current, final) are done.
+
+    The deepest folder operation containing the path wins (the first one added on a tie); the
+    lookup walks the ancestors of the path instead of scanning every operation.
+    """
+
+    def __init__(self) -> None:
+        self._final: dict[Path, Path] = {}
+
+    def add(self, current: Path, final: Path) -> None:
+        self._final.setdefault(current, final)
+
+    def __call__(self, path: Path) -> Path:
+        if not self._final:
+            return path
+        current = path
+        while True:
+            final = self._final.get(current)
+            if final is not None:
+                return final / path.relative_to(current)
+            if current.parent == current:
+                return path
+            current = current.parent
 
 
 def _plex_cleanup_dirs(plan: OperationPlan, dir_ops: list[Operation]) -> list[Path]:
     """Folders emptied by the plan (final paths, deepest first), to be removed when empty."""
     selected = plan.selected_ops()
     dir_sources = {op.source for op in dir_ops}
+    is_dir_op = {id(op) for op in dir_ops}.__contains__  # identity: operations carry unique ids
     moved_files = {op.source for op in selected
-                   if op not in dir_ops and op.target.parent != op.source.parent}
-    moved_dirs = {op.source for op in selected if op in dir_ops and op.target.parent != op.source.parent}
+                   if not is_dir_op(id(op)) and op.target.parent != op.source.parent}
+    moved_dirs = {op.source for op in selected if is_dir_op(id(op)) and op.target.parent != op.source.parent}
     entered: set[Path] = set()  # folders (current tree) that receive something
     for op in selected:
         entered.update([op.target.parent, *op.target.parent.parents])
-    pairs: list[tuple[Path, Path]] = []
+    forward = _Forward()
     for op in sorted((o for o in dir_ops if o.selected), key=lambda o: len(o.source.parts)):
-        pairs.append((op.source, _forward(pairs, op.target.parent) / op.target.name))
+        forward.add(op.source, forward(op.target.parent) / op.target.name)
 
     memo: dict[Path, bool] = {}
 
@@ -165,7 +239,11 @@ def _plex_cleanup_dirs(plan: OperationPlan, dir_ops: list[Operation]) -> list[Pa
                 if not result:
                     break
                 path = Path(entry.path)
-                if entry.is_dir(follow_symlinks=False):
+                try:
+                    entry_is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    entry_is_dir = False
+                if entry_is_dir:
                     result = path in moved_dirs or emptied(path)
                 else:
                     result = path in moved_files
@@ -174,11 +252,11 @@ def _plex_cleanup_dirs(plan: OperationPlan, dir_ops: list[Operation]) -> list[Pa
 
     found: set[Path] = set()
     for op in selected:
-        if op not in dir_ops and op.source in moved_files and op.scope_root is not None:
+        if not is_dir_op(id(op)) and op.source in moved_files and op.scope_root is not None:
             folder = op.source.parent
             while (folder != op.scope_root and folder.is_relative_to(op.scope_root)
                    and folder not in dir_sources and emptied(folder)):
-                found.add(_forward(pairs, folder))
+                found.add(forward(folder))
                 folder = folder.parent
     return sorted(found, key=lambda p: (-len(p.parts), str(p)))
 
@@ -191,12 +269,13 @@ def _build_plex_plan(items: list[MediaItem], settings: Settings) -> OperationPla
     file_ops: list[Operation] = []
     dir_ops: list[Operation] = []
     linked = [i for i in items if i.parent_id in by_id and i.role in _SIDECAR_ROLES]
-    for item in [i for i in items if i not in linked] + linked:
+    linked_ids = {i.id for i in linked}
+    for item in [i for i in items if i.id not in linked_ids] + linked:
         target = item.target_path
         if target is None or _nfc(str(target)) == _nfc(str(item.source)):
             continue
         kind = "folder" if item.is_dir else item.media_type.value
-        parent_op = op_of.get(item.parent_id or "") if item in linked else None
+        parent_op = op_of.get(item.parent_id or "") if item.id in linked_ids else None
         op = _make_op(item, target, f"Plex: {kind}", item.included,
                       depends_on=parent_op.id if parent_op else None)
         op.scope_root = item.scope_root or item.source.parent
@@ -209,9 +288,10 @@ def _build_plex_plan(items: list[MediaItem], settings: Settings) -> OperationPla
             parent_op.associated_op_ids.append(op.id)
     dir_ops.sort(key=lambda op: -len(op.source.parts))
     plan.operations = file_ops + dir_ops
-    _refresh_dirs(plan)
+    probe = _Probe()
+    _refresh_dirs(plan, probe)
     plan.cleanup_dirs = _plex_cleanup_dirs(plan, dir_ops)
-    revalidate(plan, settings)
+    revalidate(plan, settings, probe=probe)
     return plan
 
 
@@ -247,8 +327,9 @@ def build_plan(items: list[MediaItem], mode: Mode, settings: Settings) -> Operat
                     parent_op.associated_op_ids.append(sop.id)
     dir_ops.sort(key=lambda op: -len(op.source.parts))
     plan.operations = file_ops + dir_ops
-    _refresh_dirs(plan)
-    revalidate(plan, settings)
+    probe = _Probe()
+    _refresh_dirs(plan, probe)
+    revalidate(plan, settings, probe=probe)
     return plan
 
 
@@ -302,33 +383,31 @@ def _under(path: str, root: str) -> bool:
     return Path(path).is_relative_to(Path(root))
 
 
-def _writable(path: Path) -> bool:
-    return os.access(path, os.W_OK)
-
-
 def _roots_real(roots: LibraryRoots) -> list[str]:
     return [os.path.realpath(r) for r in (roots.movies, roots.tv) if r]
 
 
-def _revalidate_delete(op: Operation, plan: OperationPlan) -> None:
+def _revalidate_delete(op: Operation, plan: OperationPlan, probe: _Probe) -> None:
     """Checks of a permanent DELETE: existing regular file, writable folder, inside its scope."""
     op.conflicts = [c for c in op.conflicts if c.kind is ConflictKind.CHANGED_SINCE_PLAN]
     source = op.source
-    if not os.path.lexists(source):
+    if not probe.lexists(source):
         op.conflicts.append(Conflict(ConflictKind.SOURCE_MISSING, f"source no longer exists: {source}"))
     elif os.path.islink(source) or not os.path.isfile(source):
         op.errors = [e for e in op.errors if e != "not a regular file"] + ["not a regular file"]
-    if not _writable(source.parent):
+    if not probe.writable(source.parent):
         op.conflicts.append(Conflict(ConflictKind.PERMISSION, "no write permission on the folder"))
     if op.scope_root is not None and not _under(
-            os.path.realpath(source), os.path.realpath(op.scope_root)):
+            probe.realpath(source), probe.realpath(op.scope_root)):
         op.conflicts.append(Conflict(ConflictKind.OUTSIDE_ROOT, "path is outside the cleaned folder"))
     if op.state in (OpState.PENDING, OpState.VALID, OpState.BLOCKED):
         op.state = OpState.BLOCKED if op.is_blocked else OpState.VALID
 
 
-def revalidate(plan: OperationPlan, settings: Settings, *, roots: LibraryRoots | None = None) -> None:
+def revalidate(plan: OperationPlan, settings: Settings, *, roots: LibraryRoots | None = None,
+               probe: _Probe | None = None) -> None:
     """Recompute the conflicts of every operation (read-only filesystem checks)."""
+    probe = probe or _Probe()
     roots = roots or settings.roots
     real_roots = _roots_real(roots)
     ops = plan.operations
@@ -341,17 +420,17 @@ def revalidate(plan: OperationPlan, settings: Settings, *, roots: LibraryRoots |
 
     for op in ops:
         if op.op_type is OpType.DELETE:
-            _revalidate_delete(op, plan)
+            _revalidate_delete(op, plan, probe)
             continue
         # CHANGED_SINCE_PLAN is decided outside the planner (undo plans): keep it
         op.conflicts = [c for c in op.conflicts if c.kind is ConflictKind.CHANGED_SINCE_PLAN]
         op.warnings = [w for w in op.warnings if w != CASE_ONLY_WARNING]
         source, target = op.source, op.target
 
-        if not os.path.lexists(source):
+        if not probe.lexists(source):
             op.conflicts.append(Conflict(ConflictKind.SOURCE_MISSING, f"source no longer exists: {source}"))
 
-        if os.path.lexists(target):
+        if probe.lexists(target):
             if _is_case_only(source, target):
                 op.warnings.append(CASE_ONLY_WARNING)
             else:
@@ -369,22 +448,22 @@ def revalidate(plan: OperationPlan, settings: Settings, *, roots: LibraryRoots |
                     ConflictKind.DUPLICATE_TARGET, f"same target as another operation: {target}",
                     other_op_id=other.id))
 
-        if not _writable(source.parent) or not _writable(_nearest_existing(target.parent)):
+        if not probe.writable(source.parent) or not probe.writable(probe.nearest_existing(target.parent)):
             op.conflicts.append(Conflict(ConflictKind.PERMISSION, "no write permission on source or target folder"))
 
         if plan.mode is Mode.PLEX:
             if op.scope_root is not None and not _under(
-                    os.path.realpath(target), os.path.realpath(op.scope_root)):
+                    probe.realpath(target), probe.realpath(op.scope_root)):
                 op.conflicts.append(Conflict(
                     ConflictKind.OUTSIDE_ROOT, "target is outside the analysed folder"))
         elif plan.mode is Mode.CLEANUP:
             if op.scope_root is not None:
-                scope = os.path.realpath(op.scope_root)
-                if not (_under(os.path.realpath(source), scope) and _under(os.path.realpath(target), scope)):
+                scope = probe.realpath(op.scope_root)
+                if not (_under(probe.realpath(source), scope) and _under(probe.realpath(target), scope)):
                     op.conflicts.append(Conflict(
                         ConflictKind.OUTSIDE_ROOT, "path is outside the cleaned folder"))
         elif plan.mode is Mode.ORGANIZE:
-            anchor = os.path.realpath(_nearest_existing(target.parent))
+            anchor = probe.realpath(probe.nearest_existing(target.parent))
             if not any(_under(anchor, r) for r in real_roots):
                 op.conflicts.append(Conflict(
                     ConflictKind.OUTSIDE_ROOT, "target is outside the configured library roots"))

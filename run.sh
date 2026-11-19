@@ -64,4 +64,5 @@ if [ "$RUN_TESTS" -eq 1 ]; then
   exec "$VENV/bin/pytest" -q
 fi
 
+export PYTHONFAULTHANDLER=1  # native crashes leave a Python stack on stderr
 exec "$VENV/bin/python" -m cleanname ${ARGS[@]+"${ARGS[@]}"}

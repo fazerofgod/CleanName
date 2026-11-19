@@ -128,8 +128,11 @@ class _Group:
 
 
 class _Run:
-    def __init__(self, items: list[MediaItem], settings: Settings, parser: ReleaseParser) -> None:
+    def __init__(self, items: list[MediaItem], settings: Settings, parser: ReleaseParser, *,
+                 siblings_cache: dict[tuple[Path, Path | None], list[str]] | None = None,
+                 reuse_release: bool = False) -> None:
         self.items = items
+        self.reuse_release = reuse_release
         self.settings = settings
         self.parser = parser
         self.by_id = {i.id: i for i in items}
@@ -139,13 +142,18 @@ class _Run:
         for v in self.videos:
             self.by_parent.setdefault(v.source.parent, []).append(v)
         self._parse: dict[Path, ReleaseInfo] = {}
-        self._siblings: dict[tuple[Path, Path | None], list[str]] = {}
+        self._siblings: dict[tuple[Path, Path | None], list[str]] = (
+            siblings_cache if siblings_cache is not None else {})
         self.exts = known_extensions(settings)
 
     # -- small helpers ---------------------------------------------------------------------
     def parse_dir(self, path: Path) -> ReleaseInfo:
         if path not in self._parse:
-            self._parse[path] = self.parser.parse(path.name, is_dir=True)
+            known = self.dirs.get(path)
+            if self.reuse_release and known is not None and known.release is not None:
+                self._parse[path] = known.release  # already parsed from this very name
+            else:
+                self._parse[path] = self.parser.parse(path.name, is_dir=True)
         return self._parse[path]
 
     def siblings(self, parent: Path, exclude: Path | None) -> list[str]:
@@ -681,8 +689,14 @@ def analyze_plex(
     cancel: threading.Event | None = None,
     progress: Callable[[int, int], None] | None = None,
     on_item: Callable[[MediaItem], None] | None = None,
+    reuse_release: bool = False,
+    siblings_cache: dict[tuple[Path, Path | None], list[str]] | None = None,
 ) -> bool:
-    """Classify, group and propose in-place Plex targets; False when cancelled."""
+    """Classify, group and propose in-place Plex targets; False when cancelled.
+
+    ``reuse_release``: items keep their parsed release (only the content override changed), so the
+    parser is not called. ``siblings_cache``: folder listings shared between calls.
+    """
     total = len(items)
     for item in items:
         if _cancelled(cancel):
@@ -695,7 +709,7 @@ def analyze_plex(
         item.proposed_name = None
         item.errors = []
         item.group_id = None
-        classify_item(item, settings, parser)
+        classify_item(item, settings, parser, reuse_release=reuse_release)
         _apply_override(item)
         if on_item is not None:
             on_item(item)
@@ -712,7 +726,7 @@ def analyze_plex(
         elif item.role in _SIDECAR_ROLES and item.parent_id is None:
             _add(item.warnings, "not linked to a video: left in place")
 
-    run = _Run(items, settings, parser)
+    run = _Run(items, settings, parser, siblings_cache=siblings_cache, reuse_release=reuse_release)
     groups = _build_groups(run)
     done = 0
     for g in groups:
