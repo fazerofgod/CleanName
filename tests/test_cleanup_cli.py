@@ -119,6 +119,18 @@ def test_refused_root_exit_code(capsys: pytest.CaptureFixture[str]) -> None:
     assert "refused" in capsys.readouterr().out
 
 
+def test_volume_root_refused_by_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                    capsys: pytest.CaptureFixture[str]) -> None:
+    from cleanname.core import cleanup as cu
+    vol = tmp_path / "Films"
+    vol.mkdir()
+    (vol / "x.url").write_bytes(b"12345")
+    real = os.path.realpath(vol)
+    monkeypatch.setattr(cu, "_is_volume_root", lambda r: r == real)
+    assert main(["clean", str(vol)]) == 1
+    assert "refused" in capsys.readouterr().out and (vol / "x.url").exists()
+
+
 def test_restore_unknown_batch(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["restore", "deadbeef"]) == 2
     assert "unknown" in capsys.readouterr().err

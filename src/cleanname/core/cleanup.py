@@ -89,6 +89,10 @@ class CleanupReport:
     scanned: int = 0
     excluded: int = 0  # entries skipped by the scan exclusions (counted, not listed)
     cancelled: bool = False
+    #: the scan stopped at ``cleanup.max_entries``: nothing may be cleaned until the user confirms
+    partial: bool = False
+    partial_reason: str = ""
+    partial_confirmed: bool = False
     batch_id: str | None = None
     #: one line per requested root that was refused or expanded into sub-roots (key = the path asked)
     root_notes: dict[str, str] = field(default_factory=dict)
@@ -121,7 +125,8 @@ class CleanupReport:
     def to_dict(self) -> dict[str, object]:
         return {
             "roots": [str(r) for r in self.roots], "summary": self.summary(),
-            "batch_id": self.batch_id, "cancelled": self.cancelled, "warnings": self.warnings,
+            "batch_id": self.batch_id, "cancelled": self.cancelled, "partial": self.partial,
+            "warnings": self.warnings,
             "root_notes": dict(self.root_notes),
             "candidates": [c.to_dict() for c in self.candidates],
             "protected": [c.to_dict() for c in self.protected],
@@ -320,11 +325,38 @@ class RootResolution:
     note: str = ""
 
 
-def _hard_refused(real: str) -> bool:
-    """``/``, volume roots, the home folder and its ancestors: never cleaned, never descended."""
+#: system folders that are never cleaned (exact match; the first group also refuses everything below)
+_SYSTEM_TREES = ("/System", "/Library", "/Applications", "/usr", "/bin", "/sbin")
+_SYSTEM_EXACT = ("/etc", "/var", "/private", "/opt", "/Volumes", "/Users", "/tmp", "/dev", "/cores")
+
+
+def _system_refusal(real: str) -> str:
+    """Message when ``real`` is ``/``, /Users, a system folder, the home folder or one of its ancestors."""
     home = os.path.realpath(Path.home())
-    return (real == os.sep or _is_volume_root(real) or real == home
-            or (home + os.sep).startswith(real.rstrip(os.sep) + os.sep))
+    if real == os.sep:
+        return "refused: '/' is never cleaned (drop a sub-folder)"
+    if real == home or (home + os.sep).startswith(real.rstrip(os.sep) + os.sep):
+        return "refused: the home folder and its parents are never cleaned (drop a sub-folder)"
+    exact = {os.path.realpath(p) for p in (*_SYSTEM_TREES, *_SYSTEM_EXACT)}
+    trees = {os.path.realpath(p) for p in _SYSTEM_TREES}
+    if real in exact or any(_under(real, t) for t in trees):
+        return "refused: system folder (drop a sub-folder)"
+    return ""
+
+
+def _hard_refused(real: str) -> bool:
+    """Never cleaned, never descended, whatever the user confirms (``/``, system, home and parents)."""
+    return bool(_system_refusal(real))
+
+
+def whole_root_kind(raw: Path | str, settings: Settings) -> str:
+    """``"volume"`` for a volume root, ``"protected"`` for a protected folder, else ``""`` (read-only)."""
+    real = _real(Path(raw).expanduser())
+    if _hard_refused(real):
+        return ""
+    if _is_volume_root(real):
+        return "volume"
+    return "protected" if real in _never_removable(settings) else ""
 
 
 def _has_video(folder: Path, depth: int) -> bool:
@@ -375,13 +407,15 @@ def _release_subfolders(folder: Path, settings: Settings) -> list[Path]:
     return out
 
 
-def resolve_root(raw: Path | str, settings: Settings) -> RootResolution:
+def resolve_root(raw: Path | str, settings: Settings, *, allow_volume_root: bool = False) -> RootResolution:
     """Decide what a requested root stands for (read-only).
 
-    Refused: missing, symlink, not a folder, ``/``, volume roots, home and its ancestors. A
-    protected folder (Downloads, Desktop, Documents, library roots) is not cleaned itself: its
-    direct sub-folders that look like a release or hold videos are, each as its own root. Files
-    laid directly in a protected root are never candidates.
+    Always refused: missing, symlink, not a folder, ``/``, /Users, system folders, home and its
+    ancestors. Without ``allow_volume_root``, a volume root is refused too, and a protected folder
+    (Downloads, Desktop, Documents, library roots) is not cleaned itself: its direct sub-folders
+    that look like a release or hold videos are, each as its own root. With ``allow_volume_root``
+    (only the Clean Directory dialog, after an explicit confirmation) a folder the user designated
+    is accepted whole, a volume root or protected folder included; the root itself is never removed.
     """
     path = Path(raw).expanduser()
     if not path.is_absolute():
@@ -399,10 +433,22 @@ def resolve_root(raw: Path | str, settings: Settings) -> RootResolution:
         res.refusal = "refused: root is not a folder"
         return res
     real = _real(path)
-    if _hard_refused(real):
-        res.refusal = "refused: system, volume or home folder (drop a sub-folder)"
+    refusal = _system_refusal(real)
+    if refusal:
+        res.refusal = refusal
+        return res
+    if _is_volume_root(real):
+        if not allow_volume_root:
+            res.refusal = "refused: volume root (open Clean Directory and confirm to scan the whole volume)"
+            return res
+        res.roots = [path]
+        res.note = "whole volume — confirmed"
         return res
     if real in _never_removable(settings):
+        if allow_volume_root:
+            res.roots = [path]
+            res.note = "whole folder — confirmed"
+            return res
         res.container = True
         res.roots = _release_subfolders(path, settings)
         res.note = (f"protected folder: cleaning {len(res.roots)} release sub-folder(s); "
@@ -415,7 +461,8 @@ def resolve_root(raw: Path | str, settings: Settings) -> RootResolution:
 
 class _Detector:
     def __init__(self, settings: Settings, on_path: Callable[[Path], None] | None,
-                 cancel: threading.Event | None) -> None:
+                 cancel: threading.Event | None, allow_volume_root: bool = False) -> None:
+        self.allow_volume_root = allow_volume_root
         self.settings = settings
         self.cfg = settings.cleanup
         self.on_path = on_path
@@ -432,7 +479,18 @@ class _Detector:
     def _stopped(self) -> bool:
         if self.cancel is not None and self.cancel.is_set():
             self.report.cancelled = True
-        return self.report.cancelled
+        return self.report.cancelled or self.report.partial
+
+    def _over_limit(self) -> bool:
+        """Count one more entry; True (and a partial report) once ``cleanup.max_entries`` is exceeded."""
+        limit = self.cfg.max_entries
+        if limit > 0 and self.report.scanned > limit and not self.report.partial:
+            self.report.partial = True
+            msg = (f"safety limit reached: {limit} entries examined — scan stopped, the report is partial "
+                   "(narrow the folder or raise Max entries in Settings > Cleanup)")
+            self.report.partial_reason = msg
+            self.report.warnings.append(msg)
+        return self.report.partial
 
     def _entry(self, path: Path, *, size: int | None, is_dir: bool, verdict: Verdict | None = None,
                status: str | None = None, rule: str = "", message: str = "") -> CleanupCandidate:
@@ -471,7 +529,7 @@ class _Detector:
     # -- roots
     def check_root(self, raw: Path) -> list[Path]:
         """Cleaning roots for ``raw``: itself, its release sub-folders (protected root) or nothing."""
-        res = resolve_root(raw, self.settings)
+        res = resolve_root(raw, self.settings, allow_volume_root=self.allow_volume_root)
         key = str(res.requested)
         if res.refusal:
             self._error(res.requested, res.refusal, is_dir=True, rule="root-refused")
@@ -482,6 +540,8 @@ class _Detector:
             self.report.root_notes[key] = res.note
             if not res.roots:
                 self.report.warnings.append(f"{key}: {res.note}")
+        elif res.note:
+            self.report.root_notes[key] = res.note
         return list(res.roots)
 
     def run(self, roots: Iterable[Path | str]) -> CleanupReport:
@@ -551,6 +611,8 @@ class _Detector:
             ctx.in_sample, ctx.in_proof, ctx.in_screens, ctx.in_extras,
             frozenset(split_name(n)[0].casefold() for n, _ in videos), main)
         for name, st in files:
+            if self._stopped():
+                return
             self._file(folder / name, name, st, local)
         for name in dirs:
             if self._stopped():
@@ -565,6 +627,8 @@ class _Detector:
         if self.on_path is not None:
             self.on_path(path)
         self.report.scanned += 1
+        if self._over_limit():
+            return
         if not _under(real, self.root_real):
             self._error(path, "outside the cleaned root", is_dir=False, rule="confinement")
             return
@@ -588,6 +652,8 @@ class _Detector:
         if self.on_path is not None:
             self.on_path(path)
         self.report.scanned += 1
+        if self._over_limit():
+            return
         low = name.casefold()
         if low in rules.DISC_FOLDERS:
             self._add(self._entry(path, size=None, is_dir=True, status=PROTECTED, rule="disc-structure",
@@ -610,7 +676,8 @@ class _Detector:
                 cand.planned_action = REMOVE_IF_EMPTY
                 cand.message = "folder is never removed as a whole: only when empty after cleanup"
             self._add(cand)
-        if depth < self.settings.scan.max_depth:
+        limit = self.cfg.max_depth
+        if limit <= 0 or depth < limit:
             sub = FolderContext(
                 ctx.in_sample or (kind is not None and kind[0] == "sample"),
                 ctx.in_proof or (kind is not None and kind[0] == "proof"),
@@ -626,9 +693,13 @@ def _folder_set(names: Iterable[str]) -> frozenset[str]:
 def detect(
     roots: Iterable[Path | str], settings: Settings, *,
     on_path: Callable[[Path], None] | None = None, cancel: threading.Event | None = None,
+    allow_volume_root: bool = False,
 ) -> CleanupReport:
-    """Scan explicit ``roots`` (read-only) and classify every entry. Never writes to disk."""
-    return _Detector(settings, on_path, cancel).run(roots)
+    """Scan explicit ``roots`` (read-only) and classify every entry. Never writes to disk.
+
+    ``allow_volume_root`` is for the Clean Directory dialog only (see :func:`resolve_root`).
+    """
+    return _Detector(settings, on_path, cancel, allow_volume_root).run(roots)
 
 
 # -- selection and plan -------------------------------------------------------------------------
@@ -677,6 +748,8 @@ def build_cleanup_plan(
     action = action or settings.cleanup.action
     if action not in rules.ACTIONS:
         raise CleanupError(f"unknown cleanup action: {action!r}")
+    if report.partial and not report.partial_confirmed:
+        raise CleanupError("the report is partial (safety limit reached): confirm it before cleaning")
     now = datetime.now(timezone.utc)
     plan = OperationPlan(Mode.CLEANUP)
     batch_dirs: dict[Path, Path] = {}
@@ -815,15 +888,26 @@ def list_quarantine(root: Path | str, settings: Settings) -> QuarantineListing:
     return listing
 
 
-def quarantine_roots(roots: Iterable[Path | str], settings: Settings) -> list[Path]:
-    """Folders that may hold a quarantine: the roots, or the sub-folders of a protected root."""
+def quarantine_roots(roots: Iterable[Path | str], settings: Settings, *,
+                     allow_volume_root: bool = False) -> list[Path]:
+    """Folders that may hold a quarantine: the roots, or the sub-folders of a protected root.
+
+    With ``allow_volume_root`` (Empty Quarantine dialog) a volume root or a protected root
+    designated by the user counts itself, plus the sub-folders that already hold a quarantine.
+    """
     qname = settings.cleanup.quarantine_dir_name
     out: list[Path] = []
     for raw in roots:
-        res = resolve_root(raw, settings)
+        res = resolve_root(raw, settings, allow_volume_root=allow_volume_root)
         if res.refusal:
             continue
-        if res.container:
+        if allow_volume_root and not res.container and whole_root_kind(res.requested, settings) == "protected":
+            try:
+                subs = sorted(p for p in res.requested.iterdir() if not p.is_symlink() and (p / qname).is_dir())
+            except OSError:
+                subs = []
+            found = [res.requested, *subs]
+        elif res.container:
             try:
                 subs = sorted(p for p in res.requested.iterdir() if (p / qname).is_dir())
             except OSError:

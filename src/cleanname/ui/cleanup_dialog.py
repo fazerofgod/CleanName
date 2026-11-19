@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 from cleanname.core import cleanup_view as view
-from cleanname.core.cleanup import DELETE, QUARANTINE, CleanupCandidate, CleanupReport
+from cleanname.core.cleanup import DELETE, QUARANTINE, CleanupCandidate, CleanupReport, whole_root_kind
 from cleanname.core.history import HistoryStore
 from cleanname.core.session import Session
 from cleanname.ui import style
@@ -115,6 +115,7 @@ class CleanupDialog(QDialog):
         roots: list[Path] | None = None,
         confirm: Callable[[str, str], bool] | None = None,
         confirm_delete: Callable[[str], bool] | None = None,
+        confirm_scan: Callable[[str], bool] | None = None,
         save_path: Callable[[str], str] | None = None,
     ) -> None:
         super().__init__(parent)
@@ -122,6 +123,7 @@ class CleanupDialog(QDialog):
         self.history = history
         self._confirm = confirm or self._ask
         self._confirm_delete = confirm_delete or self._ask_delete
+        self._confirm_scan = confirm_scan or self._ask_scan
         self._save_path = save_path or self._ask_save_path
         self.state = "idle"
         self.report: CleanupReport | None = None
@@ -375,7 +377,7 @@ class CleanupDialog(QDialog):
                 item.setText(base)
                 continue
             item.setText(f"{base}\n    {note}")
-            if key not in report.expanded_roots:  # refused: nothing to clean here
+            if key not in report.expanded_roots and Path(key) not in report.roots:  # refused
                 item.setCheckState(Qt.CheckState.Unchecked)
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled)
 
@@ -418,6 +420,8 @@ class CleanupDialog(QDialog):
         if not roots:
             self.summary_label.setText("Select at least one folder to scan.")
             return
+        if not self._confirm_whole_roots(roots):
+            return
         self.report = None
         self._clear_tree()
         self.log.clear()
@@ -431,6 +435,24 @@ class CleanupDialog(QDialog):
         self.footer.setCurrentIndex(0)
         self._set_state("detecting")
         self.worker.detect(roots)
+
+    def _confirm_whole_roots(self, roots: list[Path]) -> bool:
+        """Ask before scanning a volume root or a protected folder in full; False when declined."""
+        settings = self.session.settings
+        for root in roots:
+            kind = whole_root_kind(root, settings)
+            if kind == "volume":
+                name = Path(root).resolve().name
+                text = (f"{root} is the root of volume {name}. Every sub-folder will be scanned "
+                        "(this can take a while on a network volume).")
+            elif kind == "protected":
+                text = (f"{root} is a protected folder. Every sub-folder will be scanned "
+                        "(this can take a while).")
+            else:
+                continue
+            if not self._confirm_scan(text):
+                return False
+        return True
 
     def _compact(self, path: str) -> str:
         for root in self.checked_roots():
@@ -473,6 +495,8 @@ class CleanupDialog(QDialog):
         self.refresh_summary()
         if report.cancelled:
             self.summary_label.setText("Cancelled · " + self.summary_label.text())
+        elif report.partial:
+            self.summary_label.setText("Partial report · " + report.partial_reason)
 
     def _on_failed(self, message: str) -> None:
         was = self.state
@@ -650,6 +674,11 @@ class CleanupDialog(QDialog):
             confirmed = self._confirm("Move to Quarantine", view.confirm_text(count, size, QUARANTINE))
         if not confirmed:
             return
+        if self.report.partial and not self.report.partial_confirmed:
+            if not self._confirm("Partial Report", self.report.partial_reason
+                                 + "\n\nClean the files found so far anyway?"):
+                return
+            self.report.partial_confirmed = True
         self._selection_done = self.selected_paths()
         selection = self.selected_candidates()
         self.phase_label.setText("Cleaning…")
@@ -738,6 +767,17 @@ class CleanupDialog(QDialog):
             self, title, text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
         return answer == QMessageBox.StandardButton.Yes
+
+    def _ask_scan(self, text: str) -> bool:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Scan Everything")
+        box.setText(text)
+        go = box.addButton("Scan Everything", QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        return box.clickedButton() is go
 
     def _ask_delete(self, text: str) -> bool:
         return TypedConfirmDialog.ask("Delete Permanently", text, self)

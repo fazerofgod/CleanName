@@ -211,10 +211,21 @@ class PreferencesDialog(QDialog):
         self.cleanup_action_combo = _combo(_CLEANUP_ACTIONS)
         self.cleanup_action_warning = QLabel("Permanent — cannot be undone")
         self.cleanup_action_warning.setStyleSheet("color: #d93025; font-weight: 600;")
+        self.cleanup_depth_spin = QSpinBox()
+        self.cleanup_depth_spin.setRange(0, 100)
+        self.cleanup_depth_spin.setSpecialValueText("0 (unlimited)")
+        self.cleanup_depth_spin.setToolTip("Scan depth: 0 = unlimited (independent of the main scan depth)")
+        self.cleanup_entries_spin = QSpinBox()
+        self.cleanup_entries_spin.setRange(0, 100_000_000)
+        self.cleanup_entries_spin.setSingleStep(10_000)
+        self.cleanup_entries_spin.setSpecialValueText("0 (no limit)")
+        self.cleanup_entries_spin.setToolTip("Safety cap: the scan stops with a partial report beyond this many entries")
         form.addRow("Mode", self.cleanup_mode_combo)
         form.addRow("", self.cleanup_mode_note)
         form.addRow("Action", self.cleanup_action_combo)
         form.addRow("", self.cleanup_action_warning)
+        form.addRow("Scan depth: 0 = unlimited", self.cleanup_depth_spin)
+        form.addRow("Max entries", self.cleanup_entries_spin)
         self.cleanup_table = QTableWidget(len(_rules.CATEGORIES), 5)
         self.cleanup_table.setHorizontalHeaderLabels(
             ["Category", "Level", "Description", "Enabled", "Auto"])
@@ -260,6 +271,8 @@ class PreferencesDialog(QDialog):
 
     def _load_cleanup(self, s: Settings) -> None:
         c = s.cleanup
+        self.cleanup_depth_spin.setValue(c.max_depth)
+        self.cleanup_entries_spin.setValue(c.max_entries)
         self.cleanup_mode_combo.setCurrentIndex(max(0, self.cleanup_mode_combo.findData(c.mode)))
         self.cleanup_action_combo.setCurrentIndex(max(0, self.cleanup_action_combo.findData(c.action)))
         for row, name in enumerate(self.cleanup_categories):
@@ -325,6 +338,8 @@ class PreferencesDialog(QDialog):
             s.parsing.second_opinion = self.second_check.isChecked()
         s.cleanup.mode = self.cleanup_mode_combo.currentData()
         s.cleanup.action = self.cleanup_action_combo.currentData()
+        s.cleanup.max_depth = self.cleanup_depth_spin.value()
+        s.cleanup.max_entries = self.cleanup_entries_spin.value()
         for row, name in enumerate(self.cleanup_categories):
             cat = getattr(s.cleanup.categories, name)
             cat.enabled = self.cleanup_table.item(row, _COL_ENABLED).checkState() == Qt.CheckState.Checked

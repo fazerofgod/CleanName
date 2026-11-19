@@ -371,9 +371,115 @@ def test_quarantine_and_partial_dirs_ignored(root: Path, settings: Settings) -> 
 
 
 def test_depth_limit(root: Path, settings: Settings) -> None:
-    settings.scan.max_depth = 3
+    settings.cleanup.max_depth = 3
+    settings.scan.max_depth = 20  # independent of the main scan depth
     make(root, {"a/b/ok.url": 5, "a/b/c/deep.url": 5})
     assert [c.name for c in detect([root], settings).candidates] == ["ok.url"]
+
+
+def test_depth_unlimited_by_default(root: Path, settings: Settings) -> None:
+    assert settings.cleanup.max_depth == 0 and settings.cleanup.max_entries == 200_000
+    settings.scan.max_depth = 1
+    make(root, {"a/b/c/d/e/f/g/h/deep.url": 5})  # 8 levels below the root
+    rep = detect([root], settings)
+    assert [c.name for c in rep.candidates] == ["deep.url"] and not rep.partial
+
+
+def test_max_entries_gives_partial_report(root: Path, settings: Settings) -> None:
+    settings.cleanup.max_entries = 5
+    make(root, {f"R/f{i}.url": 5 for i in range(20)})
+    rep = detect([root], settings)
+    assert rep.partial and "safety limit" in rep.partial_reason and rep.to_dict()["partial"]
+    assert len(rep.candidates) < 20
+    with pytest.raises(CleanupError, match="partial"):
+        build_cleanup_plan(rep, None, settings)
+    rep.partial_confirmed = True
+    assert build_cleanup_plan(rep, None, settings).operations
+    settings.cleanup.max_entries = 0  # no cap
+    assert not detect([root], settings).partial
+
+
+@pytest.fixture
+def fake_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A tmp folder standing for ``/Volumes/X`` (the real /Volumes is never touched)."""
+    vol = tmp_path / "Films"
+    vol.mkdir()
+    real = os.path.realpath(vol)
+    monkeypatch.setattr(cu, "_is_volume_root", lambda r: r == real)
+    return vol
+
+
+def test_volume_root_refused_then_accepted(fake_volume: Path, settings: Settings) -> None:
+    make(fake_volume, {"top.url": 5, "A/B/C/D/deep.url": 5, "A/Movie.mkv": 500_000})
+    res = cu.resolve_root(fake_volume, settings)
+    assert res.refusal and "volume root" in res.refusal and not res.roots
+    rep = detect([fake_volume], settings)
+    assert not rep.roots and rep.errors[0].rule == "root-refused"
+    ok = cu.resolve_root(fake_volume, settings, allow_volume_root=True)
+    assert not ok.refusal and ok.roots == [fake_volume] and ok.note == "whole volume — confirmed"
+    rep = detect([fake_volume], settings, allow_volume_root=True)
+    assert rep.roots == [fake_volume] and rep.root_notes[str(fake_volume)] == "whole volume — confirmed"
+    assert {c.name for c in rep.candidates} == {"top.url", "deep.url"}  # root files too
+    assert any(c.name == "Movie.mkv" for c in rep.protected)  # file protections stay
+
+
+def test_volume_root_quarantine_restore_and_root_kept(fake_volume: Path, settings: Settings,
+                                                     tmp_path: Path) -> None:
+    make(fake_volume, {"top.url": 5, "A/Sample/s.mkv": 100, "A/Sample/p.png": 4, "A/Movie.mkv": 500_000})
+    before = snap(fake_volume)
+    store = HistoryStore(tmp_path / "h")
+    rep = detect([fake_volume], settings, allow_volume_root=True)
+    execute_cleanup(rep, None, settings, store)
+    assert not (fake_volume / "top.url").exists() and (fake_volume / ".cleanname-quarantine").is_dir()
+    assert fake_volume.is_dir() and (fake_volume / "A/Movie.mkv").exists()
+    assert cu.quarantine_roots([fake_volume], settings) == []
+    assert cu.quarantine_roots([fake_volume], settings, allow_volume_root=True) == [fake_volume]
+    assert len(list_quarantine(fake_volume, settings).files) >= 1
+    undo = store.build_undo_plan(rep.batch_id, settings)
+    execute(undo, settings, history=store, kind=KIND_UNDO, undo_of=rep.batch_id)
+    assert snap(fake_volume) == before
+
+
+def test_volume_root_never_removed_when_emptied(fake_volume: Path, settings: Settings, tmp_path: Path) -> None:
+    make(fake_volume, {"only.url": 5})
+    store = HistoryStore(tmp_path / "h")
+    settings.cleanup.action = "delete"
+    rep = detect([fake_volume], settings, allow_volume_root=True)
+    execute_cleanup(rep, None, settings, store)
+    assert fake_volume.is_dir() and not (fake_volume / "only.url").exists()
+    empty_quarantine(fake_volume, settings, store)
+    assert fake_volume.is_dir()
+
+
+def test_protected_root_whole_only_when_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    dl = make(tmp_path / "home" / "Downloads", {"loose.url": 5, "R/a.url": 5})
+    s = Settings()
+    assert cu.resolve_root(dl, s).container
+    res = cu.resolve_root(dl, s, allow_volume_root=True)
+    assert res.roots == [dl] and not res.container and not res.refusal
+    assert {c.name for c in detect([dl], s, allow_volume_root=True).candidates} == {"loose.url", "a.url"}
+    assert cu.whole_root_kind(dl, s) == "protected"
+
+
+def test_always_refused_even_when_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    s = Settings()
+    for bad in (Path("/"), Path("/Users"), Path("/System"), Path("/Library"), Path("/usr"), Path("/etc"),
+                Path("/Volumes"), home, home.parent, Path("/System/Library")):
+        for allow in (False, True):
+            res = cu.resolve_root(bad, s, allow_volume_root=allow)
+            assert res.refusal.startswith("refused") and not res.roots, (bad, allow)
+            assert cu.whole_root_kind(bad, s) == ""
+
+
+def test_auto_cleanup_refuses_volume_root(fake_volume: Path, settings: Settings, tmp_path: Path) -> None:
+    make(fake_volume, {"top.url": 5})
+    settings.cleanup.mode = "auto"
+    rep, result = run_auto_cleanup([fake_volume], settings, HistoryStore(tmp_path / "h"))
+    assert not rep.roots and result is None and (fake_volume / "top.url").exists()
 
 
 def test_restore_in_any_order_leaves_no_quarantine(root: Path, settings: Settings, tmp_path: Path) -> None:

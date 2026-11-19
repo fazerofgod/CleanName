@@ -147,13 +147,64 @@ def test_root_notes_refused_and_expanded(qtbot, tmp_path: Path, monkeypatch: pyt
     make(home / "Downloads", {"Film.2020.1080p-GRP/F.mkv": 500, "Film.2020.1080p-GRP/a.url": 5, "loose.url": 5})
     monkeypatch.setenv("HOME", str(home))
     s = Session(Settings())
-    d = open_dialog(qtbot, s, roots=[home / "Downloads", home, tmp_path / "missing"])
+    d = open_dialog(qtbot, s, roots=[home / "Downloads", home, tmp_path / "missing"],
+                    confirm_scan=lambda text: True)
     texts = [d.roots_list.item(i).text() for i in range(3)]
-    assert "protected folder" in texts[0] and "1 release sub-folder" in texts[0]
+    assert "whole folder — confirmed" in texts[0]  # a protected root designated by the user: scanned whole
     assert "refused" in texts[1] and "cannot read" in texts[2]
-    assert d.roots_list.item(1).checkState() == UNCHECKED
-    assert [c.name for c, _ in d._file_items] == ["a.url"]
+    assert d.roots_list.item(0).checkState() == CHECKED and d.roots_list.item(1).checkState() == UNCHECKED
+    assert sorted(c.name for c, _ in d._file_items) == ["a.url", "loose.url"]
     assert d.extra_group("errors") is not None
+
+
+def _fake_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    from cleanname.core import cleanup as cu
+    vol = make(tmp_path / "Films", {"top.url": 5, "A/B/C/D/E/F/G/deep.url": 5})
+    real = os.path.realpath(vol)
+    monkeypatch.setattr(cu, "_is_volume_root", lambda r: r == real)
+    return vol
+
+
+def test_volume_root_confirmation_cancel_then_continue(qtbot, tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    vol = _fake_volume(tmp_path, monkeypatch)
+    asked: list[str] = []
+    answers = iter([False, True])
+    d = CleanupDialog(Session(Settings()), HistoryStore(), roots=[vol],
+                      confirm_scan=lambda t: asked.append(t) or next(answers))
+    qtbot.addWidget(d)
+    d.start_detection()  # Cancel: nothing starts
+    assert d.state == "idle" and d.report is None and len(asked) == 1
+    assert asked[0].startswith(f"{vol} is the root of volume Films. Every sub-folder will be scanned")
+    d.start_detection()  # Scan Everything
+    qtbot.waitUntil(lambda: d.state == "ready", timeout=30000)
+    assert sorted(c.name for c, _ in d._file_items) == ["deep.url", "top.url"]
+    assert "whole volume — confirmed" in d.roots_list.item(0).text()
+    assert d.roots_list.item(0).checkState() == CHECKED
+
+
+def test_partial_report_needs_confirmation_to_clean(qtbot, tmp_path: Path) -> None:
+    root = make(tmp_path / "dl", {f"R/f{i}.url": 5 for i in range(30)})
+    s = Session(Settings())
+    s.settings.cleanup.max_entries = 10
+    s.input_paths = [root]
+    asked: list[str] = []
+    d = open_dialog(qtbot, s, confirm=lambda t, m: asked.append(t) or t != "Partial Report")
+    assert d.report.partial and d.summary_label.text().startswith("Partial report")
+    d.clean_button.click()
+    assert asked == ["Move to Quarantine", "Partial Report"] and d.state == "ready"
+    assert not d.report.partial_confirmed and (root / "R/f0.url").exists()
+
+
+def test_settings_cleanup_depth_and_entries(qtbot) -> None:
+    s = Settings()
+    dlg = PreferencesDialog(s, neurelease_available=False)
+    qtbot.addWidget(dlg)
+    assert dlg.cleanup_depth_spin.value() == 0 and dlg.cleanup_entries_spin.value() == 200_000
+    dlg.cleanup_depth_spin.setValue(4)
+    dlg.cleanup_entries_spin.setValue(5000)
+    out = dlg.result_settings()
+    assert out.cleanup.max_depth == 4 and out.cleanup.max_entries == 5000
 
 
 # -- cleaning ---------------------------------------------------------------------------------------

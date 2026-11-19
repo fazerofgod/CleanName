@@ -66,10 +66,22 @@ Sinon elle est protégée : « possible sample — not certified ».
 
 ## Détection : périmètre et sécurités
 
-* Racines EXPLICITES uniquement. Refusées : `/`, `/Volumes/X`, le dossier personnel `~` et ses
-  ancêtres, un lien symbolique, un fichier, un chemin illisible.
-* Racines PROTÉGÉES (`~/Downloads`, `~/Desktop`, `~/Documents`, racines de bibliothèque
-  configurées) : le nettoyage DESCEND dans leurs sous-dossiers directs qui ressemblent à une
+* Racines EXPLICITES uniquement. TOUJOURS refusées : `/`, `/Users`, `/Volumes`, `~` et ses
+  ancêtres, les dossiers système (`/System`, `/Library`, `/Applications`, `/usr`, `/bin`,
+  `/sbin`, `/etc`, `/var`, `/private`, `/opt`), un lien symbolique, un fichier, un chemin
+  illisible.
+* Politique « dossier désigné par l'utilisateur » : `resolve_root(path, settings,
+  allow_volume_root=True)`, passé UNIQUEMENT par le dialogue Clean Directory (et Empty
+  Quarantine pour vider les quarantaines de ces racines), accepte une racine de volume
+  (`/Volumes/X`) ou une racine protégée désignée explicitement, ENTIÈRE, après une feuille de
+  confirmation (« <chemin> is the root of volume <X>. Every sub-folder will be scanned… » ;
+  « Scan Everything » / « Cancel »). Tout le contenu est examiné, fichiers à la racine inclus,
+  et toutes les protections de fichiers restent actives ; la racine n'est jamais retirée. La
+  ligne d'explication indique « whole volume — confirmed ». L'auto-cleanup à Apply et la CLI
+  n'activent JAMAIS cette option : une racine de volume y reste refusée.
+* Sans l'option, une racine de volume est refusée et les racines PROTÉGÉES (`~/Downloads`,
+  `~/Desktop`, `~/Documents`, racines de bibliothèque configurées) sont traitées ainsi : le
+  nettoyage DESCEND dans leurs sous-dossiers directs qui ressemblent à une
   release (`looks_like_release`) ou qui contiennent des vidéos (jusqu'à `scan.max_depth`), et
   traite chacun comme une racine. Les fichiers posés directement dans la racine protégée ne sont
   JAMAIS candidats, et la racine elle-même n'est jamais retirée. Une ligne d'explication est
@@ -82,7 +94,12 @@ Sinon elle est protégée : « possible sample — not certified ».
 * Dossier contenant un marqueur de téléchargement partiel (`.part`, `.!qB`, `.crdownload`,
   `.partial`, `.aria2`) : dossier entier « busy — skipped ».
 * Fichier modifié depuis moins de `recent_seconds` (120 s) : ignoré avec avertissement.
-* Profondeur = `scan.max_depth`. Élément illisible : erreur rapportée, sans plantage.
+* Profondeur = `cleanup.max_depth` (0 = ILLIMITÉE, défaut), indépendante de `scan.max_depth`
+  (réglage « Scan depth: 0 = unlimited » dans Settings > Cleanup). Plafond de sécurité
+  `cleanup.max_entries` (200 000 par défaut, 0 = sans plafond) : au-delà, la détection s'arrête
+  avec un avertissement et un rapport PARTIEL (`report.partial`) ; aucun nettoyage n'est
+  possible dessus tant que l'utilisateur ne l'a pas confirmé (dialogue : « Partial Report »).
+  Liens symboliques jamais suivis, `.cleanname-quarantine` ignoré. Élément illisible : erreur rapportée, sans plantage.
 * La vidéo principale est cherchée dans le même dossier : une release multi-CD (`CD1/`,
   `CD2/`) laisse ses extraits non certifiés, donc protégés.
 

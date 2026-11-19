@@ -425,7 +425,8 @@ class CleanupWorker(QObject):
             self._buffer = CleanupActivity()
             self._last_flush = time.monotonic()
             self._emit_progress(0, 0, "Scanning", force=True)
-            report = self.session.cleanup_detect(roots, cancel=self._cancel, on_path=self._on_path)
+            report = self.session.cleanup_detect(roots, cancel=self._cancel, on_path=self._on_path,
+                                                 allow_volume_root=True)  # confirmed by the dialog
             self._flush()
             self.detected.emit(report)
         except Exception as exc:  # noqa: BLE001 - reported to the UI
@@ -454,7 +455,8 @@ class CleanupWorker(QObject):
     @Slot()
     def _run_list(self) -> None:
         try:
-            roots = quarantine_roots(self.session.cleanup_roots(), self.session.settings)
+            roots = quarantine_roots(self.session.cleanup_roots(), self.session.settings,
+                                     allow_volume_root=True)
             self.quarantine_listed.emit([list_quarantine(r, self.session.settings) for r in roots])
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The quarantine listing", exc)

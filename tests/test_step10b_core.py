@@ -151,6 +151,7 @@ def test_protected_root_without_release(home: Path) -> None:
 
 
 def test_hard_refusals_stay(home: Path, tmp_path: Path) -> None:
-    for bad in (Path("/"), Path("/Volumes/X"), home, home.parent):
-        rep = detect([bad], Settings())
-        assert not rep.roots and rep.errors[0].rule == "root-refused", bad
+    for bad in (Path("/"), Path("/Volumes/X"), Path("/System"), Path("/Users"), home, home.parent):
+        for allow in (False, True):
+            rep = detect([bad], Settings(), allow_volume_root=allow)
+            assert not rep.roots and rep.errors[0].rule == "root-refused", (bad, allow)

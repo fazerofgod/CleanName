@@ -664,10 +664,15 @@ class Session:
 
     def cleanup_detect(self, roots: Iterable[str | Path] | None = None, *,
                        cancel: threading.Event | None = None,
-                       on_path: Callable[[Path], None] | None = None) -> CleanupReport:
-        """Read-only detection of junk files in ``roots`` (default: list folders and bookmarks)."""
+                       on_path: Callable[[Path], None] | None = None,
+                       allow_volume_root: bool = False) -> CleanupReport:
+        """Read-only detection of junk files in ``roots`` (default: list folders and bookmarks).
+
+        ``allow_volume_root`` is passed by the Clean Directory dialog only, after its confirmation.
+        """
         chosen = list(roots) if roots is not None else self.cleanup_roots()
-        return cleanup_detect(chosen, self.settings, on_path=on_path, cancel=cancel)
+        return cleanup_detect(chosen, self.settings, on_path=on_path, cancel=cancel,
+                              allow_volume_root=allow_volume_root)
 
     def cleanup_execute(
         self, report: CleanupReport, selection: Iterable[CleanupCandidate | Path | str] | None,

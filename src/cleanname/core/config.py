@@ -154,7 +154,10 @@ class CleanupCategories:
 
 @dataclass(slots=True)
 class CleanupSettings:
-    """Junk-file cleanup. Scan depth reuses ``scan.max_depth``."""
+    """Junk-file cleanup. ``max_depth`` (0 = unlimited) is independent of ``scan.max_depth``."""
+
+    max_depth: int = 0  # 0 = unlimited
+    max_entries: int = 200_000  # safety cap on examined entries (0 = no cap); beyond: partial report
 
     mode: str = _rules.DEFAULT_MODE  # dry_run | confirm | auto
     action: str = _rules.DEFAULT_ACTION  # quarantine | delete
