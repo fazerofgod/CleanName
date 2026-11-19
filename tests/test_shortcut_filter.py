@@ -1,0 +1,191 @@
+"""Shortcut selection filters Files/Folders; adding a folder scans it (offscreen)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+from PySide6.QtGui import QDropEvent
+from PySide6.QtWidgets import QFileDialog
+
+from cleanname.core.config import Settings
+from cleanname.ui.main_window import MainWindow
+from cleanname.ui.shortcuts_panel import ShortcutsPanel
+from helpers import wait_worker
+
+
+@pytest.fixture
+def two(tmp_path: Path) -> tuple[Path, Path]:
+    a, b = tmp_path / "a", tmp_path / "b"
+    rel = a / "The.Matrix.1999.1080p.BluRay.x264-GROUP"
+    (rel / "Subs").mkdir(parents=True)
+    (rel / "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv").write_bytes(b"d")
+    (rel / "Subs" / "English.srt").write_bytes(b"s")
+    (b / "Show.S01E01.1080p.WEB-DL-GRP.mkv").parent.mkdir(parents=True)
+    (b / "Show.S01E01.1080p.WEB-DL-GRP.mkv").write_bytes(b"s")
+    return a, b
+
+
+@pytest.fixture
+def win(qtbot, tmp_path: Path, two) -> MainWindow:
+    window = MainWindow(Settings(), state_path=tmp_path / "ui.json")
+    qtbot.addWidget(window)
+    window.add_shortcuts(list(two))
+    with wait_worker(qtbot, window.worker.verify_finished):
+        window.verify()
+    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    return window
+
+
+def _click(window: MainWindow, path: Path | None) -> None:
+    window.shortcuts.select_path(None if path is None else str(path))
+
+
+def _files(window: MainWindow) -> set[str]:
+    names = set()
+
+    def walk(parent):
+        for row in range(window.proxy.rowCount(parent)):
+            index = window.proxy.index(row, 0, parent)
+            names.add(window.model.node_item(window.proxy.mapToSource(index)).source.name)
+            walk(index)
+
+    walk(window.proxy.index(-1, -1))
+    return names
+
+
+def test_click_filters_files_and_folders_and_all_restores(win: MainWindow, two) -> None:
+    a, b = two
+    everything = _files(win)
+    folders_all = win.folder_proxy.rowCount()
+    assert win.shortcuts.selected_path() is None and win.shortcuts.list.item(0).text() == "All shortcuts"
+    _click(win, a)
+    names = _files(win)
+    assert "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv" in names
+    assert not any(n.startswith("Show") for n in names)
+    assert win.folder_proxy.rowCount() < folders_all or folders_all == 0
+    assert win.counts_label.text().startswith("Showing a · ")
+    assert win.header.apply_caption.text().endswith("(all shortcuts)")
+    assert win.session.pending_count > 0  # Apply stays global
+    _click(win, b)
+    assert "Show.S01E01.1080p.WEB-DL-GRP.mkv" in _files(win)
+    assert not any(n.startswith("The.Matrix") for n in _files(win))
+    _click(win, None)
+    assert _files(win) == everything and win.folder_proxy.rowCount() == folders_all
+    assert not win.counts_label.text().startswith("Showing")
+    assert "all shortcuts" not in win.header.apply_caption.text()
+
+
+def test_child_under_shortcut_keeps_its_parent(win: MainWindow, two) -> None:
+    a, _b = two
+    rel = a / "The.Matrix.1999.1080p.BluRay.x264-GROUP"
+    mkv, srt = rel / f"{rel.name}.mkv", rel / "Subs" / "English.srt"
+    assert {mkv.name, srt.name} <= _files(win)  # the subtitle is a child row of the video
+    win.proxy.set_path_filter(a / "nothing")
+    assert _files(win) == set()
+    win.proxy.set_path_filter(srt)  # only the child matches: its parent stays visible
+    assert _files(win) == {mkv.name, srt.name}
+
+
+def test_selection_kept_after_refresh_and_persisted(win: MainWindow, two, qtbot, tmp_path: Path) -> None:
+    a, _b = two
+    _click(win, a)
+    win._refresh_shortcuts()
+    assert win.shortcuts.selected_path() == str(a) and win._path_filter == a
+    win.close()
+    state = (tmp_path / "ui.json").read_text()
+    assert str(a) in state
+    again = MainWindow(Settings(bookmarks=[str(a)]), state_path=tmp_path / "ui.json")
+    qtbot.addWidget(again)
+    assert again.shortcuts.selected_path() == str(a) and again._path_filter == a
+    again.remove_shortcuts([str(a)])
+    assert again.shortcuts.selected_path() is None and again._path_filter is None
+
+
+def test_double_click_no_longer_verifies(win: MainWindow, two) -> None:
+    win.session.clear()
+    win.shortcuts.list.itemDoubleClicked.emit(win.shortcuts.list.item(1))
+    assert not win.is_busy and not win.session.items
+
+
+def test_remove_disabled_on_all(win: MainWindow, two) -> None:
+    assert not win.shortcuts.remove_button.isEnabled()
+    _click(win, two[0])
+    assert win.shortcuts.remove_button.isEnabled()
+
+
+def test_context_menu_actions(win: MainWindow, two, qtbot, monkeypatch) -> None:
+    a, _b = two
+    menu = win.shortcuts.context_menu(str(a))
+    assert [x.text() for x in menu.actions() if x.text()] == [
+        "Verify This Shortcut", "Reveal in Finder", "Clean This Folder…", "Remove Shortcut"]
+    calls: list[list[str]] = []
+    monkeypatch.setattr("cleanname.ui.main_window.subprocess.run", lambda cmd, **k: calls.append(cmd))
+    menu.actions()[1].trigger()
+    assert calls == [["open", "-R", str(a)]]
+    win.session.clear()
+    with wait_worker(qtbot, win.worker.verify_finished):
+        menu.actions()[0].trigger()
+    qtbot.waitUntil(lambda: not win.is_busy, timeout=30000)
+    assert win.session.items
+    opened: list = []
+    monkeypatch.setattr(MainWindow, "clean_directory", lambda self, roots=None: opened.append(roots))
+    menu.actions()[2].trigger()
+    assert opened == [[a]]
+    menu.actions()[4].trigger()
+    assert win.shortcuts.paths() == [str(two[1])]
+
+
+def test_clean_this_folder_checks_only_that_root(win: MainWindow, two, qtbot) -> None:
+    dialog = win.clean_directory([two[0]])
+    try:
+        assert [str(p) for p in dialog.checked_roots()] == [str(two[0])]
+    finally:
+        dialog.reject()
+
+
+def test_plus_scans_indexes_and_selects(qtbot, tmp_path: Path, two, monkeypatch) -> None:
+    window = MainWindow(Settings(), state_path=tmp_path / "ui.json")
+    qtbot.addWidget(window)
+    a, _b = two
+    indexed: list = []
+    monkeypatch.setattr(window, "reindex_shortcuts", lambda paths=None: indexed.append(paths))
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a_, **k: str(a))
+    with wait_worker(qtbot, window.worker.verify_finished):
+        window.shortcuts.add_button.click()
+    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    assert indexed == [[str(a)]] and window.shortcuts.selected_path() == str(a)
+    assert window.session.items and window.shortcuts.badge_of(str(a)) > 0
+
+
+def test_drop_on_panel_scans_indexes_and_selects(qtbot, tmp_path: Path, two, monkeypatch) -> None:
+    window = MainWindow(Settings(), state_path=tmp_path / "ui.json")
+    qtbot.addWidget(window)
+    _a, b = two
+    indexed: list = []
+    monkeypatch.setattr(window, "reindex_shortcuts", lambda paths=None: indexed.append(paths))
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(tmp_path / "a")), QUrl.fromLocalFile(str(b))])
+    event = QDropEvent(QPointF(5, 5), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton,
+                       Qt.KeyboardModifier.NoModifier)
+    with wait_worker(qtbot, window.worker.verify_finished):
+        ShortcutsPanel.dropEvent(window.shortcuts, event)
+    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    assert indexed == [[str(tmp_path / "a"), str(b)]]
+    assert window.shortcuts.selected_path() == str(tmp_path / "a")
+    assert window.statusBar().currentMessage().startswith("Verified 2 shortcuts")
+
+
+def test_verify_is_queued_while_busy(win: MainWindow, two, qtbot, tmp_path: Path) -> None:
+    extra = tmp_path / "c"
+    (extra / "Heat.1995.1080p.BluRay-GRP").mkdir(parents=True)
+    (extra / "Heat.1995.1080p.BluRay-GRP" / "Heat.1995.1080p.BluRay-GRP.mkv").write_bytes(b"h")
+    win.add_paths([two[0]])
+    assert win.is_busy
+    win.add_and_scan_shortcuts([extra])
+    assert win._queued_verify == [str(extra)]
+    with wait_worker(qtbot, win.worker.verify_finished):
+        pass
+    qtbot.waitUntil(lambda: not win.is_busy and not win._queued_verify, timeout=30000)
+    assert win.shortcuts.badge_of(str(extra)) > 0

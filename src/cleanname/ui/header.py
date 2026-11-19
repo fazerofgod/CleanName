@@ -13,11 +13,12 @@ HEADER_V_MARGIN = 12
 SEARCH_WIDTH = 220
 
 
-def changes_text(count: int) -> str:
-    """Caption under the Apply button."""
+def changes_text(count: int, scoped: bool = False) -> str:
+    """Caption under the Apply button (``scoped``: a shortcut filters the lists, Apply stays global)."""
     if count <= 0:
         return "Nothing to apply"
-    return f"{count} change" if count == 1 else f"{count} changes"
+    text = f"{count} change" if count == 1 else f"{count} changes"
+    return f"{text} (all shortcuts)" if scoped else text
 
 
 class HeaderBar(QWidget):
@@ -77,8 +78,8 @@ class HeaderBar(QWidget):
     def menu(self) -> QMenu | None:
         return self._menu
 
-    def set_pending(self, count: int) -> None:
-        self.apply_caption.setText(changes_text(count))
+    def set_pending(self, count: int, scoped: bool = False) -> None:
+        self.apply_caption.setText(changes_text(count, scoped))
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         t = style.current_theme()

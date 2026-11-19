@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
@@ -26,6 +27,8 @@ from cleanname.ui.widgets import ControlButton
 PathRole = Qt.ItemDataRole.UserRole + 1
 BadgeRole = Qt.ItemDataRole.UserRole + 2
 MissingRole = Qt.ItemDataRole.UserRole + 3
+AllRole = Qt.ItemDataRole.UserRole + 4
+ALL_LABEL = "All shortcuts"
 _ROW_HEIGHT = 32
 
 
@@ -103,6 +106,9 @@ class ShortcutsPanel(QWidget):
     remove_requested = Signal(list)  # paths of the selected shortcuts
     verify_requested = Signal(list)  # paths to verify (empty: all)
     folders_dropped = Signal(list)  # list[Path]
+    shortcut_selected = Signal(object)  # str path of the selected shortcut, None for "All shortcuts"
+    reveal_requested = Signal(str)
+    clean_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -123,15 +129,16 @@ class ShortcutsPanel(QWidget):
         self.add_button = ControlButton(glyph="plus", size=28)
         self.add_button.setToolTip("Add a folder")
         self.remove_button = ControlButton(glyph="minus", size=28)
-        self.remove_button.setToolTip("Remove the selected shortcuts")
+        self.remove_button.setToolTip("Remove the selected shortcut")
         for button in (self.add_button, self.remove_button):
             header.addWidget(button)
         layout.addLayout(header)
         self.list = QListWidget()
-        self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.list.setItemDelegate(_ShortcutDelegate(self.list))
         self.list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.list.setFrameShape(QListWidget.Shape.NoFrame)
+        self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         layout.addWidget(self.list, 1)
         self.verify_button = ControlButton("Verify All")
         self.verify_button.setToolTip("Scan every shortcut (⌘R)")
@@ -140,9 +147,9 @@ class ShortcutsPanel(QWidget):
         self.add_button.clicked.connect(self.add_requested)
         self.remove_button.clicked.connect(lambda: self.remove_requested.emit(self.selected_paths()))
         self.verify_button.clicked.connect(lambda: self.verify_requested.emit([]))
-        self.list.itemDoubleClicked.connect(
-            lambda item: self.verify_requested.emit([item.data(PathRole)]))
+        self.list.currentItemChanged.connect(self._on_current_changed)
         self.list.itemSelectionChanged.connect(self._update_buttons)
+        self.list.customContextMenuRequested.connect(self._show_context_menu)
         style.ThemeWatcher(self.list, lambda _t: "QListWidget { background: transparent; border: none; outline: 0; }")
         self._update_buttons()
 
@@ -156,24 +163,83 @@ class ShortcutsPanel(QWidget):
         tooltips = tooltips or {}
         folder_icon = file_icon(Path("/"), True)
         alert = self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning)
-        selected = set(self.selected_paths())
-        self.list.clear()
-        for path in paths:
-            item = QListWidgetItem(Path(path).name or path)
-            item.setData(PathRole, path)
-            item.setData(BadgeRole, badges.get(path))
-            item.setData(MissingRole, path in missing)
-            item.setIcon(alert if path in missing else folder_icon)
-            item.setToolTip(tooltips.get(path) or (f"{path} (missing)" if path in missing else path))
-            self.list.addItem(item)
-            item.setSelected(path in selected)
+        previous = self.selected_path()
+        verified = [badges[p] for p in paths if p in badges and p not in missing]
+        self.list.blockSignals(True)
+        try:
+            self.list.clear()
+            head = QListWidgetItem(ALL_LABEL)
+            head.setData(AllRole, True)
+            head.setData(BadgeRole, sum(verified) if verified else None)
+            head.setData(MissingRole, False)
+            head.setIcon(folder_icon)
+            head.setToolTip("Every shortcut")
+            self.list.addItem(head)
+            for path in paths:
+                item = QListWidgetItem(Path(path).name or path)
+                item.setData(PathRole, path)
+                item.setData(BadgeRole, badges.get(path))
+                item.setData(MissingRole, path in missing)
+                item.setIcon(alert if path in missing else folder_icon)
+                item.setToolTip(tooltips.get(path) or (f"{path} (missing)" if path in missing else path))
+                self.list.addItem(item)
+            row = paths.index(previous) + 1 if previous in paths else 0
+            self.list.setCurrentRow(row)
+        finally:
+            self.list.blockSignals(False)
         self._update_buttons()
+        if self.selected_path() != previous:
+            self.shortcut_selected.emit(self.selected_path())
 
     def paths(self) -> list[str]:
-        return [self.list.item(r).data(PathRole) for r in range(self.list.count())]
+        return [self.list.item(r).data(PathRole) for r in range(self.list.count())
+                if self.list.item(r).data(PathRole)]
+
+    def selected_path(self) -> str | None:
+        """The selected shortcut, or None when "All shortcuts" is selected."""
+        item = self.list.currentItem()
+        return item.data(PathRole) if item is not None and item.isSelected() else None
 
     def selected_paths(self) -> list[str]:
-        return [i.data(PathRole) for i in self.list.selectedItems()]
+        path = self.selected_path()
+        return [path] if path else []
+
+    def select_path(self, path: str | None) -> None:
+        """Select a shortcut (None: All); ``shortcut_selected`` is emitted when it changes."""
+        for row in range(self.list.count()):
+            if self.list.item(row).data(PathRole) == path:
+                self.list.setCurrentRow(row)
+                return
+        self.list.setCurrentRow(0)
+
+    def _on_current_changed(self, current: QListWidgetItem | None, _previous) -> None:
+        if current is not None:
+            self.shortcut_selected.emit(current.data(PathRole))
+
+    def context_menu(self, path: str) -> QMenu:
+        """The menu of a shortcut (actions are disabled while a task runs)."""
+        menu = QMenu(self)
+        entries = [("Verify This Shortcut", lambda: self.verify_requested.emit([path])),
+                   ("Reveal in Finder", lambda: self.reveal_requested.emit(path)),
+                   ("Clean This Folder…", lambda: self.clean_requested.emit(path)),
+                   None,
+                   ("Remove Shortcut", lambda: self.remove_requested.emit([path]))]
+        for entry in entries:
+            if entry is None:
+                menu.addSeparator()
+                continue
+            action = menu.addAction(entry[0])
+            action.triggered.connect(entry[1])
+            action.setEnabled(self._enabled or entry[0] == "Reveal in Finder")
+        return menu
+
+    def _show_context_menu(self, pos) -> None:
+        item = self.list.itemAt(pos)
+        path = item.data(PathRole) if item is not None else None
+        if not path:
+            return
+        self.list.setCurrentItem(item)
+        self.context_menu(path).exec(self.list.viewport().mapToGlobal(pos))
 
     def is_missing(self, path: str) -> bool:
         return any(self.list.item(r).data(PathRole) == path and self.list.item(r).data(MissingRole)
@@ -201,8 +267,8 @@ class ShortcutsPanel(QWidget):
     def _update_buttons(self) -> None:
         enabled = self._enabled
         self.add_button.setEnabled(enabled)
-        self.remove_button.setEnabled(enabled and bool(self.list.selectedItems()))
-        self.verify_button.setEnabled(enabled and self.list.count() > 0)
+        self.remove_button.setEnabled(enabled and self.selected_path() is not None)
+        self.verify_button.setEnabled(enabled and self.list.count() > 1)
 
     # -- drag and drop -----------------------------------------------------------------------
     @staticmethod

@@ -10,7 +10,7 @@ explicit dark palette for the dark shots.
 
 Output in ``build/screenshots/``: files_light, files_dark, folders_dark, header_light, header_dark,
 empty_dark, menu_dark, new_items_dark, scan_dialog, scan_done_dark (real end of a Verify) and
-drop_done_dark (real end of a drag-and-drop add).
+drop_done_dark (real end of a drag-and-drop add) and shortcut_filter_dark (a shortcut selected).
 Step 10b adds cleanup_dark (candidate tree), cleanup_report_dark and settings_cleanup_dark.
 A temporary CLEANNAME_HOME and temporary folders are used.
 """
@@ -251,6 +251,9 @@ def main() -> int:
     dark.set_view("folders")
     _grab(dark, app, out / "folders_dark.png")
     dark.set_view("files")
+    dark.shortcuts.select_path(str(work / "downloads"))
+    _grab(dark, app, out / "shortcut_filter_dark.png")
+    dark.shortcuts.select_path(None)
     _scan_shots(dark, app, work, out)
     _extra_shots(dark, app, work, out)
     _cleanup_shots(app, work, out)

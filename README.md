@@ -26,7 +26,7 @@ Le second avis optionnel `neurelease` s'installe à part : `.venv/bin/pip instal
 ## Utilisation
 
 - **Ajouter** : glisser-déposer des fichiers ou dossiers dans la fenêtre, ou File > Add Files… (⌘O) / Add Folder… (⇧⌘O).
-- **Shortcuts + Verify** : le panneau de gauche mémorise des dossiers (ex. Téléchargements). Verify (⌘R, ou double-clic sur un raccourci) les réanalyse et n'affiche que ce qui doit être renommé ; un badge indique le nombre d'éléments à traiter par dossier.
+- **Shortcuts + Verify** : le panneau de gauche mémorise des dossiers (ex. Téléchargements). Verify (⌘R) les réanalyse et n'affiche que ce qui doit être renommé ; un badge indique le nombre d'éléments à traiter par dossier. Un simple clic sur un raccourci le sélectionne et filtre les listes Files/Folders sur son contenu (« All shortcuts » rétablit tout ; Apply reste global) ; le double-clic ne lance plus de vérification. Le clic droit propose Verify This Shortcut, Reveal in Finder, Clean This Folder… et Remove Shortcut. Un dossier ajouté (« + » ou glisser-déposer sur le panneau) est sélectionné puis scanné automatiquement.
 - **Files / Folders** (⌘1 / ⌘2) : Files montre un arbre (un film ou un épisode avec ses extras et sous-titres en enfants) ; Folders liste les dossiers qui seront renommés ou créés.
 - **Colonne « Content type »** : change la nature d'un élément (film, épisode, type d'extra, ignorer). La colonne « Transformed » est éditable (F2) pour forcer un nom.
 - **Apply (N)** : renomme immédiatement les N opérations en attente (⌘↩). Les éléments en conflit sont ignorés et signalés.

@@ -169,7 +169,7 @@ def test_verify_all_gives_each_shortcut_its_badge(window: MainWindow, qtbot, dl:
     assert rec.to_rename == panel.badge_of(str(dl)) and rec.files_scanned > 0 and rec.pending
     assert window.shortcut_state.get(str(lib)).compliant == 1
     assert window.shortcut_state.get(str(gone)).missing
-    tip = panel.list.item(0).toolTip()
+    tip = panel.list.item(1).toolTip()
     assert "Last verified" in tip and f"{rec.to_rename} to rename · {rec.compliant} compliant" in tip
     # a second Verify All still counts the items that are already listed
     _verify(window, qtbot)
@@ -179,7 +179,7 @@ def test_verify_all_gives_each_shortcut_its_badge(window: MainWindow, qtbot, dl:
                        state_path=tmp_path / "ui2.json")
     qtbot.addWidget(again)
     assert again.shortcuts.badge_of(str(dl)) == rec.to_rename and again.shortcuts.badge_of(str(lib)) == 0
-    assert "Last verified" in again.shortcuts.list.item(0).toolTip()
+    assert "Last verified" in again.shortcuts.list.item(1).toolTip()
 
 
 # -- verification at startup ---------------------------------------------------------------------

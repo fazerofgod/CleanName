@@ -630,6 +630,12 @@ class FileTreeModel(QAbstractItemModel):
         return len(item.warnings) + len(item.errors)
 
 
+def path_is_under(path: Path, base: Path) -> bool:
+    """``path`` is ``base`` or inside it (both made absolute)."""
+    path = Path(path).expanduser().absolute()
+    return path == base or base in path.parents
+
+
 class ItemFilterProxy(QSortFilterProxyModel):
     """Filters the tree by text (own or an ancestor's name), type bucket and status bucket."""
 
@@ -638,6 +644,7 @@ class ItemFilterProxy(QSortFilterProxyModel):
         self._text = ""
         self._type = "all"
         self._status = "all"
+        self._path: Path | None = None
         self.setSortRole(SortRole)
         self.setDynamicSortFilter(True)
         self.setRecursiveFilteringEnabled(True)  # a parent stays when one of its children matches
@@ -657,6 +664,12 @@ class ItemFilterProxy(QSortFilterProxyModel):
         self._status = key
         self.endFilterChange()
 
+    def set_path_filter(self, path: Path | None) -> None:
+        """Keep only the items at or under ``path`` (absolute comparison); None: no restriction."""
+        self.beginFilterChange()
+        self._path = None if path is None else Path(path).expanduser().absolute()
+        self.endFilterChange()
+
     def _text_matches(self, item: MediaItem) -> bool:
         return self._text in item.source.name.casefold() or self._text in item.final_name.casefold()
 
@@ -673,6 +686,8 @@ class ItemFilterProxy(QSortFilterProxyModel):
                 probe = probe.parent()
             if not any(self._text_matches(i) for i in chain):
                 return False
+        if self._path is not None and not path_is_under(item.source, self._path):
+            return False
         if self._type != "all" and type_filter_key(item) != self._type:
             return False
         return not (self._status != "all"
@@ -796,11 +811,12 @@ class FolderTableModel(QAbstractTableModel):
 
 
 class FolderFilterProxy(QSortFilterProxyModel):
-    """Text filter over the folders list."""
+    """Text and path filters over the folders list."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._text = ""
+        self._path: Path | None = None
         self.setSortRole(SortRole)
         self.setDynamicSortFilter(True)
 
@@ -809,9 +825,18 @@ class FolderFilterProxy(QSortFilterProxyModel):
         self._text = text.strip().casefold()
         self.endFilterChange()
 
+    def set_path_filter(self, path: Path | None) -> None:
+        self.beginFilterChange()
+        self._path = None if path is None else Path(path).expanduser().absolute()
+        self.endFilterChange()
+
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex | QPersistentModelIndex) -> bool:
+        model = self.sourceModel()
+        if self._path is not None and isinstance(model, FolderTableModel):
+            row = model.row_at(source_row)
+            if not any(p is not None and path_is_under(p, self._path) for p in (row.path, row.target)):
+                return False
         if not self._text:
             return True
-        model = self.sourceModel()
         return any(self._text in str(model.index(source_row, c).data(SortRole) or "")
                    for c in range(model.columnCount()))

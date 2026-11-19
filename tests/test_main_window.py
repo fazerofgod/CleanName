@@ -71,6 +71,11 @@ def _select(window: MainWindow, name: str) -> None:
                                         | window.tree.selectionModel().SelectionFlag.Rows)
 
 
+def _menu_action(window: MainWindow, path: Path, text: str):
+    menu = window.shortcuts.context_menu(str(path))
+    return next(a for a in menu.actions() if a.text() == text)
+
+
 def _verify(window: MainWindow, qtbot, paths: list[str] | None = None) -> None:
     with wait_worker(qtbot, window.worker.verify_finished):
         window.verify(paths)
@@ -230,25 +235,30 @@ def test_rename_via_transformed_column(window: MainWindow, qtbot, dl: Path) -> N
 
 # -- shortcuts (bookmarks) and Verify ------------------------------------------------------------
 
-def test_add_remove_and_persist_shortcuts(window: MainWindow, dl: Path, monkeypatch) -> None:
+def test_add_remove_and_persist_shortcuts(window: MainWindow, qtbot, dl: Path, monkeypatch) -> None:
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: str(dl))
-    window.shortcuts.add_button.click()
+    with wait_worker(qtbot, window.worker.verify_finished):
+        window.shortcuts.add_button.click()
+    _idle(window, qtbot)
     assert window.shortcuts.paths() == [str(dl)]
-    assert window.shortcuts.list.item(0).toolTip() == str(dl)
+    assert window.shortcuts.list.item(1).toolTip().startswith(str(dl))
     assert load_settings().bookmarks == [str(dl)]  # persisted through save_settings
     assert window.session.bookmarks == [str(dl)]
-    window.shortcuts.list.item(0).setSelected(True)
+    assert window.shortcuts.selected_path() == str(dl)  # the new shortcut is selected
     window.shortcuts.remove_button.click()
     assert window.shortcuts.paths() == [] and load_settings().bookmarks == []
 
 
-def test_dropping_a_folder_on_the_panel_adds_a_shortcut(window: MainWindow, dl: Path) -> None:
+def test_dropping_a_folder_on_the_panel_adds_a_shortcut(window: MainWindow, qtbot, dl: Path) -> None:
     mime = QMimeData()
     mime.setUrls([QUrl.fromLocalFile(str(dl))])
     event = QDropEvent(QPointF(5, 5), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton,
                        Qt.KeyboardModifier.NoModifier)
-    ShortcutsPanel.dropEvent(window.shortcuts, event)
+    with wait_worker(qtbot, window.worker.verify_finished):
+        ShortcutsPanel.dropEvent(window.shortcuts, event)
+    _idle(window, qtbot)
     assert window.shortcuts.paths() == [str(dl)] and load_settings().bookmarks == [str(dl)]
+    assert window.shortcuts.selected_path() == str(dl) and window.session.items
     files_only = QMimeData()
     files_only.setUrls([QUrl.fromLocalFile(str(dl / "Dune.2021.2160p.BluRay-GRP.mkv"))])
     assert not window.shortcuts._dropped_folders(files_only)
@@ -269,12 +279,12 @@ def test_verify_lists_only_what_must_be_renamed(window: MainWindow, qtbot, tmp_p
     assert window.session.pending_count > 0
 
 
-def test_verify_all_and_double_click_single(window: MainWindow, qtbot, tmp_path: Path, dl: Path) -> None:
+def test_verify_all_and_context_menu_single(window: MainWindow, qtbot, tmp_path: Path, dl: Path) -> None:
     other = tmp_path / "other"
     (other / "Dune.2021.2160p.BluRay-GRP").mkdir(parents=True)
     (other / "Dune.2021.2160p.BluRay-GRP" / "Dune.2021.2160p.BluRay-GRP.mkv").write_bytes(b"d")
     window.add_shortcuts([dl, other])
-    window.shortcuts.list.item(1).setSelected(True)  # the selection no longer restricts Verify
+    window.shortcuts.select_path(str(other))  # the selection does not restrict Verify All
     assert window.shortcuts.verify_button.text() == "Verify All"
     with wait_worker(qtbot, window.worker.verify_finished):
         window.verify()
@@ -284,7 +294,7 @@ def test_verify_all_and_double_click_single(window: MainWindow, qtbot, tmp_path:
     assert any(other in i.source.parents for i in window.session.items)
     window.session.clear()
     with wait_worker(qtbot, window.worker.verify_finished):
-        window.shortcuts.list.itemDoubleClicked.emit(window.shortcuts.list.item(0))
+        _menu_action(window, dl, "Verify This Shortcut").trigger()
     _idle(window, qtbot)
     assert window.statusBar().currentMessage().startswith("Verified 1 shortcut · ")
     assert any(MATRIX in str(i.source) for i in window.session.items)

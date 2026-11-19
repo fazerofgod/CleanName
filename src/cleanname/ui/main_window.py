@@ -171,6 +171,8 @@ class MainWindow(QMainWindow):
         self._shortcut_state_file = shortcut_state_file or shortcut_state_path()
         self.shortcut_state = load_shortcut_state(self._shortcut_state_file)
         self._startup_check: _StartupCheck | None = None
+        self._path_filter: Path | None = None  # the selected shortcut filters Files and Folders
+        self._queued_verify: list[str] = []  # new shortcuts to scan once the running task ends
         self._expanded: set[str] = set()
         self._auto_seen: set[str] = set()
         self._restoring = False
@@ -223,6 +225,9 @@ class MainWindow(QMainWindow):
         self._restore_state()
         self._sync_view_widgets()
         self._refresh_shortcuts()
+        saved = self._state.get("selected_shortcut")
+        if isinstance(saved, str) and saved in self.session.bookmarks:
+            self.shortcuts.select_path(saved)
         self._after_reset()
         self._on_model_changed()
 
@@ -561,7 +566,10 @@ class MainWindow(QMainWindow):
         self.shortcuts.add_requested.connect(self.add_shortcut_dialog)
         self.shortcuts.remove_requested.connect(self.remove_shortcuts)
         self.shortcuts.verify_requested.connect(lambda paths: self.verify(paths or None))
-        self.shortcuts.folders_dropped.connect(self.add_shortcuts)
+        self.shortcuts.folders_dropped.connect(self.add_and_scan_shortcuts)
+        self.shortcuts.shortcut_selected.connect(self._on_shortcut_selected)
+        self.shortcuts.reveal_requested.connect(self.reveal_shortcut)
+        self.shortcuts.clean_requested.connect(lambda path: self.clean_directory([Path(path)]))
         self.shortcuts.list.itemSelectionChanged.connect(self._update_actions)
 
     # -- state -------------------------------------------------------------------------------
@@ -586,6 +594,7 @@ class MainWindow(QMainWindow):
             "columns_visible": list(self._visible_columns),
             "splitter": [int(s) for s in self.splitter.sizes()],
             "shortcuts_visible": self.shortcuts.isVisibleTo(self),
+            "selected_shortcut": self.shortcuts.selected_path(),
         })
         save_ui_state(self._state, self._state_path)
 
@@ -735,7 +744,7 @@ class MainWindow(QMainWindow):
         busy = self._busy
         selected = bool(self.active_view.selectionModel().selectedRows()) if hasattr(self, "tree") else False
         pending = self.session.pending_count
-        self.header.set_pending(pending)
+        self.header.set_pending(pending, self._path_filter is not None)
         can_apply = not busy and pending > 0
         self.apply_button.setEnabled(can_apply)
         self.act_apply.setEnabled(can_apply)
@@ -759,9 +768,11 @@ class MainWindow(QMainWindow):
         self.central.setCurrentIndex(1 if self.session.items else 0)
         c = self.model.counts()
         self.setWindowTitle(f"CleanName — {_plural(c['total'], 'item')}")
-        self.counts_label.setText(
-            f"{c['total']} items · {c['ready']} ready · {c['review']} need review "
-            f"· {c['error']} errors · {c['unchanged']} unchanged · {c['excluded']} excluded")
+        text = (f"{c['total']} items · {c['ready']} ready · {c['review']} need review "
+                f"· {c['error']} errors · {c['unchanged']} unchanged · {c['excluded']} excluded")
+        if self._path_filter is not None:
+            text = f"Showing {self._path_filter.name or self._path_filter} · {text}"
+        self.counts_label.setText(text)
         self._update_actions()
         self._refresh_details()
 
@@ -805,6 +816,7 @@ class MainWindow(QMainWindow):
         current = self._current_item() if self._view == VIEW_FILES else None
         keep = ([i.id for i in self.selected_items()], current.id if current is not None else None)
         self._set_busy(False)
+        QTimer.singleShot(0, self._run_queued_verify)
         self.model.set_pending(False)
         structure = self.model.apply_edit_result(result.ids, result.rows)
         self._reset_folders(coalesce=True)
@@ -895,18 +907,54 @@ class MainWindow(QMainWindow):
         self.act_shortcuts.setChecked(visible)
         self.act_toggle_sidebar.setText("Hide Shortcuts" if visible else "Show Shortcuts")
 
+    def _on_shortcut_selected(self, path: object) -> None:
+        """A click on a shortcut (None: All) filters Files and Folders on its folder."""
+        self._path_filter = Path(str(path)) if path else None
+        self.proxy.set_path_filter(self._path_filter)
+        self.folder_proxy.set_path_filter(self._path_filter)
+        self._state["selected_shortcut"] = str(path) if path else None
+        self._on_model_changed()
+
     def add_shortcut_dialog(self) -> None:
         name = QFileDialog.getExistingDirectory(self, "Add Shortcut", self._last_dir())
         if name:
             self._remember_dir(Path(name))
-            self.add_shortcuts([Path(name)])
+            self.add_and_scan_shortcuts([Path(name)])
 
-    def add_shortcuts(self, folders: list[Path]) -> None:
-        """Save folders as shortcuts (persisted in the settings)."""
+    def add_shortcuts(self, folders: list[Path]) -> list[str]:
+        """Save folders as shortcuts (persisted in the settings); returns the ones that are new."""
+        added = []
         for folder in folders:
             if Path(folder).is_dir():
+                key = str(Path(folder).expanduser().absolute())
+                if key not in self.session.bookmarks:
+                    added.append(key)
                 self.session.add_bookmark(folder)
         self._refresh_shortcuts()
+        return added
+
+    def add_and_scan_shortcuts(self, folders: list[Path]) -> None:
+        """Add folders, select the first one, scan the new ones (queued while busy) and index them."""
+        new = self.add_shortcuts(folders)
+        first = next((str(Path(f).expanduser().absolute()) for f in folders if Path(f).is_dir()), None)
+        if first is not None:
+            self.shortcuts.select_path(first)
+        if not new:
+            return
+        self._queued_verify.extend(p for p in new if p not in self._queued_verify)
+        self._run_queued_verify()
+        self.reindex_shortcuts(new)
+
+    def _run_queued_verify(self) -> None:
+        """Start the verification of the shortcuts added during a task (retried at each task end)."""
+        if self._busy or self._closed or not self._queued_verify:
+            return
+        paths, self._queued_verify = self._queued_verify, []
+        self.verify([p for p in paths if p in self.session.bookmarks])
+
+    def reveal_shortcut(self, path: str) -> None:
+        if Path(path).exists():
+            subprocess.run(["open", "-R", path], check=False)
 
     def remove_shortcuts(self, paths: list[str]) -> None:
         for path in paths:
@@ -1200,6 +1248,7 @@ class MainWindow(QMainWindow):
     def _on_finished(self, cancelled: bool) -> None:
         self._executing = False
         self._set_busy(False)
+        QTimer.singleShot(0, self._run_queued_verify)
         self.model.set_pending(False)
         self.model.reset()
         self._reset_folders()
@@ -1367,11 +1416,13 @@ class MainWindow(QMainWindow):
         self.worker.undo_batch(self.history, batch_id)
 
     # -- junk-file cleanup -------------------------------------------------------------------
-    def clean_directory(self) -> CleanupDialog | None:
-        """Open the Clean Directory dialog (detection starts at once; nothing is written)."""
+    def clean_directory(self, roots: list[Path] | None = None) -> CleanupDialog | None:
+        """Open the Clean Directory dialog (detection starts at once; nothing is written).
+
+        ``roots``: only these folders are offered (e.g. one shortcut); default: every root."""
         if self._busy or self._cleanup_dialog is not None:
             return None
-        dialog = CleanupDialog(self.session, self.history, self)
+        dialog = CleanupDialog(self.session, self.history, self, roots=roots)
         dialog.busy_changed.connect(self._set_dialog_busy)
         dialog.finished.connect(lambda _r, d=dialog: self._cleanup_closed(d))
         self._cleanup_dialog = dialog
