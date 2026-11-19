@@ -59,12 +59,12 @@ from cleanname.core.scanner import ScanResult
 from cleanname.core.session import Session, VerifyResult
 from cleanname.core.shortcut_state import (
     ShortcutRecord,
-    ShortcutState,
     load_shortcut_state,
     save_shortcut_state,
     shortcut_state_path,
     tooltip_text,
 )
+from cleanname.core.startup_findings import StartupFindings, collect_findings
 from cleanname.diagnostics import UiWatchdog, install_excepthook
 from cleanname.logging_setup import setup_logging
 from cleanname.ui.cleanup_dialog import CleanupDialog
@@ -75,6 +75,7 @@ from cleanname.ui.app_icon import load_app_icon
 from cleanname.ui.details_panel import DetailsPanel
 from cleanname.ui.history_dialog import HistoryDialog
 from cleanname.ui.new_items_dialog import NewItemsDialog
+from cleanname.ui.startup_banner import StartupBanner, banner_text
 from cleanname.ui.preferences_dialog import PreferencesDialog
 from cleanname.ui.quarantine_dialog import EmptyQuarantineDialog
 from cleanname.ui.shortcuts_panel import ShortcutsPanel
@@ -134,14 +135,7 @@ def shortcut_tooltip(path: str, record: ShortcutRecord | None) -> str:
     return f"{path}\n{tooltip_text(record, text)}"
 
 
-@dataclasses.dataclass(slots=True)
-class _StartupCheck:
-    """A background verification of every shortcut started at launch."""
-
-    previous: ShortcutState
-
-
-NOTHING_NEW_TEXT = "Shortcuts verified: nothing new"
+NOTHING_NEW_TEXT = "Shortcuts checked: nothing new"
 
 
 class MainWindow(QMainWindow):
@@ -170,7 +164,9 @@ class MainWindow(QMainWindow):
         self._verify_targets: list[str] = []
         self._shortcut_state_file = shortcut_state_file or shortcut_state_path()
         self.shortcut_state = load_shortcut_state(self._shortcut_state_file)
-        self._startup_check: _StartupCheck | None = None
+        self._startup_check = False  # the launch check (index walk) is running
+        self._findings: StartupFindings | None = None  # what the banner announces
+        self._review_pending = False  # Review & Rename was clicked: report once the analysis ends
         self._path_filter: Path | None = None  # the selected shortcut filters Files and Folders
         self._queued_verify: list[str] = []  # new shortcuts to scan once the running task ends
         self._expanded: set[str] = set()
@@ -263,7 +259,18 @@ class MainWindow(QMainWindow):
         self.shortcuts = ShortcutsPanel()
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.addWidget(self.shortcuts)
-        self.splitter.addWidget(self.central)
+        self.banner = StartupBanner()
+        self.banner.review_requested.connect(self.review_new_items)
+        self.banner.dismissed.connect(self.dismiss_banner)
+        self.banner.details_requested.connect(self.show_new_items_details)
+        center = QWidget()
+        style.ThemeHook(center, lambda t: style.apply_window_background(center, t))
+        center_box = QVBoxLayout(center)
+        center_box.setContentsMargins(0, 0, 0, 0)
+        center_box.setSpacing(0)
+        center_box.addWidget(self.banner)  # above the list/DropZone, which keeps all the room
+        center_box.addWidget(self.central, 1)
+        self.splitter.addWidget(center)
         self.splitter.setCollapsible(0, True)
         self.splitter.setCollapsible(1, False)
         self.splitter.setStretchFactor(0, 0)
@@ -493,6 +500,8 @@ class MainWindow(QMainWindow):
         self._index_queue: list[str] = []
         self._index_results: list[IndexResult] = []
         self._index_worker.shortcut_indexed.connect(self._on_shortcut_indexed)
+        self._index_worker.progress.connect(self._on_index_progress)
+        self.reindex_finished.connect(self._on_startup_index_done)
         self._index_worker.finished.connect(self._on_index_finished)
         self._index_worker.failed.connect(self._on_index_failed)
 
@@ -979,13 +988,66 @@ class MainWindow(QMainWindow):
         self.worker.verify(bookmarks)
 
     def run_startup_verify(self) -> bool:
-        """Verify every shortcut in the background if the setting is on (call once the window is up)."""
-        if (self._busy or self._startup_check is not None
-                or not self.settings.verify_shortcuts_on_startup or not self.session.bookmarks):
+        """Quietly look for new items in the shortcuts (index walk, UI stays free) if the setting is on."""
+        if (self._closed or self._startup_check or not self.settings.verify_shortcuts_on_startup
+                or not self.session.bookmarks):
             return False
-        self._startup_check = _StartupCheck(previous=self.shortcut_state.copy())
-        self.verify(background=True)
+        self._startup_check = True
+        self.banner.dismiss()
+        self._findings = None
+        self.statusBar().showMessage("Checking shortcuts…")
+        self.reindex_shortcuts()
         return True
+
+    @Slot(str, int, str)
+    def _on_index_progress(self, shortcut: str, count: int, _path: str) -> None:
+        if self._startup_check and not self._closed:
+            self.statusBar().showMessage(f"Checking shortcuts… {Path(shortcut).name or shortcut} ({count} items)")
+
+    @Slot(object)
+    def _on_startup_index_done(self, results: list[IndexResult]) -> None:
+        if not self._startup_check or self._closed:
+            return
+        self._startup_check = False
+        found = collect_findings(results, self.settings.extensions.video + self.settings.extensions.subtitle)
+        names = lambda paths: ", ".join(Path(p).name or p for p in paths)  # noqa: E731
+        missing = [f"skipped (not found): {names(found.missing)}"] if found.missing else []
+        if found.count:
+            self._findings = found
+            self.banner.show_findings(banner_text(
+                len(found.folders), len(found.files), [Path(p).name or p for p in found.shortcuts]))
+            self.statusBar().showMessage(" · ".join(["Shortcuts checked", *missing]) if missing else "", 10000)
+            return
+        only_baseline = bool(found.baselined) and len(found.baselined) == len(results) - len(found.missing)
+        parts = ["Shortcuts checked: index created" if only_baseline else NOTHING_NEW_TEXT]
+        if found.baselined and not only_baseline:
+            parts.append(f"index created for {names(found.baselined)}")
+        self.statusBar().showMessage(" · ".join(parts + missing), 10000)
+
+    def dismiss_banner(self) -> None:
+        """Close the banner: the index already holds these items, they will not be announced again."""
+        self._findings = None
+        self.banner.dismiss()
+
+    def show_new_items_details(self) -> None:
+        if self._findings is None:
+            return
+        dialog = NewItemsDialog(self._findings.by_shortcut(), self, details_only=True)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def review_new_items(self) -> None:
+        """Load the announced folders and files through the usual scan (Apply stays manual)."""
+        found = self._findings
+        if found is None or not found.count:
+            return
+        if self._busy:
+            self.statusBar().showMessage("Busy: click Review & Rename again when the task is done.", 6000)
+            return
+        self._findings = None
+        self.banner.dismiss()
+        self._review_pending = True
+        self.add_paths(found.paths)
 
     @Slot(object)
     def _on_verify_finished(self, result: VerifyResult) -> None:
@@ -1260,56 +1322,17 @@ class MainWindow(QMainWindow):
             paths, self._rescan_paths = self._rescan_paths, None
             self.add_paths(paths, allow_exceed=True)
             return
-        if self._startup_check is not None:
-            self._finish_startup_verify(cancelled)
-            return
         self._finish_scan_dialog(cancelled)
+        review, self._review_pending = self._review_pending, False
         if self._pending_report is not None:
             self._present_report()
+        elif review and not cancelled:
+            self.shortcuts.select_path(None)  # All shortcuts: nothing hidden by a filter
+            self.statusBar().showMessage(f"{self.session.pending_count} to rename from the new items in your shortcuts")
         elif cancelled:
             self.statusBar().showMessage("Cancelled.", 6000)
         elif self._pending_message:
             self.statusBar().showMessage(self._pending_message)
-
-    def _finish_startup_verify(self, cancelled: bool) -> None:
-        """Compare with the previous results: a window for new items, a discreet note otherwise."""
-        check, self._startup_check = self._startup_check, None
-        result = self._verify_result
-        if check is None or result is None or cancelled:
-            self.statusBar().showMessage("Cancelled." if cancelled else "", 6000)
-            self._drop_verified_items(result)
-            return
-        new = self.shortcut_state.new_items(check.previous)
-        if not new:
-            self._drop_verified_items(result)
-            self.statusBar().showMessage(NOTHING_NEW_TEXT, 10000)
-            return
-        if self._show_new_items(new):
-            self.raise_()
-            self.activateWindow()
-            total = sum(len(v) for v in new.values())
-            self.statusBar().showMessage(f"Showing {_plural(total, 'new item')} from your shortcuts")
-        else:
-            self._drop_verified_items(result)
-
-    def _show_new_items(self, new: dict[str, list[str]]) -> bool:
-        """Open the « New items detected » window; True when the user chose Show."""
-        dialog = NewItemsDialog(new, self)
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        dialog.deleteLater()
-        return accepted
-
-    def _drop_verified_items(self, result: VerifyResult | None) -> None:
-        """Take the items listed by the startup verification out of the list again."""
-        if result is None or not result.added:
-            return
-        self.session.remove([i.id for i in result.added])
-        if not self.session.items:
-            self.session.clear()
-        self.session.refresh_plan()
-        self.model.reset()
-        self.folder_model.reset()
-        self._on_model_changed()
 
     @Slot(str)
     def _on_failed(self, message: str) -> None:

@@ -173,9 +173,12 @@ class CleanupSettings:
     categories: CleanupCategories = field(default_factory=CleanupCategories)
 
 
+SETTINGS_VERSION = 2  # 2: verify_shortcuts_on_startup is on by default (migrated once)
+
+
 @dataclass(slots=True)
 class Settings:
-    version: int = 1
+    version: int = SETTINGS_VERSION
     default_mode: str = "clean"
     review_threshold: float = 0.6
     ambiguous_behavior: str = "ask"  # ask | skip | include
@@ -190,7 +193,7 @@ class Settings:
     cleanup: CleanupSettings = field(default_factory=CleanupSettings)
     rename_presets: dict[str, list[dict]] = field(default_factory=dict)
     bookmarks: list[str] = field(default_factory=list)  # folders re-scanned by "Verify"
-    verify_shortcuts_on_startup: bool = False  # check the shortcuts' contents at launch
+    verify_shortcuts_on_startup: bool = True  # quietly look for new items in the shortcuts at launch
 
 
 def _type_ok(value: Any, tp: Any) -> bool:
@@ -256,8 +259,21 @@ def load_settings(path: Path | None = None) -> Settings:
         except OSError as err:
             log.warning("Could not rename corrupt settings file: %s", err)
         return Settings()
+    stored = data.get("version") if isinstance(data, dict) else None
     _merge(settings, data)
+    if not isinstance(stored, int) or isinstance(stored, bool) or stored < 2:
+        _migrate_v1(settings)
+        try:
+            save_settings(settings, path)  # so the migration is applied only once
+        except OSError as exc:
+            log.warning("Could not save the migrated settings: %s", exc)
     return settings
+
+
+def _migrate_v1(settings: Settings) -> None:
+    """v1 -> v2: the launch check (old default: off) is switched on once; the user may turn it off."""
+    settings.verify_shortcuts_on_startup = True
+    settings.version = SETTINGS_VERSION
 
 
 def save_settings(settings: Settings, path: Path | None = None) -> None:

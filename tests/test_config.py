@@ -13,7 +13,7 @@ from cleanname.core.config import (
 
 def test_defaults() -> None:
     s = Settings()
-    assert s.version == 1 and s.default_mode == "clean" and s.review_threshold == 0.6
+    assert s.version == 2 and s.verify_shortcuts_on_startup and s.default_mode == "clean" and s.review_threshold == 0.6
     assert s.scan.max_depth == 3 and s.scan.max_items == 2000
     assert s.scan.folder_drop_behavior["organize"] == "contents"
     assert "mkv" in s.extensions.video and s.extensions.metadata == ["nfo"]
@@ -113,3 +113,24 @@ def test_default_locations_without_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CLEANNAME_HOME")
     assert app_support_dir() == Path.home() / "Library" / "Application Support" / "CleanName"
     assert logs_dir() == Path.home() / "Library" / "Logs" / "CleanName"
+
+
+def test_migration_v1_turns_startup_check_on_once() -> None:
+    p = settings_path()
+    p.parent.mkdir(parents=True)
+    p.write_text(json.dumps({"version": 1, "verify_shortcuts_on_startup": False, "default_mode": "plex"}))
+    s = load_settings()
+    assert s.verify_shortcuts_on_startup is True and s.version == 2 and s.default_mode == "plex"
+    assert json.loads(p.read_text())["version"] == 2  # persisted: applied only once
+    s.verify_shortcuts_on_startup = False  # the user unticks the box in Settings
+    save_settings(s)
+    assert load_settings().verify_shortcuts_on_startup is False
+
+
+def test_migration_skipped_for_v2_and_applies_without_version() -> None:
+    p = settings_path()
+    p.parent.mkdir(parents=True)
+    p.write_text(json.dumps({"version": 2, "verify_shortcuts_on_startup": False}))
+    assert load_settings().verify_shortcuts_on_startup is False
+    p.write_text(json.dumps({"verify_shortcuts_on_startup": False}))
+    assert load_settings().verify_shortcuts_on_startup is True

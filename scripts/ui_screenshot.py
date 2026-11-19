@@ -11,7 +11,7 @@ explicit dark palette for the dark shots.
 Output in ``build/screenshots/``: files_light, files_dark, folders_dark, header_light, header_dark,
 empty_dark, menu_dark, new_items_dark, scan_dialog, scan_done_dark (real end of a Verify) and
 drop_done_dark (real end of a drag-and-drop add) and shortcut_filter_dark (a shortcut selected).
-Step 10b adds cleanup_dark (candidate tree), cleanup_report_dark and settings_cleanup_dark.
+Step 5 adds startup_banner_dark (launch banner). Step 10b adds cleanup_dark (candidate tree), cleanup_report_dark and settings_cleanup_dark.
 A temporary CLEANNAME_HOME and temporary folders are used.
 """
 
@@ -108,6 +108,34 @@ def _scan_shots(window, app, work: Path, out: Path) -> None:
     dialog.set_progress(0, 0)
     _grab(dialog, app, out / "scan_dialog.png")
     dialog.deleteLater()
+
+
+def _banner_shot(app, work: Path, out: Path) -> None:
+    """The non-modal launch banner above the DropZone (real index walks: baseline, then news)."""
+    from cleanname.core.config import Settings
+    from cleanname.ui.main_window import MainWindow
+
+    shortcuts = [work / "downloads", work / "library"]
+    first = MainWindow(Settings(bookmarks=[str(p) for p in shortcuts]), state_path=work / "home" / "ui_b1.json")
+    first.run_startup_verify()
+    while first._startup_check:
+        app.processEvents()
+        time.sleep(0.02)
+    first.close()
+    for rel in ("library/Dune (2021)/Dune (2021).mkv", "library/Dune (2021)/Dune (2021).srt",
+                "library/Oppenheimer.2023.1080p.WEB-DL-GRP.mkv"):
+        target = work / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"x")
+    win = MainWindow(Settings(bookmarks=[str(p) for p in shortcuts]), state_path=work / "home" / "ui_b2.json")
+    win.resize(1280, 800)
+    win.run_startup_verify()
+    while win._startup_check:
+        app.processEvents()
+        time.sleep(0.02)
+    print("banner:", win.banner.label.text())
+    _grab(win, app, out / "startup_banner_dark.png")
+    win.close()
 
 
 def _extra_shots(dark, app, work: Path, out: Path) -> None:
@@ -256,6 +284,7 @@ def main() -> int:
     dark.shortcuts.select_path(None)
     _scan_shots(dark, app, work, out)
     _extra_shots(dark, app, work, out)
+    _banner_shot(app, work, out)
     _cleanup_shots(app, work, out)
     _set_scheme(app, dark=False)
     _cleanup_shots(app, work, out, dark=False)

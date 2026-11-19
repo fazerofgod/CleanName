@@ -186,59 +186,30 @@ def test_verify_all_gives_each_shortcut_its_badge(window: MainWindow, qtbot, dl:
 
 def test_startup_setting_is_persisted_and_edited_in_general_tab(tmp_path: Path) -> None:
     settings = Settings()
-    assert settings.verify_shortcuts_on_startup is False
+    assert settings.verify_shortcuts_on_startup is True
     dialog = PreferencesDialog(settings, neurelease_available=False)
     assert dialog.tabs.tabText(0) == "General"
     assert dialog.startup_verify_check.text() == "Verify shortcuts contents on startup"
-    dialog.startup_verify_check.setChecked(True)
+    assert dialog.startup_verify_check.isChecked()
+    dialog.startup_verify_check.setChecked(False)
     new = dialog.result_settings()
-    assert new.verify_shortcuts_on_startup
+    assert not new.verify_shortcuts_on_startup
     save_settings(new)
-    assert load_settings().verify_shortcuts_on_startup is True
+    assert load_settings().verify_shortcuts_on_startup is False  # an explicit choice is kept
 
 
 def test_startup_verify_off_does_nothing(window: MainWindow, dl: Path) -> None:
+    window.settings.verify_shortcuts_on_startup = False
     window.add_shortcuts([dl])
     assert window.run_startup_verify() is False and not window.is_busy
 
 
-def test_startup_verify_shows_window_only_for_new_items(window: MainWindow, qtbot, dl: Path,
-                                                        monkeypatch) -> None:
-    shown: list[dict] = []
-    monkeypatch.setattr(NewItemsDialog, "exec", lambda self: shown.append(self._new) or 1)
-    monkeypatch.setattr(NewItemsDialog, "__init__", _recording_init(NewItemsDialog.__init__))
-    window.settings.verify_shortcuts_on_startup = True
+def test_startup_check_is_quiet_and_never_busy(window: MainWindow, qtbot, dl: Path) -> None:
     window.add_shortcuts([dl])
     assert window.run_startup_verify()
-    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
-    assert window._scan_dialog is None  # no modal sheet
-    assert len(shown) == 1 and list(shown[0]) == [str(dl)]
-    assert window.session.items  # "Show" keeps them
-    # same state again: nothing new -> no window, discreet message, list left empty
-    window.session.clear()
-    window.model.reset()
-    assert window.run_startup_verify()
-    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
-    assert len(shown) == 1
-    assert window.statusBar().currentMessage() == "Shortcuts verified: nothing new"
-    assert not window.session.items
-
-
-def test_startup_dismiss_removes_the_items(window: MainWindow, qtbot, dl: Path, monkeypatch) -> None:
-    monkeypatch.setattr(NewItemsDialog, "exec", lambda self: 0)
-    window.settings.verify_shortcuts_on_startup = True
-    window.add_shortcuts([dl])
-    window.run_startup_verify()
-    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
-    assert not window.session.items
-    assert window.shortcut_state.get(str(dl)).pending  # remembered: not "new" next time
-
-
-def _recording_init(original):
-    def init(self, new_items, parent=None):
-        original(self, new_items, parent)
-        self._new = new_items
-    return init
+    assert not window.is_busy and window._scan_dialog is None  # no lock, no modal sheet
+    qtbot.waitUntil(lambda: not window._startup_check, timeout=30000)
+    assert not window.session.items and not window.banner.isVisibleTo(window)  # first walk: baseline
 
 
 def test_new_items_report_is_capped_at_50(qtbot) -> None:
@@ -250,6 +221,9 @@ def test_new_items_report_is_capped_at_50(qtbot) -> None:
     qtbot.addWidget(dialog)
     assert dialog.windowTitle() == "New items detected"
     assert dialog.show_button.text() == "Show" and dialog.dismiss_button.text() == "Dismiss"
+    details = NewItemsDialog(items, details_only=True)
+    qtbot.addWidget(details)
+    assert details.dismiss_button.text() == "Close" and details.show_button.isHidden()
 
 
 # -- bug: « The verification: und » ----------------------------------------------------------------

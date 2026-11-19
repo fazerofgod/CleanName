@@ -1,4 +1,4 @@
-"""« New items detected » window shown after the startup verification (presentation only)."""
+"""« New items detected » window: details of what the launch check found (presentation only)."""
 
 from __future__ import annotations
 
@@ -36,7 +36,8 @@ class NewItemsDialog(QDialog):
     ``Show`` accepts (the window keeps those items and comes to the front), ``Dismiss`` rejects.
     """
 
-    def __init__(self, new_items: dict[str, list[str]], parent: QWidget | None = None) -> None:
+    def __init__(self, new_items: dict[str, list[str]], parent: QWidget | None = None, *,
+                 details_only: bool = False) -> None:
         super().__init__(parent)
         self.setWindowTitle(TITLE)
         self.setMinimumSize(520, 360)
@@ -51,20 +52,21 @@ class NewItemsDialog(QDialog):
         font.setPointSize(font.pointSize() + 3)
         self.title_label.setFont(font)
         noun = "item" if total == 1 else "items"
+        where = f"{len(new_items)} {'shortcut' if len(new_items) == 1 else 'shortcuts'}"
         self.summary_label = QLabel(
-            f"{total} new {noun} to rename in {len(new_items)} "
-            f"{'shortcut' if len(new_items) == 1 else 'shortcuts'}.")
+            f"{total} new {noun} in {where}." if details_only else f"{total} new {noun} to rename in {where}.")
         self.summary_label.setWordWrap(True)
         self.report = QPlainTextEdit(report_text(new_items))
         self.report.setReadOnly(True)
         self.report.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.show_button = ApplyButton("Show")
-        self.show_button.setDefault(True)
-        self.dismiss_button = ControlButton("Dismiss")
+        self.show_button.setDefault(not details_only)
+        self.dismiss_button = ControlButton("Close" if details_only else "Dismiss")
         row = QHBoxLayout()
         row.addStretch(1)
         row.addWidget(self.dismiss_button)
         row.addWidget(self.show_button)
+        self.show_button.setVisible(not details_only)
         for widget in (self.title_label, self.summary_label):
             layout.addWidget(widget)
         layout.addWidget(self.report, 1)
