@@ -13,8 +13,13 @@ HEADER_V_MARGIN = 12
 SEARCH_WIDTH = 220
 
 
-def apply_text(count: int) -> str:
-    """Label of the Apply button: ``Apply N changes`` (``Apply 1 change``), ``Nothing to apply`` at 0."""
+def apply_text(count: int | None) -> str:
+    """Label of the Apply button: ``Apply N changes`` (``Apply 1 change``), ``Nothing to apply`` at 0.
+
+    ``None``: the plan is being checked in the background (``Checking…``).
+    """
+    if count is None:
+        return "Checking…"
     if count <= 0:
         return "Nothing to apply"
     return f"Apply {count} change" if count == 1 else f"Apply {count} changes"
@@ -72,7 +77,7 @@ class HeaderBar(QWidget):
     def menu(self) -> QMenu | None:
         return self._menu
 
-    def set_pending(self, count: int) -> None:
+    def set_pending(self, count: int | None) -> None:
         self.apply_button.setText(apply_text(count))
         self.apply_button.updateGeometry()
 

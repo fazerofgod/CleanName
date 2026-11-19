@@ -15,6 +15,7 @@ from cleanname.core.cleanup import CleanupReport, quarantine_roots, list_quarant
 from cleanname.core.history import HistoryStore
 from cleanname.core.library_index import IndexResult, LibraryIndex
 from cleanname.core.models import FileRole, MediaItem
+from cleanname.core.planner import PlanCancelled
 from cleanname.core.session import RowNode, Session
 
 log = logging.getLogger(__name__)
@@ -61,6 +62,15 @@ class AnalysisWorker(QObject):
 
     Call the task methods from the UI thread; results come back through signals. The worker
     never touches the disk itself: renames go through ``Session.apply`` (the executor).
+
+    Content-type changes: every write to the session stays on this thread, in call order (the
+    queued signals are a FIFO command queue). A change is applied at once and cheaply
+    (:meth:`set_content_type`: the group is re-analysed locally, the plan is NOT rebuilt) and the
+    UI repaints the row from ``type_applied``. The full plan (disk conflicts, Apply count) is
+    rebuilt by :meth:`refresh_plan_later` once the UI has been quiet for a while. A request carries
+    a generation number; :meth:`note_change` (called from the UI thread at every change) makes a
+    running or queued request of an older generation stop at the next operation, so the queue never
+    waits for a slow plan on a network volume.
     """
 
     progress = Signal(int, int, str)
@@ -70,7 +80,9 @@ class AnalysisWorker(QObject):
     apply_finished = Signal(object)  # ExecutionReport
     auto_cleanup_finished = Signal(object)  # (CleanupReport, ExecutionReport | None), before the renames
     undo_finished = Signal(object)  # ExecutionReport | None
-    edit_finished = Signal(object)  # EditResult (content type, reset names, remove)
+    edit_finished = Signal(object)  # EditResult (reset names, remove)
+    type_applied = Signal(object)  # EditResult of a content-type change (plan not rebuilt yet)
+    plan_ready = Signal(int)  # generation of a finished full plan (stale ones are never reported)
     finished = Signal(bool)  # cancelled
     failed = Signal(str)
 
@@ -81,6 +93,8 @@ class AnalysisWorker(QObject):
     _request_undo = Signal(object)
     _request_undo_batch = Signal(object, str)
     _request_edit = Signal(str, object, object)
+    _request_type = Signal(object, object)
+    _request_plan = Signal(int)
 
     def __init__(self, session: Session, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -90,6 +104,7 @@ class AnalysisWorker(QObject):
         self._buffer = ScanActivity()
         self._last_flush = 0.0
         self._phase = ""
+        self._latest_gen = 0  # newest plan generation wanted (written by the UI thread, read here)
         self._request_add.connect(self._run_add)
         self._request_reanalyze.connect(self._run_reanalyze)
         self._request_verify.connect(self._run_verify)
@@ -97,6 +112,8 @@ class AnalysisWorker(QObject):
         self._request_undo.connect(self._run_undo)
         self._request_undo_batch.connect(self._run_undo_batch)
         self._request_edit.connect(self._run_edit)
+        self._request_type.connect(self._run_type)
+        self._request_plan.connect(self._run_plan)
 
     # -- UI-thread API -----------------------------------------------------------------------
     def add_paths(self, paths: list[Path], allow_exceed_limit: bool = False,
@@ -128,9 +145,17 @@ class AnalysisWorker(QObject):
         self._cancel.clear()
         self._request_undo_batch.emit(history, batch_id)
 
+    def note_change(self, generation: int) -> None:
+        """The UI changed something: plan requests of an older generation are obsolete (thread-safe)."""
+        self._latest_gen = generation
+
     def set_content_type(self, ids: list[str], key: str | None) -> None:
-        """Set the content type of ``ids`` (one plan refresh for all of them), off the UI thread."""
-        self._request_edit.emit(EDIT_CONTENT, list(ids), key)
+        """Set the content type of ``ids`` and re-analyse their groups (no plan rebuild), queued."""
+        self._request_type.emit(list(ids), key)
+
+    def refresh_plan_later(self, generation: int) -> None:
+        """Rebuild the whole plan unless a newer change arrives first; ``plan_ready`` reports it."""
+        self._request_plan.emit(generation)
 
     def reset_names(self, ids: list[str]) -> None:
         """Forget the manual name of ``ids``."""
@@ -270,6 +295,35 @@ class AnalysisWorker(QObject):
             self.edit_finished.emit(EditResult(kind, touched, rows, elapsed))
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The edit", exc)
+
+    @Slot(object, object)
+    def _run_type(self, ids: list[str], value: str | None) -> None:
+        try:
+            started = time.perf_counter()
+            changed = self.session.set_content_types(ids, value)
+            rows = self.session.tree()
+            touched = list(dict.fromkeys([*ids, *(i.id for i in changed)]))
+            elapsed = time.perf_counter() - started
+            log.debug("type change on %d item(s): %.1f ms", len(ids), elapsed * 1000)
+            self.type_applied.emit(EditResult(EDIT_CONTENT, touched, rows, elapsed))
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            self._fail("The content type change", exc)
+
+    @Slot(int)
+    def _run_plan(self, generation: int) -> None:
+        def obsolete() -> bool:
+            return generation != self._latest_gen
+
+        try:
+            if obsolete():
+                return
+            self.session.refresh_plan(cancel=obsolete)
+            if not obsolete():
+                self.plan_ready.emit(generation)
+        except PlanCancelled:
+            log.debug("plan refresh %d abandoned (a newer change arrived)", generation)
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            self._fail("The plan check", exc)
 
     @Slot(object)
     def _run_verify(self, bookmarks: list[str] | None) -> None:

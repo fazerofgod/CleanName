@@ -511,6 +511,20 @@ def indicator_images(t: Theme) -> dict[str, str]:
     return paths
 
 
+def paint_check_indicator(p: QPainter, x: float, y: float, state: str, t: Theme | None = None) -> None:
+    """Paint one indicator (``unchecked``, ``checked`` or ``partial``) with its top-left at (x, y)."""
+    img = _indicator_image(t or current_theme(), state, 2)
+    img.setDevicePixelRatio(2)
+    p.drawImage(QPointF(x, y), img)
+
+
+def paint_check_indicator(p: QPainter, x: float, y: float, state: str, t: Theme | None = None) -> None:
+    """Paint one indicator (``unchecked``, ``checked`` or ``partial``) with its top-left at (x, y)."""
+    img = _indicator_image(t or current_theme(), state, 2)
+    img.setDevicePixelRatio(2)
+    p.drawImage(QPointF(x, y), img)
+
+
 def check_indicator_css(t: Theme, views: str = "QTreeView, QTableView") -> str:
     """Check boxes drawn as images (rounded box, white tick / dash on the accent colour)."""
     img = indicator_images(t)

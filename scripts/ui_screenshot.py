@@ -333,6 +333,20 @@ def _nav_shots(app, work: Path, out: Path) -> None:
     window.tree.expandAll()
     _grab(window, app, out / "nav_shortcut_dark.png")
     _grab(window.header, app, out / "header_icons_dark.png")
+    # check boxes: a few rows unchecked, Apply shows the remaining count
+    from PySide6.QtCore import QModelIndex, Qt
+
+    def rows(parent=QModelIndex()):
+        for r in range(window.proxy.rowCount(parent)):
+            index = window.proxy.index(r, 0, parent)
+            yield index
+            yield from rows(index)
+
+    for index in rows():
+        name = window.model.node_item(window.proxy.mapToSource(index)).source.name
+        if name.startswith("Oppenheimer"):
+            window.proxy.setData(index, Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole)
+    _grab(window, app, out / "checkboxes_dark.png")
     window.close()
 
 

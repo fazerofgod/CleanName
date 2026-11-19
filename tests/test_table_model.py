@@ -53,15 +53,17 @@ def _col(model: FileTreeModel, index: QModelIndex, key: str) -> QModelIndex:
     return model.index(index.row(), model.column_of(key), index.parent())
 
 
-def test_columns_have_no_checkbox_and_expose_content_type(session: Session) -> None:
+def test_columns_have_no_include_column_and_expose_content_type(session: Session) -> None:
     model = FileTreeModel(session)
     assert model.columns() == ["original", "transformed", "content", "status", "confidence", "warnings"]
     assert "include" not in FILE_COLUMNS
     assert [model.headerData(c, Qt.Orientation.Horizontal) for c in range(3)] == [
         "Original name", "Transformed name", "Content type"]
-    index = model.index(0, 0)
-    assert model.data(index, Qt.ItemDataRole.CheckStateRole) is None
-    assert not model.flags(index) & Qt.ItemFlag.ItemIsUserCheckable
+    index = model.index(0, 0)  # the selection check box lives on the first column only
+    assert model.data(index, Qt.ItemDataRole.CheckStateRole) is not None
+    assert model.flags(index) & Qt.ItemFlag.ItemIsUserCheckable
+    assert model.data(model.index(0, 1), Qt.ItemDataRole.CheckStateRole) is None
+    assert not model.flags(model.index(0, 1)) & Qt.ItemFlag.ItemIsUserCheckable
 
 
 def test_tree_parents_children_and_sample_is_a_child(session: Session) -> None:

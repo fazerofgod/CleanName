@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -130,6 +130,9 @@ _STATUS_FILTER_SETS = {
     "unchanged": {ItemStatus.UNCHANGED},
     "excluded": {ItemStatus.EXCLUDED},
 }
+
+
+PENDING_CHECK_LABEL = "Checking…"  # disk conflicts of a group changed since the last plan: not known yet
 
 
 # -- presentation helpers (pure) -------------------------------------------------------------
@@ -288,6 +291,36 @@ class ResetCoalescer(QObject):
             callback()
 
 
+class _NodeItems(Mapping):
+    """Read-only ``id -> MediaItem`` view over the rows of a FileTreeModel (no copy)."""
+
+    def __init__(self, nodes: Callable[[], dict[str, _Node]]) -> None:
+        self._nodes = nodes
+
+    def __getitem__(self, key: str) -> MediaItem:
+        return self._nodes()[key].item
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._nodes())
+
+    def __len__(self) -> int:
+        return len(self._nodes())
+
+
+def to_check_state(states: list[bool]) -> Qt.CheckState | None:
+    """Tri-state of several check flags (None when there is nothing to check)."""
+    if not states:
+        return None
+    if all(states):
+        return Qt.CheckState.Checked
+    return Qt.CheckState.Unchecked if not any(states) else Qt.CheckState.PartiallyChecked
+
+
+def is_checked_value(value) -> bool:
+    """Is the value given to ``setData`` for the CheckStateRole the Checked state?"""
+    return int(getattr(value, "value", value)) == Qt.CheckState.Checked.value
+
+
 class FileTreeModel(QAbstractItemModel):
     """One parent row per movie, episode or orphan file; extras and sidecars are its children."""
 
@@ -295,8 +328,8 @@ class FileTreeModel(QAbstractItemModel):
     edited = Signal()
     #: deferred mode: the content type of ``(item ids, key)`` is to be set by a background task
     content_type_requested = Signal(object, object)
-    #: an edit was attempted while a background task still runs (it is ignored)
-    edit_rejected = Signal()
+    #: the selection (check boxes) changed: the Apply count must be recomputed
+    checks_changed = Signal()
 
     def __init__(self, session: Session, parent=None) -> None:
         super().__init__(parent)
@@ -309,6 +342,7 @@ class FileTreeModel(QAbstractItemModel):
         self._pending = False
         self._coalescer = ResetCoalescer(self)
         self._pending_rows: list[RowNode] | None = None
+        self._items = _NodeItems(lambda: self._by_id)
         self.reset()
 
     def set_deferred(self, deferred: bool) -> None:
@@ -316,12 +350,8 @@ class FileTreeModel(QAbstractItemModel):
         self._deferred = deferred
 
     def set_pending(self, pending: bool) -> None:
-        """A background edit is running: the cells keep their look but refuse new edits."""
+        """A short background edit is running: content types can still be chosen (they are queued)."""
         self._pending = pending
-
-    @property
-    def edit_pending(self) -> bool:
-        return self._pending
 
     def set_coalescer(self, coalescer: ResetCoalescer) -> None:
         self._coalescer = coalescer
@@ -448,6 +478,45 @@ class FileTreeModel(QAbstractItemModel):
                 self.dataChanged.emit(self.index(0, 0, parent),
                                       self.index(len(node.children) - 1, last, parent))
 
+    # -- selection (check boxes) ---------------------------------------------------------------
+    def _owners(self, nodes: list[_Node], include_children: bool = True) -> list[MediaItem]:
+        """Items that carry the check of ``nodes`` and their descendants (checkable ones only)."""
+        found: dict[str, MediaItem] = {}
+        stack = list(nodes)
+        while stack:
+            node = stack.pop()
+            owner = self.session.check_owner(node.item, self._items)
+            if owner.id not in found and self.session.is_checkable(owner, self._items):
+                found[owner.id] = owner
+            if include_children:
+                stack.extend(node.children)
+        return list(found.values())
+
+    def check_state_of_items(self, items: list[MediaItem], *,
+                             include_children: bool = True) -> Qt.CheckState | None:
+        """Tri-state of the rows of ``items`` (and their children); None when nothing is checkable."""
+        nodes = [n for n in (self._by_id.get(i.id) for i in items) if n is not None]
+        owners = self._owners(nodes, include_children)
+        return to_check_state([self.session.is_checked(o, self._items) for o in owners])
+
+    def set_items_checked(self, items: list[MediaItem], value: bool, *,
+                          include_children: bool = True) -> None:
+        """Check or uncheck the rows of ``items`` and their children (a parent acts on its children)."""
+        self.session.set_checked(self.subtree_items(items) if include_children else items, value)
+        self.refresh_checks()
+        self.checks_changed.emit()
+
+    def refresh_checks(self) -> None:
+        """Repaint every check box (one dataChanged per sibling group)."""
+        roles = [Qt.ItemDataRole.CheckStateRole]
+        if self._roots:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self._roots) - 1, 0), roles)
+        for node in self._roots:
+            if node.children:
+                parent = self.createIndex(node.row, 0, node)
+                self.dataChanged.emit(self.index(0, 0, parent),
+                                      self.index(len(node.children) - 1, 0, parent), roles)
+
     def _after_edit(self, changed: list[MediaItem]) -> None:
         self.session.refresh_plan()
         self.refresh_all()
@@ -478,10 +547,7 @@ class FileTreeModel(QAbstractItemModel):
         current = item.content_override if item.content_override is not None else content_key(item)
         if not is_video(item) or key == current:
             return False
-        if self._pending:
-            self.edit_rejected.emit()
-            return False
-        if not self._editable:
+        if not self._editable and not self._pending:
             return False
         if self._deferred:
             self.content_type_requested.emit([item.id], key)
@@ -533,13 +599,23 @@ class FileTreeModel(QAbstractItemModel):
         flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
         key = FILE_COLUMNS[index.column()]
         item = index.internalPointer().item
-        if self._editable and (key == COL_TRANSFORMED or (key == COL_CONTENT and is_video(item))):
+        if (self._editable and key == COL_TRANSFORMED) or (
+                (self._editable or self._pending) and key == COL_CONTENT and is_video(item)):
             flags |= Qt.ItemFlag.ItemIsEditable
+        if self._editable and key == COL_ORIGINAL and self._owners([index.internalPointer()]):
+            flags |= Qt.ItemFlag.ItemIsUserCheckable
         return flags
 
     def setData(self, index: QModelIndex | QPersistentModelIndex, value,
                 role: int = Qt.ItemDataRole.EditRole) -> bool:
-        if not index.isValid() or role != Qt.ItemDataRole.EditRole:
+        if not index.isValid():
+            return False
+        if role == Qt.ItemDataRole.CheckStateRole:
+            if FILE_COLUMNS[index.column()] != COL_ORIGINAL or not self._editable:
+                return False
+            self.set_items_checked([index.internalPointer().item], is_checked_value(value))
+            return True
+        if role != Qt.ItemDataRole.EditRole:
             return False
         item = index.internalPointer().item
         key = FILE_COLUMNS[index.column()]
@@ -574,7 +650,13 @@ class FileTreeModel(QAbstractItemModel):
                     and (item.group_id or "").startswith("show:"))
         if role == EditableTypeRole:
             return key == COL_CONTENT and is_video(item) and (self._editable or self._pending)
+        if role == Qt.ItemDataRole.CheckStateRole:
+            if key != COL_ORIGINAL:
+                return None
+            return self.check_state_of_items([item])
         if role == Qt.ItemDataRole.DisplayRole:
+            if key == COL_STATUS and item.id in self.session.pending_check:
+                return PENDING_CHECK_LABEL
             return self._display(item, key)
         if role == Qt.ItemDataRole.EditRole:
             return item.final_name if key == COL_TRANSFORMED else None
@@ -753,12 +835,15 @@ class FolderTableModel(QAbstractTableModel):
     """Folders that will be renamed, then the folders that will be created (virtual rows)."""
 
     edited = Signal()
+    #: the selection (check boxes) changed: the Apply count must be recomputed
+    checks_changed = Signal()
 
     def __init__(self, session: Session, parent=None) -> None:
         super().__init__(parent)
         self.session = session
         self._rows: list[FolderRow] = []
         self._editable = True
+        self._checks: dict[str, bool] = {}  # folder item id -> checked (checkable folders only)
         self.reset()
 
     @staticmethod
@@ -768,7 +853,33 @@ class FolderTableModel(QAbstractTableModel):
     def reset(self) -> None:
         self.beginResetModel()
         self._rows = self.session.folder_rows()
+        self._load_checks()
         self.endResetModel()
+
+    def _load_checks(self) -> None:
+        session = self.session
+        by_id = session.item_map()
+        dependents = session.dependents_by_folder(by_id)
+        self._checks = {
+            row.item.id: session.is_checked(row.item, by_id, dependents=dependents)
+            for row in self._rows
+            if row.item is not None and not row.virtual and session.is_checkable(row.item, by_id)}
+
+    def check_state_of_rows(self, rows: list[FolderRow]) -> Qt.CheckState | None:
+        """Tri-state of ``rows`` (None when none of them has a check box)."""
+        return to_check_state([self._checks[r.item.id] for r in rows
+                               if r.item is not None and r.item.id in self._checks])
+
+    def set_rows_checked(self, rows: list[FolderRow], value: bool) -> None:
+        self.session.set_checked([r.item for r in rows if r.item is not None], value)
+        self.refresh_checks()
+        self.checks_changed.emit()
+
+    def refresh_checks(self) -> None:
+        self._load_checks()
+        if self._rows:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self._rows) - 1, 0),
+                                  [Qt.ItemDataRole.CheckStateRole])
 
     def set_editable(self, editable: bool) -> None:
         self._editable = editable
@@ -807,11 +918,21 @@ class FolderTableModel(QAbstractTableModel):
         if self._editable and FOLDER_COLUMNS[index.column()] == COL_TRANSFORMED and not row.virtual \
                 and row.item is not None:
             flags |= Qt.ItemFlag.ItemIsEditable
+        if self._editable and FOLDER_COLUMNS[index.column()] == COL_ORIGINAL and row.item is not None \
+                and row.item.id in self._checks:
+            flags |= Qt.ItemFlag.ItemIsUserCheckable
         return flags
 
     def setData(self, index: QModelIndex | QPersistentModelIndex, value,
                 role: int = Qt.ItemDataRole.EditRole) -> bool:
-        if not index.isValid() or role != Qt.ItemDataRole.EditRole:
+        if not index.isValid():
+            return False
+        if role == Qt.ItemDataRole.CheckStateRole:
+            if not self.flags(index) & Qt.ItemFlag.ItemIsUserCheckable:
+                return False
+            self.set_rows_checked([self._rows[index.row()]], is_checked_value(value))
+            return True
+        if role != Qt.ItemDataRole.EditRole:
             return False
         if not self.flags(index) & Qt.ItemFlag.ItemIsEditable:
             return False
@@ -838,6 +959,10 @@ class FolderTableModel(QAbstractTableModel):
         key = FOLDER_COLUMNS[index.column()]
         if role == ItemRole:
             return row
+        if role == Qt.ItemDataRole.CheckStateRole:
+            if key != COL_ORIGINAL or row.item is None or row.item.id not in self._checks:
+                return None
+            return Qt.CheckState.Checked if self._checks[row.item.id] else Qt.CheckState.Unchecked
         if role in (Qt.ItemDataRole.DisplayRole, SortRole):
             text = (row.path.name if not row.virtual else _DASH) if key == COL_ORIGINAL \
                 else self.transformed_text(row)

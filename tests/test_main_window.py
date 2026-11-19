@@ -185,7 +185,7 @@ def test_content_type_delegate_edit_and_paint(window: MainWindow, qtbot, dl: Pat
     assert [editor.itemText(i) for i in range(6)] == [
         "Movie", "Episode", "Movie version", "Personal / Home video", "Special", "Trailer"]
     editor.setCurrentIndex(editor.findData("behindthescenes"))
-    with wait_worker(qtbot, window.worker.edit_finished):
+    with wait_worker(qtbot, window.worker.type_applied):
         delegate.setModelData(editor, window.proxy, reel)
     qtbot.waitUntil(lambda: not window.is_busy)
     reel = _index(window, "Gag Reel.mkv", col)  # the tree may have been rebuilt
@@ -218,7 +218,7 @@ def test_single_click_opens_the_combo(window: MainWindow, qtbot, dl: Path) -> No
     editor = window.tree.viewport().findChild(QComboBox)
     assert editor is not None and editor.currentText() == "Other"
     editor.setCurrentIndex(editor.findData("trailer"))
-    with wait_worker(qtbot, window.worker.edit_finished):
+    with wait_worker(qtbot, window.worker.type_applied):
         editor.activated.emit(editor.currentIndex())
     qtbot.waitUntil(lambda: not window.tree.is_editing() and not window.is_busy, timeout=3000)
     reel = _index(window, "Gag Reel.mkv", col)

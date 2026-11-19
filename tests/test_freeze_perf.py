@@ -125,52 +125,115 @@ class FsMeter:
         return call
 
 
-def test_content_type_choice_does_not_block_the_ui(big_window: MainWindow, qtbot, monkeypatch) -> None:
+def _count_plans(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    calls: list[int] = []
+    real = Session.refresh_plan
+
+    def counting(self, *args, **kwargs):
+        calls.append(1)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Session, "refresh_plan", counting)
+    return calls
+
+
+def test_content_type_choice_shows_the_new_name_at_once(big_window: MainWindow, qtbot, monkeypatch) -> None:
     win = big_window
     assert len(win.session.items) > 2900
     meter = FsMeter(monkeypatch)
+    plans = _count_plans(monkeypatch)
     resets: list[int] = []
     win.model.modelReset.connect(lambda: resets.append(1))
     editor, _delegate = _open_editor(win, "Gag Reel.mkv")
     editor.setCurrentIndex(editor.findData("trailer"))
+    item = win.model.node_item(win.proxy.mapToSource(_index(win, "Gag Reel.mkv")))
+    shown = lambda: _index(win, "Gag Reel.mkv", 1).data() == "Gag Reel-trailer.mkv"  # noqa: E731
 
     meter.active = True
     started = time.perf_counter()
     editor.activated.emit(editor.currentIndex())
-    QApplication.processEvents()  # the deferred commit runs here
-    slot_seconds = time.perf_counter() - started
-    main_calls = meter.main_calls
-    assert win.is_busy  # handed over to the worker
-    assert slot_seconds < 0.150
-    assert main_calls <= 20
-
-    qtbot.waitUntil(lambda: not win.is_busy, timeout=60000)
-    qtbot.wait(50)
+    while not shown() and time.perf_counter() - started < 5:
+        QApplication.processEvents()
+    seconds = time.perf_counter() - started
     meter.active = False
+    assert shown() and item.final_name == "Gag Reel-trailer.mkv"
+    assert seconds < 0.050, seconds  # the row is repainted well before any plan check
+    assert meter.main_calls == 0  # no disk access on the UI thread
+    assert not win.is_busy and win.apply_button.text() == "Checking…"
+    assert not win.apply_button.isEnabled() and not plans  # the full plan is not rebuilt yet
+    assert item.id in win.session.pending_check
+    assert _index(win, "Gag Reel.mkv", win.model.column_of("status")).data() == "Checking…"
+
+    qtbot.waitUntil(lambda: win.apply_button.text() != "Checking…", timeout=60000)
+    assert len(plans) == 1 and not win.session.pending_check
     assert len(resets) <= 1
-    item = win.model.node_item(win.proxy.mapToSource(_index(win, "Gag Reel.mkv")))
-    assert item.final_name == "Gag Reel-trailer.mkv"
     pending = win.session.pending_count
     win.session.refresh_plan()
     assert win.session.pending_count == pending
+    assert win.apply_button.text() == f"Apply {pending} changes"
 
 
-def test_clicks_are_ignored_while_the_edit_runs(big_window: MainWindow, qtbot) -> None:
+def test_rapid_changes_cost_one_plan_check(big_window: MainWindow, qtbot, monkeypatch) -> None:
+    win = big_window
+    plans = _count_plans(monkeypatch)
+    names = ["Gag Reel.mkv", "Trailer.mkv"]
+    kinds = ["trailer", "featurette", "scene", "short", "interview"]
+    items = [win.model.node_item(win.proxy.mapToSource(_index(win, n))) for n in names]
+    started = time.perf_counter()
+    for n, kind in enumerate(kinds):  # five clicks, no pause: none is refused
+        win.model.set_content_type(items[n % 2], kind)
+        QApplication.processEvents()
+    assert time.perf_counter() - started < 1
+    assert not win.is_busy and win.apply_button.text() == "Checking…"
+    qtbot.waitUntil(lambda: win.apply_button.text() != "Checking…", timeout=60000)
+    assert len(plans) == 1
+    assert items[0].content_override == "interview" and items[1].content_override == "short"
+    assert items[0].final_name == "Gag Reel-interview.mkv" and items[1].final_name == "Trailer-short.mkv"
+    assert not win.session.pending_check
+
+
+def test_a_new_change_abandons_the_running_plan_check(big_window: MainWindow, qtbot, monkeypatch) -> None:
+    win = big_window
+    win.PLAN_DEBOUNCE_MS = 10
+    gate = threading.Event()
+    started = threading.Event()
+    real = Session.build_plan
+    seen: list[bool] = []
+
+    def slow(self, item_filter=None, *, cancel=None):
+        if cancel is not None and not started.is_set():
+            started.set()
+            gate.wait(5)
+            seen.append(cancel())  # obsolete by now: the next change was announced
+        return real(self, item_filter, cancel=cancel)
+
+    monkeypatch.setattr(Session, "build_plan", slow)
+    reel = win.model.node_item(win.proxy.mapToSource(_index(win, "Gag Reel.mkv")))
+    win.model.set_content_type(reel, "trailer")
+    qtbot.waitUntil(started.is_set, timeout=10000)  # the first check runs (blocked in the worker)
+    win.model.set_content_type(reel, "scene")  # a new change must not wait for it
+    gate.set()
+    qtbot.waitUntil(lambda: win.apply_button.text() != "Checking…", timeout=60000)
+    assert seen == [True]
+    assert reel.final_name == "Gag Reel-scene.mkv"
+
+
+def test_type_change_is_never_refused_during_a_light_edit(big_window: MainWindow, qtbot) -> None:
     win = big_window
     col = win.model.column_of(COL_CONTENT)
     delegate = win.tree.itemDelegateForColumn(col)
     reel = _index(win, "Gag Reel.mkv", col)
-    win._begin_edit_task("Applying the content type…")
-    rejected: list[int] = []
-    win.model.edit_rejected.connect(lambda: rejected.append(1))
+    win._begin_edit_task("Resetting names…")  # a short task: types are still accepted (queued)
     option = QStyleOptionViewItem()
     option.widget = win.tree
     release = QMouseEvent(QEvent.Type.MouseButtonRelease, QPointF(5, 5), QPointF(5, 5),
                           Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton,
                           Qt.KeyboardModifier.NoModifier)
     assert delegate.editorEvent(release, win.proxy, option, reel)
-    assert rejected and not win.tree.is_editing()
-    assert "Please wait" in win.statusBar().currentMessage()
+    qtbot.waitUntil(win.tree.is_editing, timeout=3000)
+    assert "Please wait" not in win.statusBar().currentMessage()
+    win.tree.closePersistentEditor(reel)
+    win.tree.setState(win.tree.State.NoState)
     win._set_busy(False)
     win.model.set_pending(False)
 
@@ -182,9 +245,9 @@ def test_selection_survives_a_structural_edit(big_window: MainWindow, qtbot) -> 
     win.tree.selectionModel().select(
         keep, win.tree.selectionModel().SelectionFlag.ClearAndSelect | win.tree.selectionModel().SelectionFlag.Rows)
     victim = win.model.node_item(win.proxy.mapToSource(_index(win, "Trailer.mkv")))
-    with wait_worker(qtbot, win.worker.edit_finished, timeout=60000):
+    with wait_worker(qtbot, win.worker.type_applied, timeout=60000):
         win.model.set_content_type(victim, "movie")  # a trailer becomes a movie: the tree is rebuilt
-    qtbot.waitUntil(lambda: not win.is_busy, timeout=60000)
+    qtbot.waitUntil(lambda: win.apply_button.text() != "Checking…", timeout=60000)
     qtbot.wait(50)
     selected = win.selected_items()
     assert [i.source.name for i in selected] == [f"{MIXED}.mkv"]
@@ -201,7 +264,7 @@ def test_popup_closed_after_activated_still_commits(big_window: MainWindow, qtbo
     editor.popup_closed.emit()  # scheduled first: it used to win the race
     editor.activated.emit(editor.currentIndex())
     qtbot.waitUntil(lambda: bool(commits), timeout=3000)
-    qtbot.waitUntil(lambda: not win.is_busy, timeout=60000)
+    qtbot.waitUntil(lambda: win.apply_button.text() != "Checking…", timeout=60000)
     assert commits == [editor]
 
 

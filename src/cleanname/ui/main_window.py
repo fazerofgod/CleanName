@@ -149,6 +149,9 @@ class MainWindow(QMainWindow):
 
     reindex_finished = Signal(object)  # list[IndexResult]: every requested shortcut was walked
 
+    #: quiet time after the last content-type change before the full plan is rebuilt (ms)
+    PLAN_DEBOUNCE_MS = 800
+
     def __init__(self, settings: Settings, *, state_path: Path | None = None,
                  history: HistoryStore | None = None, settings_file: Path | None = None,
                  shortcut_state_file: Path | None = None) -> None:
@@ -159,6 +162,10 @@ class MainWindow(QMainWindow):
         self.session = Session(settings, settings_file=settings_file)
         self.history = history or HistoryStore()
         self._busy = False
+        self._plan_gen = 0  # generation of the last change that makes the plan obsolete
+        self._plan_stale = False  # the plan is being (re)checked in the background: Apply says Checking…
+        self._count_cache: tuple | None = None
+        self._dropped_cache: tuple[tuple[Path, ...], list[Path]] | None = None
         self._folders_dirty = False  # the folders list is out of date (rebuilt when it is shown)
         self._keep_selection: tuple[list[str], str | None] | None = None
         self._executing = False  # Apply or Undo running: the window cannot be closed
@@ -214,6 +221,9 @@ class MainWindow(QMainWindow):
         self._coalescer = ResetCoalescer(self)  # one reset per event-loop turn, whoever asks
         self.model.set_coalescer(self._coalescer)
         self.model.set_deferred(True)  # content types are set by the worker, not in the click slot
+        self._plan_timer = QTimer(self)  # debounce of the full plan check after content-type changes
+        self._plan_timer.setSingleShot(True)
+        self._plan_timer.timeout.connect(self._request_plan_check)
         self.proxy = ItemFilterProxy(self)
         self.proxy.setSourceModel(self.model)
         self.folder_model = FolderTableModel(self.session, self)
@@ -341,6 +351,8 @@ class MainWindow(QMainWindow):
             action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             self.tree.addAction(action)
             self.folder_view.addAction(action)
+        self.act_check_all = self._action("Check All", lambda: self.set_source_checked(True))
+        self.act_uncheck_all = self._action("Uncheck All", lambda: self.set_source_checked(False))
         self.act_copy_original = self._action("Copy Original Name", lambda: self._copy(0))
         self.act_copy_new = self._action("Copy New Name", lambda: self._copy(1), "Ctrl+C")
         self.act_copy_source = self._action("Copy Source Path", lambda: self._copy(2), "Ctrl+Alt+C")
@@ -446,6 +458,7 @@ class MainWindow(QMainWindow):
 
     def _edit_actions(self) -> list[QAction | None]:
         return [self.act_edit, self.act_reset, self.act_remove, None,
+                self.act_check_all, self.act_uncheck_all, None,
                 self.act_copy_original, self.act_copy_new, self.act_copy_source,
                 self.act_copy_dest, None, self.act_reveal, self.act_reanalyze_selected]
 
@@ -509,6 +522,8 @@ class MainWindow(QMainWindow):
         self.worker.auto_cleanup_finished.connect(self._on_auto_cleanup_finished)
         self.worker.undo_finished.connect(self._on_undo_finished)
         self.worker.edit_finished.connect(self._on_edit_finished)
+        self.worker.type_applied.connect(self._on_type_applied)
+        self.worker.plan_ready.connect(self._on_plan_ready)
         self.worker.finished.connect(self._on_finished)
         self.worker.failed.connect(self._on_failed)
         self._thread.start()
@@ -591,8 +606,16 @@ class MainWindow(QMainWindow):
         self.tree.collapsed.connect(lambda idx: self._track_expansion(idx, False))
         self.model.edited.connect(self._on_files_edited)
         self.model.content_type_requested.connect(self._request_content_type)
-        self.model.edit_rejected.connect(self._notify_edit_running)
         self.folder_model.edited.connect(self._on_folders_edited)
+        self.model.checks_changed.connect(self._on_checks_changed)
+        self.folder_model.checks_changed.connect(self._on_checks_changed)
+        self.tree.check_toggle_requested.connect(self.toggle_selected_checks)
+        self.folder_view.check_toggle_requested.connect(self.toggle_selected_checks)
+        self.tree.check_header.toggle_requested.connect(self.toggle_visible_checks)
+        self.folder_view.check_header.toggle_requested.connect(self.toggle_visible_checks)
+        for proxy in (self.proxy, self.folder_proxy):
+            for signal in (proxy.modelReset, proxy.layoutChanged, proxy.rowsInserted, proxy.rowsRemoved):
+                signal.connect(self._schedule_header_sync)
         self.dock.visibilityChanged.connect(lambda _v: self._refresh_details())
         self.splitter.splitterMoved.connect(lambda *_: self._sync_sidebar_action())
         self.shortcuts.add_requested.connect(self.add_shortcut_dialog)
@@ -789,9 +812,10 @@ class MainWindow(QMainWindow):
         busy = self._busy
         view = self.active_view if hasattr(self, "tree") else None
         selected = bool(view.selectionModel().selectedRows()) if view is not None else False
-        pending = self._pending_for_source()
+        pending = self._apply_count()
         self.header.set_pending(pending)
-        can_apply = not busy and pending > 0
+        self.apply_button.setToolTip(self._apply_tooltip(pending))
+        can_apply = not busy and pending is not None and pending > 0
         self.apply_button.setEnabled(can_apply)
         self.act_apply.setEnabled(can_apply)
         for action in (self.act_add_files, self.act_add_folder, self.act_undo, self.act_settings,
@@ -805,6 +829,9 @@ class MainWindow(QMainWindow):
         self.act_reanalyze.setEnabled(not busy and bool(self.session.items))
         for action in (self.act_edit, self.act_reset, self.act_reanalyze_selected):
             action.setEnabled(not busy and selected)
+        checks_ok = not busy and view is not None and bool(self.session.items)
+        self.act_check_all.setEnabled(checks_ok)
+        self.act_uncheck_all.setEnabled(checks_ok)
         self.act_remove.setEnabled(not busy and selected and self._view == VIEW_FILES)
         if hasattr(self, "sizes"):
             self.sizes.set_clean_enabled(not busy)
@@ -818,6 +845,10 @@ class MainWindow(QMainWindow):
 
     def _on_model_changed(self) -> None:
         self._sync_central()
+        self._refresh_counts()
+
+    def _refresh_counts(self) -> None:
+        """Title, counters, actions and details (no disk access: safe for a quick repaint of rows)."""
         c = self.model.counts(self._source)
         self.setWindowTitle(f"CleanName — {_plural(c['total'], 'item')}")
         text = (f"{c['total']} items · {c['ready']} ready · {c['review']} need review "
@@ -835,18 +866,45 @@ class MainWindow(QMainWindow):
         kind, path = self._source
         return lambda item: origin_matches(kind, path, item.origin)
 
-    def _pending_for_source(self) -> int:
-        """Operations ready to run in the source on screen."""
-        by_origin = self.session.pending_by_origin
-        kind, path = self._source
-        if kind == SOURCE_DROPS:
-            return by_origin.get(None, 0)
-        if kind == SOURCE_SHORTCUT:
-            return by_origin.get(path, 0)
-        return sum(n for origin, n in by_origin.items() if origin is not None)
+    def _apply_count(self) -> int | None:
+        """Operations Apply would run now: the checked items of the source on screen (None: checking).
+
+        Counted on the cached plan (no disk access): sidecars and folders included, blocked
+        operations excluded. Cached until the plan, the selection, the source or the items change.
+        """
+        if self._plan_stale:
+            return None
+        plan = self.session.plan
+        key = (self.session.user_edits.version, self._source, len(self.session.items))
+        cache = self._count_cache
+        if cache is not None and cache[0] is plan and cache[1] == key:
+            return cache[2]
+        count = self.session.count_pending(self.session.accepted_ids(self._item_filter()))
+        self._count_cache = (plan, key, count)
+        return count
+
+    def _apply_tooltip(self, count: int | None) -> str:
+        """Tooltip of Apply: what the N operations are, e.g. « 2 files · 1 folder »."""
+        base = "Rename the checked items now (⌘↩)"
+        if not count:
+            return base
+        files, folders = self.session.count_breakdown(self.session.accepted_ids(self._item_filter()))
+        parts = [f"{files} file{'s' if files != 1 else ''}"] if files else []
+        if folders:
+            parts.append(f"{folders} folder{'s' if folders != 1 else ''}")
+        return f"{base}\n{' · '.join(parts)}"
+
+    def _apply_filter(self):
+        """Predicate selecting exactly what Apply runs: checked items of the source on screen."""
+        accepted = self.session.accepted_ids(self._item_filter())
+        return lambda item: item.id in accepted
 
     def _dropped_dirs(self) -> list[Path]:
-        return [p for p in self.session.input_paths if p.is_dir()]
+        """Dropped folders; the answer is kept until the next task ends (no disk access on a repaint)."""
+        paths = tuple(self.session.input_paths)
+        if self._dropped_cache is None or self._dropped_cache[0] != paths:
+            self._dropped_cache = (paths, [p for p in paths if p.is_dir()])
+        return list(self._dropped_cache[1])
 
     def _source_roots(self) -> list[Path] | None:
         """Folders of the source on screen (None for All: every root)."""
@@ -920,7 +978,8 @@ class MainWindow(QMainWindow):
 
     # -- background edits (content type, reset names, remove) --------------------------------
     def _begin_edit_task(self, message: str) -> None:
-        """Light busy state: no dialog, the rows stay visible but refuse new edits."""
+        """Light busy state: no dialog; content types can still be chosen (queued after the task)."""
+        self._abandon_plan_check()
         self._set_busy(True)
         self.model.set_pending(True)
         self.cancel_button.setVisible(False)
@@ -929,14 +988,55 @@ class MainWindow(QMainWindow):
         self.statusBar().clearMessage()
 
     def _request_content_type(self, ids: list[str], key: str | None) -> None:
-        if self._busy:
-            self._notify_edit_running()
-            return
-        self._begin_edit_task("Applying the content type…")
+        """Queue a content-type change on the worker; it never blocks and is never refused.
+
+        The row is repainted as soon as the worker has re-analysed the group (``type_applied``).
+        The full plan is rebuilt in the background once the changes stop for PLAN_DEBOUNCE_MS;
+        until then Apply reads « Checking… ».
+        """
+        self._invalidate_plan()
         self.worker.set_content_type(ids, key)
 
-    def _notify_edit_running(self) -> None:
-        self.statusBar().showMessage("Please wait: the previous change is still being applied…", 4000)
+    def _invalidate_plan(self) -> None:
+        """The plan is obsolete: stop whatever checks it, mark Apply as checking, restart the debounce."""
+        self._plan_gen += 1
+        self.worker.note_change(self._plan_gen)  # a running or queued older plan check stops
+        self._plan_stale = True
+        self._plan_timer.start(self.PLAN_DEBOUNCE_MS)
+        self._update_actions()
+
+    def _abandon_plan_check(self) -> None:
+        """A task that rebuilds the plan itself starts: the pending check is void."""
+        self._plan_gen += 1
+        self.worker.note_change(self._plan_gen)
+        self._plan_timer.stop()
+        self._plan_stale = False
+
+    def _request_plan_check(self) -> None:
+        self.worker.refresh_plan_later(self._plan_gen)
+
+    @Slot(object)
+    def _on_type_applied(self, result: EditResult) -> None:
+        """A content-type change was applied by the worker: repaint the rows (plan check still pending)."""
+        current = self._current_item() if self._view == VIEW_FILES else None
+        keep = ([i.id for i in self.selected_items()], current.id if current is not None else None)
+        structure = self.model.apply_edit_result(result.ids, result.rows)
+        self._reset_folders(coalesce=True)
+        if structure:
+            self._keep_selection = keep
+            self._coalescer.request(self, self._finish_edit_view)  # after the model reset
+        else:
+            self._refresh_counts()
+
+    @Slot(int)
+    def _on_plan_ready(self, generation: int) -> None:
+        """The full plan of ``generation`` is known: conflicts and the Apply count are exact again."""
+        if generation != self._plan_gen:
+            return
+        self._plan_stale = False
+        self.model.refresh_all()
+        self._reset_folders(coalesce=True)
+        self._refresh_counts()
 
     @Slot(object)
     def _on_edit_finished(self, result: EditResult) -> None:
@@ -977,6 +1077,81 @@ class MainWindow(QMainWindow):
             index = self.proxy.mapFromSource(self.model.index_of_id(current))
             if index.isValid():
                 model.setCurrentIndex(index, QItemSelectionModel.SelectionFlag.NoUpdate)
+
+    # -- selection (check boxes) ---------------------------------------------------------------
+    def _on_checks_changed(self) -> None:
+        self.model.refresh_checks()
+        self.folder_model.refresh_checks()
+        self._schedule_header_sync()
+        self._update_actions()
+
+    def _schedule_header_sync(self) -> None:
+        self._coalescer.request(self.tree.check_header, self._sync_header_checks)
+
+    def _visible_items(self) -> list[MediaItem]:
+        """Items of the rows the active list shows (children of expanded or collapsed rows included)."""
+        out: list[MediaItem] = []
+
+        def walk(parent: QModelIndex) -> None:
+            for row in range(self.proxy.rowCount(parent)):
+                index = self.proxy.index(row, 0, parent)
+                item = self.model.node_item(self.proxy.mapToSource(index))
+                if item is not None:
+                    out.append(item)
+                walk(index)
+
+        walk(QModelIndex())
+        return out
+
+    def _visible_folder_rows(self):
+        return [self.folder_model.row_at(self.folder_proxy.mapToSource(self.folder_proxy.index(r, 0)).row())
+                for r in range(self.folder_proxy.rowCount())]
+
+    def _sync_header_checks(self) -> None:
+        """State of the header check boxes: all / some / none of the visible rows checked."""
+        self.tree.check_header.set_check_state(
+            self.model.check_state_of_items(self._visible_items(), include_children=False))
+        self.folder_view.check_header.set_check_state(
+            self.folder_model.check_state_of_rows(self._visible_folder_rows()))
+
+    def toggle_visible_checks(self) -> None:
+        """Header check box: check everything visible, or uncheck it when it is all checked."""
+        if self._busy:
+            return
+        if self._view == VIEW_FOLDERS:
+            rows = self._visible_folder_rows()
+            state = self.folder_model.check_state_of_rows(rows)
+            if state is not None:
+                self.folder_model.set_rows_checked(rows, state is not Qt.CheckState.Checked)
+        elif self._view == VIEW_FILES:
+            items = self._visible_items()
+            state = self.model.check_state_of_items(items, include_children=False)
+            if state is not None:
+                self.model.set_items_checked(items, state is not Qt.CheckState.Checked,
+                                             include_children=False)
+
+    def toggle_selected_checks(self) -> None:
+        """Space: check the selected rows, or uncheck them when they are all checked."""
+        if self._busy:
+            return
+        if self._view == VIEW_FOLDERS:
+            rows = [self.folder_model.row_at(self.folder_proxy.mapToSource(i).row())
+                    for i in self.folder_view.selectionModel().selectedRows(0)]
+            state = self.folder_model.check_state_of_rows(rows)
+            if state is not None:
+                self.folder_model.set_rows_checked(rows, state is not Qt.CheckState.Checked)
+        elif self._view == VIEW_FILES:
+            items = self.selected_items()
+            state = self.model.check_state_of_items(items)
+            if state is not None:
+                self.model.set_items_checked(items, state is not Qt.CheckState.Checked)
+
+    def set_source_checked(self, value: bool) -> None:
+        """Check All / Uncheck All: every item of the source on screen."""
+        if self._busy:
+            return
+        self.session.check_all(value, self._item_filter())
+        self._on_checks_changed()
 
     def _on_folders_edited(self) -> None:
         self.model.refresh_all()
@@ -1303,6 +1478,7 @@ class MainWindow(QMainWindow):
             dialog.finished.connect(lambda _r, d=dialog: self._scan_dialog_closed(d))
             self._scan_dialog = dialog
             dialog.open()
+        self._abandon_plan_check()
         self._set_busy(True)
         self.progress_bar.setRange(0, 0)
         self.progress_label.setText(f"{phase}…")
@@ -1404,7 +1580,7 @@ class MainWindow(QMainWindow):
     # -- apply / undo ------------------------------------------------------------------------
     def apply(self) -> None:
         """Rename everything that is pending in the source on screen, without any preview."""
-        if self._busy or self._pending_for_source() == 0:
+        if self._busy or self._plan_stale or not self._apply_count():
             return
         self._executing = True
         self._auto_cleanup = None
@@ -1412,7 +1588,7 @@ class MainWindow(QMainWindow):
         roots = self._source_roots()
         if roots is None:  # All: the shortcuts
             roots = [Path(b) for b in self.session.bookmarks]
-        self.worker.apply(self.history, self._item_filter(), roots)
+        self.worker.apply(self.history, self._apply_filter(), roots)
 
     def undo_last(self) -> None:
         """Undo the last Apply after a confirmation."""
@@ -1512,6 +1688,7 @@ class MainWindow(QMainWindow):
     @Slot(bool)
     def _on_finished(self, cancelled: bool) -> None:
         self._executing = False
+        self._dropped_cache = None
         self._loading.clear()
         goto_all, self._goto_all_after_verify = self._goto_all_after_verify, False
         self._set_busy(False)

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QKeyEvent, QPainter, QPalette, QPen
+from PySide6.QtGui import QColor, QFont, QKeyEvent, QMouseEvent, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
     QComboBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -476,10 +477,79 @@ class CentralArea(QStackedWidget):
         self._overlay.setGeometry(self.rect())
 
 
+_CHECK_SIZE = style._INDICATOR  # side of a check indicator, in px
+_CHECK_PAD = 4  # space between the indicator and the label / row edge
+
+
+class CheckHeader(QHeaderView):
+    """Horizontal header with a check box at the left of the first section (check all visible rows).
+
+    The box is hidden while its state is None (nothing to check). A click on it emits
+    ``toggle_requested`` and never sorts.
+    """
+
+    toggle_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None, *, offset: int = 0) -> None:
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self._state: Qt.CheckState | None = None
+        self._offset = offset  # indentation of the rows (the branch arrow) before their check boxes
+        self._pressed = False
+
+    @property
+    def check_state(self) -> Qt.CheckState | None:
+        return self._state
+
+    def set_check_state(self, state: Qt.CheckState | None) -> None:
+        if state != self._state:
+            self._state = state
+            self.viewport().update()
+
+    def label_padding(self) -> int:
+        """Left padding of the first section label, so it starts after the check box."""
+        return self._offset + _CHECK_PAD + _CHECK_SIZE + 6
+
+    def _box(self) -> QRectF:
+        x = self.sectionViewportPosition(self.logicalIndex(0)) + self._offset + _CHECK_PAD
+        return QRectF(x, (self.height() - _CHECK_SIZE) / 2, _CHECK_SIZE, _CHECK_SIZE)
+
+    def paintSection(self, painter: QPainter, rect, logical_index: int) -> None:  # noqa: N802
+        super().paintSection(painter, rect, logical_index)
+        if logical_index != 0 or self._state is None:
+            return
+        name = {Qt.CheckState.Checked: "checked", Qt.CheckState.PartiallyChecked: "partial"}.get(
+            self._state, "unchecked")
+        box = self._box()
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        style.paint_check_indicator(painter, rect.left() + self._offset + _CHECK_PAD, box.top(), name)
+        painter.restore()
+
+    def _on_box(self, event: QMouseEvent) -> bool:
+        return self._state is not None and self._box().adjusted(-3, -3, 3, 3).contains(event.position())
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._on_box(event):
+            self._pressed = True
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._pressed:
+            self._pressed = False
+            if self._on_box(event):
+                self.toggle_requested.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class ItemTreeView(QTreeView):
-    """Compact multi-selection tree/list; Return starts editing the name."""
+    """Compact multi-selection tree/list; Return starts editing the name, Space toggles the checks."""
 
     edit_requested = Signal()
+    check_toggle_requested = Signal()  # Space: check or uncheck the selected rows
 
     def __init__(self, parent: QWidget | None = None, *, nested: bool = True) -> None:
         super().__init__(parent)
@@ -498,6 +568,8 @@ class ItemTreeView(QTreeView):
                              | QAbstractItemView.EditTrigger.EditKeyPressed)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._check_header = CheckHeader(self, offset=18 if nested else 0)
+        self.setHeader(self._check_header)
         self.setSortingEnabled(True)
         header = self.header()
         header.setStretchLastSection(False)
@@ -512,8 +584,11 @@ class ItemTreeView(QTreeView):
         self.setMouseTracking(False)
         style.ThemeWatcher(self, self._build_qss)
 
-    @staticmethod
-    def _build_qss(t: style.Theme) -> str:
+    @property
+    def check_header(self) -> CheckHeader:
+        return self._check_header
+
+    def _build_qss(self, t: style.Theme) -> str:
         """Selection and alternate colours are painted by drawRow; the style stays out of it."""
         return (f"QTreeView {{ background: {t.window.name()}; alternate-background-color: transparent;"
                 " selection-background-color: transparent; selection-color: #ffffff; outline: 0;"
@@ -522,7 +597,9 @@ class ItemTreeView(QTreeView):
                 f"QHeaderView {{ background: {t.window.name()}; }}"
                 f"QHeaderView::section {{ background: {t.window.name()}; color: {t.dim.name()};"
                 f" font-weight: 600; border: none; border-bottom: 1px solid {style.css(t.separator)};"
-                " padding: 6px 8px; }")
+                " padding: 6px 8px; }"
+                f"QHeaderView::section:first {{ padding-left: {self._check_header.label_padding()}px; }}"
+                + style.check_indicator_css(t, "QTreeView"))
 
     def drawRow(self, painter, option, index) -> None:  # noqa: N802
         """Rounded alternating background (inset by 2 px) and rounded accent-gradient selection."""
@@ -554,5 +631,8 @@ class ItemTreeView(QTreeView):
         if not self.is_editing() and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) \
                 and not event.modifiers() & command:
             self.edit_requested.emit()
+            return
+        if not self.is_editing() and event.key() == Qt.Key.Key_Space and not event.modifiers() & command:
+            self.check_toggle_requested.emit()
             return
         super().keyPressEvent(event)

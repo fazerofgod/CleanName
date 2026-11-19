@@ -29,6 +29,7 @@ from cleanname.core.inplace import IGNORE, analyze_plex, is_valid_override, spli
 from cleanname.core.library_index import LibraryIndex
 from cleanname.core.models import (
     ExtraCategory,
+    FileRole,
     ItemStatus,
     MediaItem,
     MediaType,
@@ -47,6 +48,7 @@ from cleanname.core.scanner import ScanResult, scan
 log = logging.getLogger(__name__)
 
 _TOGGLEABLE = (ItemStatus.READY, ItemStatus.REVIEW)
+_SIDECAR_ROLES = (FileRole.SUBTITLE, FileRole.METADATA, FileRole.IMAGE)
 
 
 def _nfc(text: str) -> str:
@@ -69,6 +71,29 @@ class VerifyResult:
     records: dict[str, ShortcutRecord] = field(default_factory=dict)  # bookmark -> its own outcome
     truncated: bool = False  # a scan stopped at the item limit (never for shortcuts: no limit)
 
+
+
+@dataclass(slots=True)
+class UserEdits:
+    """What the user chose in the interface, kept in memory until Apply (one place, easy to save).
+
+    The content types and the manual names live on the items (``content_override``, ``user_name``,
+    ``Session.inclusion_overrides`` for exclusions); the selection lives here. Everything is keyed
+    by item id; :meth:`Session.user_edits_snapshot` turns it into a source-path keyed dict for a
+    future persistence between two launches.
+    """
+
+    #: items (files; folders for an explicit choice) the user unchecked: they are not applied
+    unchecked: set[str] = field(default_factory=set)
+    #: folders the user explicitly checked (a folder otherwise follows the files it contains)
+    checked_dirs: set[str] = field(default_factory=set)
+    #: bumped on every change of the selection (cache key of the Apply counter)
+    version: int = 0
+
+    def clear(self) -> None:
+        self.unchecked.clear()
+        self.checked_dirs.clear()
+        self.version += 1
 
 
 @dataclass(slots=True)
@@ -130,6 +155,10 @@ class Session:
         self.loaded_origins: set[str] = set()
         #: operations ready to run per origin (None: dropped items), refreshed with the plan
         self.pending_by_origin: dict[str | None, int] = {}
+        #: what the user chose (selection), kept in memory until Apply
+        self.user_edits = UserEdits()
+        #: items whose disk conflicts are not known yet (their group changed after the last plan)
+        self.pending_check: set[str] = set()
 
     @property
     def library_index(self) -> LibraryIndex:
@@ -218,6 +247,9 @@ class Session:
         for item_id in doomed:
             self.inclusion_overrides.pop(item_id, None)
             self._previous_status.pop(item_id, None)
+            self.user_edits.unchecked.discard(item_id)
+            self.user_edits.checked_dirs.discard(item_id)
+            self.pending_check.discard(item_id)
         if self.mode is Mode.PLEX:  # folders of groups that left the list have nothing to do any more
             live = {i.group_id for i in self.items if not i.is_dir}
             self.items = [i for i in self.items if not (i.is_dir and i.group_id and i.group_id not in live)]
@@ -248,6 +280,8 @@ class Session:
         self._previous_status.clear()
         self.loaded_origins.clear()
         self.pending_by_origin = {}
+        self.user_edits.clear()
+        self.pending_check.clear()
 
     def remove_origin(self, origin: str) -> None:
         """Drop every item that came from the shortcut ``origin`` (disk untouched)."""
@@ -352,14 +386,155 @@ class Session:
                     if sidecar.id not in self.inclusion_overrides:
                         self._apply_flag(sidecar, value)
 
+    # -- selection (check boxes) -------------------------------------------------------------
+    def item_map(self) -> dict[str, MediaItem]:
+        return {i.id: i for i in self.items}
+
+    @staticmethod
+    def follows_parent(item: MediaItem, by_id: Mapping[str, MediaItem]) -> bool:
+        """A linked sidecar (subtitle, metadata, image) is applied or not together with its video."""
+        return item.parent_id is not None and item.parent_id in by_id and item.role in _SIDECAR_ROLES
+
+    def check_owner(self, item: MediaItem, by_id: Mapping[str, MediaItem] | None = None) -> MediaItem:
+        """The item that carries the check of ``item`` (its video for a sidecar, else itself)."""
+        by_id = by_id if by_id is not None else self.item_map()
+        if self.follows_parent(item, by_id):
+            return by_id[item.parent_id or ""]
+        return item
+
+    def is_checkable(self, item: MediaItem, by_id: Mapping[str, MediaItem] | None = None) -> bool:
+        """True when applying ``item`` (with its sidecars) changes something on disk and is allowed."""
+        by_id = by_id if by_id is not None else self.item_map()
+        owner = self.check_owner(item, by_id)
+        if owner.status is ItemStatus.EXCLUDED or owner.content_override == IGNORE:
+            return False
+        if _changes(owner):
+            return True
+        return not owner.is_dir and any(
+            _changes(by_id[s]) for s in owner.linked_ids if s in by_id)
+
+    def dependents_by_folder(self, by_id: Mapping[str, MediaItem]) -> dict[str, list[MediaItem]]:
+        """Folders with a change -> the (non-sidecar) files with a change below them."""
+        dirs = {i.source: i.id for i in self.items if i.is_dir and _changes(i)}
+        out: dict[str, list[MediaItem]] = {d: [] for d in dirs.values()}
+        if not dirs:
+            return out
+        for item in self.items:
+            if item.is_dir or self.follows_parent(item, by_id) or not self.is_checkable(item, by_id):
+                continue
+            for parent in item.source.parents:
+                folder = dirs.get(parent)
+                if folder is not None:
+                    out[folder].append(item)
+        return out
+
+    def is_checked(self, item: MediaItem, by_id: Mapping[str, MediaItem] | None = None, *,
+                   dependents: Mapping[str, list[MediaItem]] | None = None) -> bool:
+        """Is ``item`` selected for Apply? (checked by default; a folder follows its files unless chosen)."""
+        by_id = by_id if by_id is not None else self.item_map()
+        owner = self.check_owner(item, by_id)
+        edits = self.user_edits
+        if not owner.is_dir:
+            return owner.id not in edits.unchecked
+        if owner.id in edits.checked_dirs:
+            return True
+        if owner.id in edits.unchecked:
+            return False
+        below = (dependents if dependents is not None else self.dependents_by_folder(by_id)).get(owner.id, [])
+        return not below or any(d.id not in edits.unchecked for d in below)
+
+    def set_checked(self, items: Iterable[MediaItem], value: bool) -> None:
+        """Check or uncheck items (a sidecar acts on its video); items with nothing to do are ignored."""
+        by_id = self.item_map()
+        edits = self.user_edits
+        for item in items:
+            owner = self.check_owner(item, by_id)
+            if not self.is_checkable(owner, by_id):
+                continue
+            if value:
+                edits.unchecked.discard(owner.id)
+                if owner.is_dir:
+                    edits.checked_dirs.add(owner.id)
+            else:
+                edits.unchecked.add(owner.id)
+                edits.checked_dirs.discard(owner.id)
+        edits.version += 1
+
+    def check_all(self, value: bool, origin_ok: Callable[[MediaItem], bool] | None = None) -> None:
+        """Check (back to the default) or uncheck every item of a source."""
+        scope = [i for i in self.items if origin_ok is None or origin_ok(i)]
+        if value:
+            for item in scope:
+                self.user_edits.unchecked.discard(item.id)
+                self.user_edits.checked_dirs.discard(item.id)
+            self.user_edits.version += 1
+        else:
+            self.set_checked(scope, False)
+
+    def accepted_ids(self, origin_ok: Callable[[MediaItem], bool] | None = None) -> set[str]:
+        """Ids Apply would run: checked items of the source, their sidecars, the folders they need.
+
+        A folder runs when the user checked it, or (not unchecked) when a checked file below it does.
+        """
+        by_id = self.item_map()
+        dependents = self.dependents_by_folder(by_id)
+        accepted: set[str] = set()
+        for item in self.items:
+            if (origin_ok is not None and not origin_ok(item)) or self.follows_parent(item, by_id):
+                continue
+            if not self.is_checkable(item, by_id) or not self.is_checked(item, by_id, dependents=dependents):
+                continue
+            accepted.add(item.id)
+            if not item.is_dir:
+                accepted.update(s for s in item.linked_ids if s in by_id)
+        return accepted
+
+    def count_pending(self, accepted: set[str]) -> int:
+        """Operations of the current plan that will really run for the ``accepted`` items."""
+        plan = self.plan
+        if plan is None:
+            return 0
+        return sum(1 for op in plan.operations
+                   if op.item_id in accepted and op.selected and not op.is_blocked)
+
+    def count_breakdown(self, accepted: set[str]) -> tuple[int, int]:
+        """(files, folders) among the operations counted by :meth:`count_pending`."""
+        plan = self.plan
+        if plan is None:
+            return 0, 0
+        by_id = self.item_map()
+        files = folders = 0
+        for op in plan.operations:
+            if op.item_id in accepted and op.selected and not op.is_blocked:
+                item = by_id.get(op.item_id or "")
+                if item is not None and item.is_dir:
+                    folders += 1
+                else:
+                    files += 1
+        return files, folders
+
+    def user_edits_snapshot(self) -> dict[str, object]:
+        """The user's choices keyed by source path (what a later step will persist)."""
+        by_id = self.item_map()
+        path = lambda ids: sorted(str(by_id[i].source) for i in ids if i in by_id)  # noqa: E731
+        return {
+            "content_types": {str(i.source): i.content_override for i in self.items
+                              if i.content_override is not None},
+            "names": {str(i.source): i.user_name for i in self.items if i.user_name},
+            "unchecked": path(self.user_edits.unchecked),
+            "checked_dirs": path(self.user_edits.checked_dirs),
+        }
+
     # -- plan --------------------------------------------------------------------------------
-    def build_plan(self, item_filter: Callable[[MediaItem], bool] | None = None) -> OperationPlan:
+    def build_plan(self, item_filter: Callable[[MediaItem], bool] | None = None, *,
+                   cancel: Callable[[], bool] | None = None) -> OperationPlan:
         """Plan of the items accepted by ``item_filter`` (default: all of them).
 
         A filtered plan only holds the operations, sidecars and folder operations of those items.
+        ``cancel`` (polled between operations) aborts the pass with :class:`PlanCancelled`.
         """
-        items = self.items if item_filter is None else [i for i in self.items if item_filter(i)]
-        plan = build_plan(items, self.mode, self.settings)
+        items = list(self.items) if item_filter is None else [i for i in self.items if item_filter(i)]
+        plan = build_plan(items, self.mode, self.settings, cancel=cancel)
         inputs = self.input_paths
         if self.mode is Mode.PLEX:  # bookmarks are never removed, even when emptied
             inputs = [*self._scope_roots(), *(Path(b) for b in self.settings.bookmarks)]
@@ -577,6 +752,9 @@ class Session:
             item.content_override = wanted_values[item.id]
             item.user_name = None  # the name follows the new type
         for group in groups:
+            for member in group:  # the conflicts of the old name are void; the new ones are unknown yet
+                self._conflicts.pop(member.id, None)
+                self.pending_check.add(member.id)
             self._reanalyze_group(group=group)
         return [i for g in groups for i in g if self._fingerprint(i) != before[i.id]]
 
@@ -655,11 +833,26 @@ class Session:
                 item.errors = [e for e in item.errors if e != message]
         self._conflicts.clear()
 
-    def refresh_plan(self) -> OperationPlan:
-        """Rebuild the plan (read-only), flag conflicting items and cache ``pending_count``."""
+    def refresh_plan(self, *, cancel: Callable[[], bool] | None = None) -> OperationPlan:
+        """Rebuild the plan (read-only), flag conflicting items and cache ``pending_count``.
+
+        ``cancel`` is polled between operations: :class:`PlanCancelled` is raised and the previous
+        plan stays in place (the caller has a newer request to run).
+        """
         started = time.perf_counter()
-        self._clear_conflicts()
-        plan = self.build_plan()
+        saved = dict(self._conflicts)
+        self._clear_conflicts()  # the old conflict messages must not leak into the new operations
+        try:
+            plan = self.build_plan(cancel=cancel)
+        except BaseException:  # cancelled or failed: the previous plan and its conflicts stay in force
+            by_id = {i.id: i for i in self.items}
+            for item_id, (status, message) in saved.items():
+                item = by_id.get(item_id)
+                if item is not None and item_id not in self._conflicts:
+                    self._conflicts[item_id] = (status, message)
+                    item.status = ItemStatus.CONFLICT
+                    item.errors = [*item.errors, message]
+            raise
         by_id = {i.id: i for i in self.items}
         for op in plan.operations:
             item = by_id.get(op.item_id or "")
@@ -678,6 +871,7 @@ class Session:
                 origin = item.origin if item is not None else None
                 self.pending_by_origin[origin] = self.pending_by_origin.get(origin, 0) + 1
         self.plan = plan
+        self.pending_check.clear()
         log.debug("refresh_plan: %d operations in %.1f ms", len(plan.operations),
                   (time.perf_counter() - started) * 1000)
         return plan

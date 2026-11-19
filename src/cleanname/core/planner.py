@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import re
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
 
 from cleanname.core.analysis import sidecar_follows, sidecar_name_for
@@ -34,6 +35,15 @@ CASE_ONLY_WARNING = "case-only rename"
 MAX_NAME_BYTES = 255
 _WORDS = re.compile(r"[\s._\-\[\]()]+")
 _NON_RULES = frozenset({"associate", "sanitize", "empty-guard"})
+
+
+class PlanCancelled(Exception):
+    """Raised by a planning / validation pass whose ``cancel`` callback answered True."""
+
+
+def _check(cancel: Callable[[], bool] | None) -> None:
+    if cancel is not None and cancel():
+        raise PlanCancelled
 
 
 def _nfc(text: str) -> str:
@@ -125,10 +135,12 @@ def _op_type(source: Path, target: Path) -> OpType:
     return OpType.RENAME if source.parent == target.parent else OpType.MOVE
 
 
-def _refresh_dirs(plan: OperationPlan, probe: _Probe | None = None) -> None:
+def _refresh_dirs(plan: OperationPlan, probe: _Probe | None = None,
+                  cancel: Callable[[], bool] | None = None) -> None:
     probe = probe or _Probe()
     union: set[Path] = set()
     for op in plan.operations:
+        _check(cancel)
         op.dirs_to_create = probe.missing_dirs(op.target.parent)
         union.update(op.dirs_to_create)
     plan.dirs_to_create = sorted(union, key=lambda p: (len(p.parts), str(p)))
@@ -209,7 +221,8 @@ class _Forward:
             current = current.parent
 
 
-def _plex_cleanup_dirs(plan: OperationPlan, dir_ops: list[Operation]) -> list[Path]:
+def _plex_cleanup_dirs(plan: OperationPlan, dir_ops: list[Operation],
+                       cancel: Callable[[], bool] | None = None) -> list[Path]:
     """Folders emptied by the plan (final paths, deepest first), to be removed when empty."""
     selected = plan.selected_ops()
     dir_sources = {op.source for op in dir_ops}
@@ -228,6 +241,7 @@ def _plex_cleanup_dirs(plan: OperationPlan, dir_ops: list[Operation]) -> list[Pa
 
     def emptied(folder: Path) -> bool:
         if folder not in memo:
+            _check(cancel)
             memo[folder] = False
             try:
                 with os.scandir(folder) as it:
@@ -252,6 +266,7 @@ def _plex_cleanup_dirs(plan: OperationPlan, dir_ops: list[Operation]) -> list[Pa
 
     found: set[Path] = set()
     for op in selected:
+        _check(cancel)
         if not is_dir_op(id(op)) and op.source in moved_files and op.scope_root is not None:
             folder = op.source.parent
             while (folder != op.scope_root and folder.is_relative_to(op.scope_root)
@@ -261,7 +276,8 @@ def _plex_cleanup_dirs(plan: OperationPlan, dir_ops: list[Operation]) -> list[Pa
     return sorted(found, key=lambda p: (-len(p.parts), str(p)))
 
 
-def _build_plex_plan(items: list[MediaItem], settings: Settings) -> OperationPlan:
+def _build_plex_plan(items: list[MediaItem], settings: Settings,
+                     cancel: Callable[[], bool] | None = None) -> OperationPlan:
     """PLEX mode: one operation per item that has a target (files, then folders deepest first)."""
     by_id = {i.id: i for i in items}
     plan = OperationPlan(Mode.PLEX)
@@ -289,16 +305,20 @@ def _build_plex_plan(items: list[MediaItem], settings: Settings) -> OperationPla
     dir_ops.sort(key=lambda op: -len(op.source.parts))
     plan.operations = file_ops + dir_ops
     probe = _Probe()
-    _refresh_dirs(plan, probe)
-    plan.cleanup_dirs = _plex_cleanup_dirs(plan, dir_ops)
-    revalidate(plan, settings, probe=probe)
+    _refresh_dirs(plan, probe, cancel)
+    plan.cleanup_dirs = _plex_cleanup_dirs(plan, dir_ops, cancel)
+    revalidate(plan, settings, probe=probe, cancel=cancel)
     return plan
 
 
-def build_plan(items: list[MediaItem], mode: Mode, settings: Settings) -> OperationPlan:
-    """Build and validate the plan for analysed ``items`` (files first, then folders)."""
+def build_plan(items: list[MediaItem], mode: Mode, settings: Settings, *,
+               cancel: Callable[[], bool] | None = None) -> OperationPlan:
+    """Build and validate the plan for analysed ``items`` (files first, then folders).
+
+    ``cancel`` is polled between operations; when it answers True, :class:`PlanCancelled` is raised.
+    """
     if mode is Mode.PLEX:
-        return _build_plex_plan(items, settings)
+        return _build_plex_plan(items, settings, cancel)
     by_id = {i.id: i for i in items}
     plan = OperationPlan(mode)
     file_ops: list[Operation] = []
@@ -405,7 +425,7 @@ def _revalidate_delete(op: Operation, plan: OperationPlan, probe: _Probe) -> Non
 
 
 def revalidate(plan: OperationPlan, settings: Settings, *, roots: LibraryRoots | None = None,
-               probe: _Probe | None = None) -> None:
+               probe: _Probe | None = None, cancel: Callable[[], bool] | None = None) -> None:
     """Recompute the conflicts of every operation (read-only filesystem checks)."""
     probe = probe or _Probe()
     roots = roots or settings.roots
@@ -419,6 +439,7 @@ def revalidate(plan: OperationPlan, settings: Settings, *, roots: LibraryRoots |
         by_target.setdefault(_key(op.target), []).append(op)
 
     for op in ops:
+        _check(cancel)
         if op.op_type is OpType.DELETE:
             _revalidate_delete(op, plan, probe)
             continue

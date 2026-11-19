@@ -89,12 +89,6 @@ class ContentTypeDelegate(RowDelegate):
                 and event.button() == Qt.MouseButton.LeftButton
                 and not (event.modifiers() & (Qt.KeyboardModifier.ControlModifier
                                               | Qt.KeyboardModifier.ShiftModifier))):
-            source = index.model()
-            while hasattr(source, "sourceModel"):
-                source = source.sourceModel()
-            if getattr(source, "edit_pending", False):
-                source.edit_rejected.emit()  # a previous change is still being applied
-                return True
             view = option.widget
             if view is not None and hasattr(view, "edit"):
                 persistent = QPersistentModelIndex(index)
