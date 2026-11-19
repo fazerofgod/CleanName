@@ -18,7 +18,7 @@ from pathlib import Path
 
 from cleanname.core.analysis import is_generic_folder, sidecar_name_for
 from cleanname.core.associations import SUBS_FOLDERS, associate, language_from_name, link_sidecar
-from cleanname.core.classify import WARN_PLEXIGNORE, classify_item, known_extensions
+from cleanname.core.classify import WARN_PLEXIGNORE, classify_item, detect_extra, known_extensions
 from cleanname.core.cleaner import looks_like_release
 from cleanname.core.config import LibraryRoots, Settings
 from cleanname.core.formatting import SEASON_DIR_RE, format_season_folder, season_dir_number
@@ -351,8 +351,30 @@ def _size(item: MediaItem) -> int:
 
 # -- movies ---------------------------------------------------------------------------------------
 
+def _words(text: str) -> frozenset[str]:
+    """Accent-folded, case-folded words of a title."""
+    folded = unicodedata.normalize("NFKD", text.casefold())
+    folded = "".join(c for c in folded if not unicodedata.combining(c))
+    return frozenset(re.findall(r"\w+", folded))
+
+
+def _overlap(folder_title: str, title: str) -> float:
+    """Share of the folder title words found in ``title`` (0 when either is empty)."""
+    fw = _words(folder_title)
+    return len(fw & _words(title)) / len(fw) if fw else 0.0
+
+
+#: most stray words a file title may add to the folder title before the file title is kept
+_MAX_PARASITE_WORDS = 2
+
+
 def _movie_release(run: _Run, main: MediaItem, root: Path | None) -> ReleaseInfo:
-    """Release used to name a movie: the folder wins when the file has no (or a chosen) title."""
+    """Release used to name a movie: the folder wins when the file has no (or a chosen) title.
+
+    Title choice: when the folder title (2 words or more) and the file title carry the same year
+    and the file title is the folder title plus at most 2 stray words ("Avengers Endgame encore"
+    in "Avengers Endgame 2019"), the folder title wins; otherwise the file title is kept.
+    """
     rel = copy.deepcopy(main.release) if main.release is not None else ReleaseInfo()
     if root is None:
         return rel
@@ -363,7 +385,24 @@ def _movie_release(run: _Run, main: MediaItem, root: Path | None) -> ReleaseInfo
         rel.title = folder.title
         rel.year = folder.year or rel.year
         return rel
+    fw = _words(folder.title)
+    if (rel.title and len(fw) >= 2 and folder.year is not None and folder.year == rel.year
+            and fw < _words(rel.title) and len(_words(rel.title) - fw) <= _MAX_PARASITE_WORDS):
+        rel.title = folder.title
+        return rel
     return merge_context(rel, folder)
+
+
+def _best_overlap(pool: list[MediaItem], folder_title: str | None) -> list[MediaItem]:
+    """Videos whose title best covers the folder title; else those with a year; else all."""
+    if folder_title:
+        scored = [(_overlap(folder_title, v.release.title), v) for v in pool
+                  if v.release is not None and v.release.title]
+        best = max((sc for sc, _ in scored), default=0.0)
+        if best > 0:
+            return [v for sc, v in scored if sc == best]
+    dated = [v for v in pool if v.release is not None and v.release.year is not None]
+    return dated or pool
 
 
 def _pick_mains(run: _Run, live: list[MediaItem], root: Path | None) -> list[MediaItem]:
@@ -382,7 +421,7 @@ def _pick_mains(run: _Run, live: list[MediaItem], root: Path | None) -> list[Med
     key = title_key(run.parse_dir(root).title or "") if root is not None else ""
     matched = [v for v in pool if key and v.release is not None and v.release.title
                and title_key(v.release.title) == key]
-    pick = matched or pool
+    pick = matched or _best_overlap(pool, run.parse_dir(root).title if root is not None else None)
     parts = [v for v in pick if v.release is not None and v.release.part]
     if len(parts) >= 2:
         return parts
@@ -549,6 +588,10 @@ def _film(run: _Run, g: _Group) -> None:
         info = v.extra
         if (cat := _extra_override(v)) is not None:
             info = v.extra or ExtraInfo(cat, ExtraScope.MOVIE, 1.0, "user")
+        if info is None:  # not the main video: its own name may say what it is ("Bêtisier")
+            info = detect_extra(v.source, None, settings)
+            if info is not None:
+                v.warnings = [w for w in v.warnings if w != "year missing"]
         if info is None:
             info = ExtraInfo(ExtraCategory.OTHER, ExtraScope.MOVIE, 0.5,
                              "not the main video: kept as other", needs_review=True)
@@ -797,13 +840,16 @@ def _film_key(v: MediaItem) -> tuple[str, int | None] | None:
 def _split_films(run: _Run, root: Path, vids: list[MediaItem]) -> list[_Group] | None:
     """One movie group per distinct ``(title, year)`` when a folder holds several unrelated films.
 
-    Only when no film matches the folder title (a pack folder): the folder is then left as it is
+    Only when no film matches the folder title (a pack folder) and at least 2 videos are real
+    films: each has a detected year or a full release name, and their titles differ. Anything else
+    is a deliberate grouping (main film + extras) and stays one group. The folder is left as it is
     and each film takes its own ``Title (Year)/`` folder like an isolated film.
     """
     keyed: dict[tuple[str, int | None], list[MediaItem]] = {}
     for v in sorted(vids, key=lambda i: str(i.source)):
         key = _film_key(v)
-        if key is not None and v.content_override not in ("movie", MOVIE_VERSION):
+        if (key is not None and v.content_override not in ("movie", MOVIE_VERSION)
+                and (key[1] is not None or looks_like_release(v.source.stem))):
             keyed.setdefault(key, []).append(v)
     if len(keyed) < 2:
         return None

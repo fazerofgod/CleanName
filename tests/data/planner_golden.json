@@ -394,10 +394,7 @@
     "state": "valid",
     "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Gag Reel-other.mkv",
     "type": "rename",
-    "warnings": [
-     "year missing",
-     "not the main video: classified as other"
-    ]
+    "warnings": []
    },
    {
     "conflicts": [],
@@ -727,10 +724,7 @@
     "state": "valid",
     "target": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Gag Reel-other.mkv",
     "type": "rename",
-    "warnings": [
-     "year missing",
-     "not the main video: classified as other"
-    ]
+    "warnings": []
    },
    {
     "conflicts": [],

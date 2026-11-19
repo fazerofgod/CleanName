@@ -300,3 +300,69 @@ def test_content_key_ignores_the_scope_and_labels_cover_new_types() -> None:
     assert content_key(item) == "trailer"
     assert {"movie_version", "personal", "special"} <= set(CONTENT_LABELS)
     assert list(SCOPE_LABELS.values()) == ["Scope: Show", "Scope: Season", "Scope: Episode"]
+
+
+# -- 3b. deliberate grouping: main film + extras (Avengers case) ---------------------------------
+
+AVENGERS = "dl/Avengers.Endgame.2019.VOSTFR/"
+AVENGERS_TREE = {AVENGERS + "Avengers.Endgame.encore.2019.mkv": 3400, AVENGERS + "Bêtisier.mkv": 34,
+                 AVENGERS + "Documentaires.mkv": 1460, AVENGERS + "Scènes coupées.mkv": 92}
+
+
+def test_avengers_grouping_is_one_movie_with_three_extras(tmp_path: Path) -> None:
+    s, _ = analyse(tmp_path, AVENGERS_TREE)
+    final = "dl/Avengers.Endgame.2019.VOSTFR/"  # files are moved before their folder is renamed
+    assert targets(s, tmp_path) == {
+        "Avengers.Endgame.2019.VOSTFR": "dl/Avengers Endgame (2019)",
+        "Avengers.Endgame.encore.2019.mkv": final + "Avengers Endgame (2019).mkv",
+        "Bêtisier.mkv": final + "Bêtisier-other.mkv",
+        "Scènes coupées.mkv": final + "Scènes coupées-deleted.mkv",
+        "Documentaires.mkv": final + "Documentaires-featurette.mkv"}
+    rows = s.tree()
+    assert len(rows) == 1 and rows[0].item.source.name == "Avengers.Endgame.encore.2019.mkv"
+    assert sorted(c.item.source.name for c in rows[0].children) == [
+        "Bêtisier.mkv", "Documentaires.mkv", "Scènes coupées.mkv"]
+
+
+def test_yearless_small_video_is_an_extra_other_to_review(tmp_path: Path) -> None:
+    s, items = analyse(tmp_path, {"dl/Avatar.2009.1080p/Avatar.2009.1080p.mkv": 1000,
+                                  "dl/Avatar.2009.1080p/Random clip.mkv": 20})
+    assert targets(s, tmp_path)["Random clip.mkv"] == "dl/Avatar.2009.1080p/Random clip-other.mkv"
+    assert items["Random clip.mkv"].status is ItemStatus.REVIEW
+
+
+def test_keyword_inside_the_film_title_is_not_an_extra(tmp_path: Path) -> None:
+    s, items = analyse(tmp_path, {"dl/Interview.with.the.Vampire.1994/"
+                                  "Interview.with.the.Vampire.1994.mkv": 10})
+    assert items["Interview.with.the.Vampire.1994.mkv"].extra is None
+
+
+@pytest.mark.parametrize("name,category", [
+    ("Bêtisier", "other"), ("Betisier", "other"), ("Bloopers", "other"), ("Gag Reel", "other"),
+    ("Outtakes", "other"), ("Pannes", "other"), ("Ratés", "other"),
+    ("Scènes coupées", "deleted"), ("Scenes coupees", "deleted"), ("Scène coupée", "deleted"),
+    ("Deleted", "deleted"), ("Escenas eliminadas", "deleted"), ("Geschnittene Szenen", "deleted"),
+    ("Scene tagliate", "deleted"),
+    ("Documentaire", "featurette"), ("Documentaires", "featurette"),
+    ("Documentary", "featurette"), ("Featurette", "featurette"), ("Reportage", "featurette"),
+    ("Making of", "behindthescenes"), ("Making-of", "behindthescenes"),
+    ("Coulisses", "behindthescenes"), ("Dans les coulisses", "behindthescenes"),
+    ("Tournage", "behindthescenes"), ("Behind the Scenes", "behindthescenes"),
+    ("Bande-annonce", "trailer"), ("Bande annonce", "trailer"), ("Bandes-annonces", "trailer"),
+    ("Teaser", "trailer"), ("Trailer", "trailer"),
+    ("Interview", "interview"), ("Interviews", "interview"), ("Entretien", "interview"),
+    ("Entretiens", "interview"), ("Entrevue", "interview"),
+    ("Court-métrage", "short"), ("Court metrage", "short"), ("Short", "short"),
+    ("Scène", "scene"), ("Scene", "scene")])
+def test_multilingual_extra_keywords(tmp_path: Path, name: str, category: str) -> None:
+    _, items = analyse(tmp_path, {"dl/Foo.Bar.2001/Foo.Bar.2001.mkv": 1000,
+                                  f"dl/Foo.Bar.2001/{name}.mkv": 10})
+    extra = items[f"{name}.mkv"].extra
+    assert extra is not None and extra.category.value == category
+
+
+def test_extra_keyword_in_parent_folder_name(tmp_path: Path) -> None:
+    _, items = analyse(tmp_path, {"dl/Foo.Bar.2001/Foo.Bar.2001.mkv": 1000,
+                                  "dl/Foo.Bar.2001/Bêtisier/clip1.mkv": 10})
+    extra = items["clip1.mkv"].extra
+    assert extra is not None and extra.category.value == "other"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
+import unicodedata
 from pathlib import Path
 
 from cleanname.core.associations import split_sidecar_suffix
@@ -58,18 +59,47 @@ FOLDER_CATEGORIES: dict[str, ExtraCategory] = {
 }
 _PLEX_FOLDER_NAMES: frozenset[str] = frozenset(c.folder_name for c in ExtraCategory)
 
+#: multilingual keywords (fr, en, es, de, it), matched on accent-folded lower case text; the first
+#: match wins, so specific phrases come before the generic "scene"
 _KEYWORDS: tuple[tuple[str, ExtraCategory], ...] = (
-    ("trailer", ExtraCategory.TRAILER),
-    ("teaser", ExtraCategory.TRAILER),
-    ("featurette", ExtraCategory.FEATURETTE),
-    ("making of", ExtraCategory.BEHINDTHESCENES),
-    ("behind the scenes", ExtraCategory.BEHINDTHESCENES),
-    ("deleted scenes?", ExtraCategory.DELETED),
-    ("interview", ExtraCategory.INTERVIEW),
-    ("bloopers", ExtraCategory.OTHER),
-    ("gag reel", ExtraCategory.OTHER),
-    ("outtakes", ExtraCategory.OTHER),
+    ("trailers?|teasers?|bandes? annonces?", ExtraCategory.TRAILER),
+    ("deleted|scenes? coupees?|escenas eliminadas|geschnittene szenen|scene tagliate",
+     ExtraCategory.DELETED),
+    ("making of|dans les coulisses|coulisses|tournage|behind the scenes",
+     ExtraCategory.BEHINDTHESCENES),
+    ("featurettes?|documentaires?|documentary|documentaries|reportages?", ExtraCategory.FEATURETTE),
+    ("interviews?|entretiens?|entrevues?", ExtraCategory.INTERVIEW),
+    ("courts? metrages?|shorts?", ExtraCategory.SHORT),
+    ("betisiers?|bloopers?|gag reel|outtakes?|pannes|rates", ExtraCategory.OTHER),
+    ("scenes?", ExtraCategory.SCENE),
 )
+_YEAR_IN_NAME = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+
+
+def _fold(text: str) -> str:
+    """Lower case, accents removed, separators turned into single spaces."""
+    text = unicodedata.normalize("NFKD", text.casefold())
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return re.sub(r"[\W_]+", " ", text).strip()
+
+
+def _keyword_extra(path: Path, release: ReleaseInfo | None, scope: ExtraScope,
+                   settings: Settings) -> ExtraInfo | None:
+    """Keyword in the file name, else in the parent folder name (unless it carries a year, i.e.
+    it is a movie folder). A keyword inside the title of the identified film is not an extra."""
+    title = _fold(release.title or "") if release else ""
+    folder = path.parent.name
+    texts = [_fold(path.stem)]
+    if not _YEAR_IN_NAME.search(folder):
+        texts.append(_fold(folder))
+    for text in texts:
+        for keyword, category in _KEYWORDS:
+            pattern = rf"\b(?:{keyword})\b"
+            m = re.search(pattern, text)
+            if m and not re.search(pattern, title):
+                return ExtraInfo(category, scope, 0.5, f"keyword '{m.group(0)}'",
+                                 needs_review=settings.extras.keyword_requires_review)
+    return None
 
 
 def known_extensions(settings: Settings) -> frozenset[str]:
@@ -136,16 +166,7 @@ def detect_extra(path: Path, release: ReleaseInfo | None, settings: Settings) ->
     if category is not None:
         conf = 0.9 if folder in _PLEX_FOLDER_NAMES else 0.8
         return ExtraInfo(category, scope, conf, f"parent folder '{folder}'")
-    text = re.sub(r"[._\-\[\]()]+", " ", path.stem.lower())
-    title = (release.title or "").lower() if release else ""
-    for keyword, category in _KEYWORDS:
-        pattern = rf"\b{keyword}\b"
-        if re.search(pattern, text) and not re.search(pattern, title):
-            return ExtraInfo(
-                category, scope, 0.5, f"keyword '{keyword}'",
-                needs_review=settings.extras.keyword_requires_review,
-            )
-    return None
+    return _keyword_extra(path, release, scope, settings)
 
 
 def classify_item(item: MediaItem, settings: Settings, parser: ReleaseParser | None = None, *,
