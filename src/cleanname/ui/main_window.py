@@ -25,6 +25,7 @@ from PySide6.QtCore import (
     Qt,
     QThread,
     QTimer,
+    Signal,
     Slot,
 )
 from PySide6.QtGui import QAction, QActionGroup, QGuiApplication
@@ -52,6 +53,7 @@ from cleanname.core.cleanup import CleanupReport
 from cleanname.core.config import Settings, load_settings, save_settings
 from cleanname.core.executor import ExecutionReport
 from cleanname.core.history import HistoryStore
+from cleanname.core.library_index import IndexResult
 from cleanname.core.models import MediaItem, OpState
 from cleanname.core.scanner import ScanResult
 from cleanname.core.session import Session, VerifyResult
@@ -98,7 +100,7 @@ from cleanname.ui.table_model import (
 from cleanname.ui.ui_state import load_ui_state, save_ui_state, ui_state_path
 from cleanname.ui.widgets import CentralArea, DropZone, FooterBar, ItemTreeView
 from cleanname.ui import style
-from cleanname.ui.workers import PHASE_ANALYZE, AnalysisWorker, EditResult, ScanActivity
+from cleanname.ui.workers import PHASE_ANALYZE, AnalysisWorker, EditResult, IndexWorker, ScanActivity, WorkerThread
 
 log = logging.getLogger(__name__)
 
@@ -144,6 +146,8 @@ NOTHING_NEW_TEXT = "Shortcuts verified: nothing new"
 
 class MainWindow(QMainWindow):
     """Top-level window. It only presents the Session and forwards user intents to it."""
+
+    reindex_finished = Signal(object)  # list[IndexResult]: every requested shortcut was walked
 
     def __init__(self, settings: Settings, *, state_path: Path | None = None,
                  history: HistoryStore | None = None, settings_file: Path | None = None,
@@ -214,6 +218,7 @@ class MainWindow(QMainWindow):
         self._build_dock()
         self._build_status_bar()
         self._start_worker()
+        self._start_index_worker()
         self._wire()
         self._restore_state()
         self._sync_view_widgets()
@@ -474,6 +479,56 @@ class MainWindow(QMainWindow):
         self.worker.finished.connect(self._on_finished)
         self.worker.failed.connect(self._on_failed)
         self._thread.start()
+
+    # -- library index (own thread, never sets _busy) ------------------------------------------
+    def _start_index_worker(self) -> None:
+        self._index_worker = IndexWorker(self.session.library_index)
+        self._index_runner = WorkerThread(self._index_worker, self, "cleanname-index")
+        self._index_running = False
+        self._index_queue: list[str] = []
+        self._index_results: list[IndexResult] = []
+        self._index_worker.shortcut_indexed.connect(self._on_shortcut_indexed)
+        self._index_worker.finished.connect(self._on_index_finished)
+        self._index_worker.failed.connect(self._on_index_failed)
+
+    def reindex_shortcuts(self, paths: list[str] | None = None) -> None:
+        """Walk the shortcuts (None: all of them) into the library index, in the background.
+
+        The window stays usable. A request made while a walk runs is queued; ``reindex_finished``
+        is emitted with the list of results once everything requested has been walked.
+        """
+        targets = [str(Path(p).expanduser().absolute()) for p in (self.session.bookmarks if paths is None else paths)]
+        if self._closed:
+            return
+        if self._index_running:
+            self._index_queue.extend(t for t in targets if t not in self._index_queue)
+            return
+        if not targets:
+            self.reindex_finished.emit([])
+            return
+        self._index_running = True
+        self._index_results = []
+        self._index_worker.index(targets)
+
+    @Slot(object)
+    def _on_shortcut_indexed(self, result: IndexResult) -> None:
+        self._index_results.append(result)
+
+    @Slot(str)
+    def _on_index_failed(self, message: str) -> None:
+        log.warning("%s", message)
+
+    @Slot(bool)
+    def _on_index_finished(self, cancelled: bool) -> None:
+        self._index_running = False
+        results, self._index_results = self._index_results, []
+        queued, self._index_queue = self._index_queue, []
+        if queued and not cancelled and not self._closed:
+            self._index_running = True
+            self._index_results = results
+            self._index_worker.index(queued)
+            return
+        self.reindex_finished.emit(results)
 
     def _wire(self) -> None:
         self.search.textChanged.connect(self.proxy.set_text_filter)
@@ -1412,6 +1467,7 @@ class MainWindow(QMainWindow):
         self._thread.quit()
         if not self._thread.wait(10000):
             log.warning("worker thread did not stop in time")
+        self._index_runner.stop()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._executing or self._dialog_busy:

@@ -12,6 +12,7 @@ from PySide6.QtCore import QObject, QThread, Signal, Slot
 
 from cleanname.core.cleanup import CleanupReport, quarantine_roots, list_quarantine
 from cleanname.core.history import HistoryStore
+from cleanname.core.library_index import IndexResult, LibraryIndex
 from cleanname.core.models import FileRole, MediaItem
 from cleanname.core.session import RowNode, Session
 
@@ -24,6 +25,7 @@ PHASE_APPLY = "Renaming"
 PHASE_UNDO = "Undoing"
 PHASE_CLEANUP = "Cleaning"
 _PROGRESS_INTERVAL = 0.05
+_INDEX_PROGRESS_INTERVAL = 0.1
 _FLUSH_INTERVAL = 0.1  # names scanned are sent to the UI in batches at this pace
 
 
@@ -466,10 +468,67 @@ class CleanupWorker(QObject):
             self._fail("Emptying the quarantine", exc)
 
 
+class IndexWorker(QObject):
+    """Walks the shortcut folders into the library index, on its own thread.
+
+    It never touches the ``Session`` or its items: it only reads the shortcut paths it is given and
+    writes the (thread-safe) :class:`LibraryIndex`. Call :meth:`index` and :meth:`cancel` from the UI thread.
+    """
+
+    progress = Signal(str, int, str)  # shortcut, entries so far, current path (at most every 0.1 s)
+    shortcut_indexed = Signal(object)  # IndexResult
+    finished = Signal(bool)  # cancelled
+    failed = Signal(str)
+
+    _request_index = Signal(object)
+
+    def __init__(self, index: LibraryIndex, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.index_store = index
+        self._cancel = threading.Event()
+        self._last_emit = 0.0
+        self._request_index.connect(self._run_index)
+
+    def index(self, shortcuts: list[str]) -> None:
+        self._cancel.clear()
+        self._request_index.emit([str(s) for s in shortcuts])
+
+    def cancel(self) -> None:
+        """Request cancellation of the running walk (thread-safe)."""
+        self._cancel.set()
+
+    @Slot(object)
+    def _run_index(self, shortcuts: list[str]) -> None:
+        cancelled = False
+        try:
+            for shortcut in shortcuts:
+                if self._cancel.is_set():
+                    cancelled = True
+                    break
+                self._last_emit = 0.0
+                result: IndexResult = self.index_store.index_shortcut(
+                    shortcut, cancel=self._cancel,
+                    progress=lambda n, path, s=shortcut: self._emit_progress(s, n, path))
+                if result.cancelled:
+                    cancelled = True
+                    break
+                self.shortcut_indexed.emit(result)
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            log.exception("indexing failed")
+            self.failed.emit(f"Indexing failed ({type(exc).__name__}): {exc}")
+        self.finished.emit(cancelled)
+
+    def _emit_progress(self, shortcut: str, count: int, path: str) -> None:
+        now = time.monotonic()
+        if now - self._last_emit >= _INDEX_PROGRESS_INTERVAL:
+            self._last_emit = now
+            self.progress.emit(shortcut, count, path)
+
+
 class WorkerThread:
     """A worker moved to its own QThread; ``stop()`` cancels, quits and waits (idempotent)."""
 
-    def __init__(self, worker: CleanupWorker, parent: QObject, name: str) -> None:
+    def __init__(self, worker: QObject, parent: QObject, name: str) -> None:
         self.worker = worker
         self.thread = QThread(parent)
         self.thread.setObjectName(name)
@@ -480,4 +539,4 @@ class WorkerThread:
         self.worker.cancel()
         self.thread.quit()
         if not self.thread.wait(10000):
-            log.warning("cleanup thread did not stop in time")
+            log.warning("%s thread did not stop in time", self.thread.objectName())

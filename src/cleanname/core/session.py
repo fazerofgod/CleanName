@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sqlite3
 import threading
 import time
 import unicodedata
@@ -25,6 +26,7 @@ from cleanname.core.cleanup import (
 from cleanname.core.cleanup import detect as cleanup_detect
 from cleanname.core.history import KIND_APPLY, KIND_CLEANUP, KIND_UNDO, BatchSummary, HistoryStore
 from cleanname.core.inplace import CONTENT_TYPES, IGNORE, analyze_plex
+from cleanname.core.library_index import LibraryIndex
 from cleanname.core.models import (
     ItemStatus,
     MediaItem,
@@ -64,6 +66,7 @@ class VerifyResult:
     files_scanned: int = 0
     folders_scanned: int = 0
     records: dict[str, ShortcutRecord] = field(default_factory=dict)  # bookmark -> its own outcome
+    truncated: bool = False  # a scan stopped at the item limit (never for shortcuts: no limit)
 
 
 
@@ -101,8 +104,10 @@ class Session:
     """Items being worked on, with manual overrides that survive re-analysis."""
 
     def __init__(self, settings: Settings, mode: Mode = Mode.PLEX,
-                 rename_rules: list[Rule] | None = None, *, settings_file: Path | None = None) -> None:
+                 rename_rules: list[Rule] | None = None, *, settings_file: Path | None = None,
+                 library_index: LibraryIndex | None = None) -> None:
         self.settings = settings
+        self._library_index = library_index  # injected, or created on first use
         self.settings_file = settings_file  # None: default settings path
         self.plan: OperationPlan | None = None
         self.pending_count = 0
@@ -119,6 +124,20 @@ class Session:
         #: whenever the disk or the item list may have changed
         self._siblings: dict[tuple[Path, Path | None], list[str]] = {}
         self.bookmark_moves: list[tuple[str, str]] = []  # (old, new) of renamed/moved bookmarks, until taken
+
+    @property
+    def library_index(self) -> LibraryIndex:
+        """Index of the shortcut trees (default location, created lazily; no I/O until used)."""
+        if self._library_index is None:
+            self._library_index = LibraryIndex()
+        return self._library_index
+
+    def _index_call(self, what: str, call: Callable[[LibraryIndex], None]) -> None:
+        """Run an index update; the index is only a cache, so a failure never breaks a rename."""
+        try:
+            call(self.library_index)
+        except (sqlite3.Error, OSError) as exc:
+            log.warning("Library index: %s failed: %s", what, exc)
 
     # -- configuration -----------------------------------------------------------------------
     def set_mode(self, mode: Mode) -> None:
@@ -358,6 +377,7 @@ class Session:
     def remove_bookmark(self, path: str | Path) -> None:
         target = str(Path(path).expanduser().absolute())
         self.set_bookmarks([b for b in self.settings.bookmarks if b != target])
+        self._index_call("forget", lambda idx: idx.forget(target))
 
     def add_paths(
         self, paths: Iterable[str | Path], *, cancel: threading.Event | None = None,
@@ -429,9 +449,12 @@ class Session:
                 continue
             container = folder in containers or is_generic_folder(folder.name)
             current_files = 0
-            result = scan([folder], self.settings, Mode.PLEX, cancel=cancel,
+            result = scan([folder], self.settings, Mode.PLEX, cancel=cancel, allow_exceed_limit=True,
                           folder_behavior="contents" if container else "both", on_path=seen)
             out.folders += 1
+            if result.limit_exceeded:  # defensive: shortcuts are scanned without limit
+                out.truncated = True
+                out.warnings.append(f"{folder}: scan truncated at {self.settings.scan.max_items} items")
             out.warnings.extend(result.warnings)
             out.skipped.extend(f"{s.path} ({s.reason})" for s in result.skipped)
             for item in result.items:
@@ -711,9 +734,11 @@ class Session:
             return
         self._reported.add(report.batch_id)
         self.invalidate_caches()
-        for result in report.results:
-            if result.state is OpState.DONE:
-                self._remap(result.source, result.target)
+        done = [(r.source, r.target) for r in report.results if r.state is OpState.DONE]
+        for source, target in done:
+            self._remap(source, target)
+        if done and self.settings.bookmarks:
+            self._index_call("remap", lambda idx: idx.remap_many(done))
         self._remap_bookmarks(report)
         self._prune_items(set(report.removed_dirs))
         self._conflicts.clear()
@@ -732,10 +757,12 @@ class Session:
                 elif result.source in b.parents:
                     current[pos] = result.target / b.relative_to(result.source)
         if [str(b) for b in current] != list(self.settings.bookmarks):
-            self.bookmark_moves.extend(
-                (old, str(new)) for old, new in zip(self.settings.bookmarks, current, strict=True)
-                if old != str(new))
+            moves = [(old, str(new)) for old, new in zip(self.settings.bookmarks, current, strict=True)
+                     if old != str(new)]
+            self.bookmark_moves.extend(moves)
             self.set_bookmarks(current)
+            for old, new in moves:
+                self._index_call("remap_shortcut", lambda idx, o=old, n=new: idx.remap_shortcut(o, n))
 
     def take_bookmark_moves(self) -> list[tuple[str, str]]:
         """Bookmarks renamed or moved since the last call (for the persisted shortcut results)."""
