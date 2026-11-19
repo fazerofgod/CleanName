@@ -86,13 +86,14 @@ def _verify(window: MainWindow, qtbot, paths: list[str] | None = None) -> None:
 
 def test_no_mode_actions_and_no_checkbox_column(window: MainWindow) -> None:
     assert not hasattr(window, "mode_actions") and not hasattr(window, "mode_group")
-    assert window.segmented.buttons[0].text() == "Files" and window.segmented.buttons[1].text() == "Folders"
+    assert [b.text() for b in window.segmented.buttons] == ["Files", "Folders", "Sizes"]
     texts = {a.text() for menu in window.menuBar().findChildren(type(window.view_menu))
              for a in menu.actions()}
     assert not texts & {"Clean", "Rename", "Organize for Plex"}
     assert "include" not in FILE_COLUMNS and "include" not in window.model.columns()
     assert window.view_actions["files"].shortcut().toString() == "Ctrl+1"
     assert window.view_actions["folders"].shortcut().toString() == "Ctrl+2"
+    assert window.view_actions["sizes"].shortcut().toString() == "Ctrl+3"
     assert window.apply_button.text() == "Apply" and not window.apply_button.isEnabled()
     assert window.header.apply_caption.text() == "Nothing to apply"
     assert window.act_undo.text() == "Undo Last Apply" and window.act_undo.shortcut().toString() == "Ctrl+Z"

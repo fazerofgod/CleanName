@@ -99,6 +99,7 @@ from cleanname.ui.table_model import (
     target_path_of,
 )
 from cleanname.ui.ui_state import load_ui_state, save_ui_state, ui_state_path
+from cleanname.ui.sizes_view import SizesView
 from cleanname.ui.widgets import CentralArea, DropZone, FooterBar, ItemTreeView
 from cleanname.ui import style
 from cleanname.ui.workers import PHASE_ANALYZE, AnalysisWorker, EditResult, IndexWorker, ScanActivity, WorkerThread
@@ -107,8 +108,10 @@ log = logging.getLogger(__name__)
 
 VIEW_FILES = "files"
 VIEW_FOLDERS = "folders"
-VIEWS = [VIEW_FILES, VIEW_FOLDERS]
-_VIEW_LABELS = {VIEW_FILES: "Files", VIEW_FOLDERS: "Folders"}
+VIEW_SIZES = "sizes"
+VIEWS = [VIEW_FILES, VIEW_FOLDERS, VIEW_SIZES]
+_VIEW_LABELS = {VIEW_FILES: "Files", VIEW_FOLDERS: "Folders", VIEW_SIZES: "Sizes"}
+_LIST_VIEWS = (VIEW_FILES, VIEW_FOLDERS)  # the views that are item lists (the others have no rows)
 _DEFAULT_WIDTHS = {COL_CONTENT: 150, COL_STATUS: 120, COL_CONFIDENCE: 90, COL_WARNINGS: 80}
 _STRETCHED = (COL_ORIGINAL, COL_TRANSFORMED)
 _SIDEBAR_WIDTH = 240
@@ -255,6 +258,8 @@ class MainWindow(QMainWindow):
         self.views.addWidget(self.folder_view)
         self.central.addWidget(self.empty_state)
         self.central.addWidget(self.views)
+        self.sizes = SizesView(lambda: self.session.library_index, lambda: self.session.bookmarks)
+        self.central.addWidget(self.sizes)  # index 2: shown for the Sizes view, even with an empty list
 
         self.shortcuts = ShortcutsPanel()
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -420,6 +425,7 @@ class MainWindow(QMainWindow):
         self._filter_actions: dict[QComboBox, list[QAction]] = {}
         view_menu.addSeparator()
         filter_menu = view_menu.addMenu("Filter")
+        self._filter_menu = filter_menu
         self._add_filter_submenu(filter_menu, "Type", TYPE_FILTERS, self.type_combo)
         self._add_filter_submenu(filter_menu, "Status", STATUS_FILTERS, self.status_combo)
 
@@ -521,6 +527,7 @@ class MainWindow(QMainWindow):
             self.reindex_finished.emit([])
             return
         self._index_running = True
+        self.sizes.set_indexing(True)
         self._index_results = []
         self._index_worker.index(targets)
 
@@ -542,6 +549,7 @@ class MainWindow(QMainWindow):
             self._index_results = results
             self._index_worker.index(queued)
             return
+        self.sizes.set_indexing(False)
         self.reindex_finished.emit(results)
 
     def _wire(self) -> None:
@@ -580,6 +588,10 @@ class MainWindow(QMainWindow):
         self.shortcuts.reveal_requested.connect(self.reveal_shortcut)
         self.shortcuts.clean_requested.connect(lambda path: self.clean_directory([Path(path)]))
         self.shortcuts.list.itemSelectionChanged.connect(self._update_actions)
+        self.sizes.rescan_requested.connect(lambda paths: self.reindex_shortcuts(paths))
+        self.sizes.reveal_requested.connect(self.reveal_shortcut)
+        self.sizes.clean_requested.connect(lambda path: self.clean_directory([Path(path)]))
+        self.reindex_finished.connect(lambda _results: self.sizes.refresh())
 
     # -- state -------------------------------------------------------------------------------
     def _restore_state(self) -> None:
@@ -695,12 +707,17 @@ class MainWindow(QMainWindow):
 
     # -- selection helpers -------------------------------------------------------------------
     @property
-    def active_view(self) -> ItemTreeView:
-        return self.tree if self._view == VIEW_FILES else self.folder_view
+    def active_view(self) -> ItemTreeView | None:
+        """The list on screen (None in the Sizes view, which has no rows)."""
+        if self._view == VIEW_FILES:
+            return self.tree
+        return self.folder_view if self._view == VIEW_FOLDERS else None
 
     def selected_items(self) -> list[MediaItem]:
         """Items of the selected rows (folders view: the real folders only)."""
         view = self.active_view
+        if view is None:
+            return []
         rows = sorted(view.selectionModel().selectedRows(0), key=lambda i: (i.parent().row(), i.row()))
         items: list[MediaItem] = []
         for index in rows:
@@ -715,6 +732,8 @@ class MainWindow(QMainWindow):
     def _selected_rows(self) -> list[tuple[Path, str, str, Path]]:
         """(source, original name, transformed name, destination) of the selected rows."""
         view = self.active_view
+        if view is None:
+            return []
         out = []
         for index in view.selectionModel().selectedRows(0):
             if view is self.tree:
@@ -729,7 +748,8 @@ class MainWindow(QMainWindow):
         return out
 
     def _current_item(self) -> MediaItem | None:
-        index = self.active_view.currentIndex()
+        view = self.active_view
+        index = view.currentIndex() if view is not None else QModelIndex()
         if index.isValid() and self._view == VIEW_FILES:
             return self.model.node_item(self.proxy.mapToSource(index))
         selected = self.selected_items()
@@ -751,7 +771,8 @@ class MainWindow(QMainWindow):
 
     def _update_actions(self) -> None:
         busy = self._busy
-        selected = bool(self.active_view.selectionModel().selectedRows()) if hasattr(self, "tree") else False
+        view = self.active_view if hasattr(self, "tree") else None
+        selected = bool(view.selectionModel().selectedRows()) if view is not None else False
         pending = self.session.pending_count
         self.header.set_pending(pending, self._path_filter is not None)
         can_apply = not busy and pending > 0
@@ -765,6 +786,8 @@ class MainWindow(QMainWindow):
         for action in (self.act_edit, self.act_reset, self.act_reanalyze_selected):
             action.setEnabled(not busy and selected)
         self.act_remove.setEnabled(not busy and selected and self._view == VIEW_FILES)
+        if hasattr(self, "sizes"):
+            self.sizes.set_clean_enabled(not busy)
         for action in (self.act_copy_original, self.act_copy_new, self.act_copy_source,
                        self.act_copy_dest, self.act_reveal):
             action.setEnabled(selected)
@@ -774,7 +797,7 @@ class MainWindow(QMainWindow):
         self._refresh_details()
 
     def _on_model_changed(self) -> None:
-        self.central.setCurrentIndex(1 if self.session.items else 0)
+        self._sync_central()
         c = self.model.counts()
         self.setWindowTitle(f"CleanName — {_plural(c['total'], 'item')}")
         text = (f"{c['total']} items · {c['ready']} ready · {c['review']} need review "
@@ -784,6 +807,13 @@ class MainWindow(QMainWindow):
         self.counts_label.setText(text)
         self._update_actions()
         self._refresh_details()
+
+    def _sync_central(self) -> None:
+        """DropZone (empty list), the lists, or the Sizes view (never replaced by the DropZone)."""
+        if self._view == VIEW_SIZES:
+            self.central.setCurrentWidget(self.sizes)
+        else:
+            self.central.setCurrentIndex(1 if self.session.items else 0)
 
     def _on_files_edited(self) -> None:
         self._reset_folders(coalesce=True)
@@ -876,10 +906,18 @@ class MainWindow(QMainWindow):
         index = VIEWS.index(self._view)
         self.view_actions[self._view].setChecked(True)
         self.segmented.set_current(index)
-        self.views.setCurrentIndex(index)
+        if self._view in _LIST_VIEWS:
+            self.views.setCurrentIndex(index)
+        sizes = self._view == VIEW_SIZES
+        for widget in (self.type_combo, self.status_combo, self.search):
+            widget.setEnabled(not sizes)  # they filter the lists, not the chart
+        self.act_find.setEnabled(not sizes)
+        self._filter_menu.setEnabled(not sizes)
+        self._sync_central()
+        self.sizes.set_active(sizes)
 
     def set_view(self, view: str) -> None:
-        """Switch between the files tree and the folders list."""
+        """Switch between the files tree, the folders list and the sizes chart."""
         if view not in VIEWS:
             return
         self._view = view
@@ -897,6 +935,7 @@ class MainWindow(QMainWindow):
         badges = {p: r.to_rename for p, r in records.items() if r is not None and not r.missing}
         tooltips = {p: shortcut_tooltip(p, r) for p, r in records.items() if r is not None}
         self.shortcuts.set_bookmarks(paths, badges, missing, tooltips)
+        self.sizes.refresh()  # no-op while another view is shown (reloaded when Sizes is opened)
         self._update_actions()
 
     def _save_shortcut_state(self) -> None:
@@ -922,6 +961,7 @@ class MainWindow(QMainWindow):
         self.proxy.set_path_filter(self._path_filter)
         self.folder_proxy.set_path_filter(self._path_filter)
         self._state["selected_shortcut"] = str(path) if path else None
+        self.sizes.set_target(str(path) if path else None)
         self._on_model_changed()
 
     def add_shortcut_dialog(self) -> None:
@@ -1220,7 +1260,8 @@ class MainWindow(QMainWindow):
 
     def undo_last(self) -> None:
         """Undo the last Apply after a confirmation."""
-        if self._busy or self.active_view.is_editing():
+        view = self.active_view
+        if self._busy or (view is not None and view.is_editing()):
             return
         batch = self.session.last_apply_batch(self.history)
         if batch is None:
@@ -1344,6 +1385,8 @@ class MainWindow(QMainWindow):
         if self._busy:
             return
         view = self.active_view
+        if view is None:
+            return
         index = view.currentIndex()
         if not index.isValid():
             return
@@ -1542,6 +1585,7 @@ class MainWindow(QMainWindow):
         if not self._thread.wait(10000):
             log.warning("worker thread did not stop in time")
         self._index_runner.stop()
+        self.sizes.shutdown()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._executing or self._dialog_busy:

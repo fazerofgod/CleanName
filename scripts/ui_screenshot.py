@@ -11,7 +11,7 @@ explicit dark palette for the dark shots.
 Output in ``build/screenshots/``: files_light, files_dark, folders_dark, header_light, header_dark,
 empty_dark, menu_dark, new_items_dark, scan_dialog, scan_done_dark (real end of a Verify) and
 drop_done_dark (real end of a drag-and-drop add) and shortcut_filter_dark (a shortcut selected).
-Step 5 adds startup_banner_dark (launch banner). Step 10b adds cleanup_dark (candidate tree), cleanup_report_dark and settings_cleanup_dark.
+Step 6 adds sizes_dark, sizes_light and sizes_zoom_dark (the « Sizes » sunburst, sparse files with realistic sizes). Step 5 adds startup_banner_dark (launch banner). Step 10b adds cleanup_dark (candidate tree), cleanup_report_dark and settings_cleanup_dark.
 A temporary CLEANNAME_HOME and temporary folders are used.
 """
 
@@ -230,6 +230,83 @@ def _cleanup_shots(app, work: Path, out: Path, dark: bool = True) -> None:
     prefs.deleteLater()
 
 
+def _sparse(path: Path, size: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as fh:
+        fh.truncate(size)  # sparse file: a realistic size without using the disk
+
+
+def _sizes_library(work: Path) -> list[Path]:
+    """Movies, TV shows, downloads and music shortcuts (sizes in bytes, files are sparse)."""
+    gb, mb = 1024**3, 1024**2
+    root = work / "sizes"
+    films = {"Dune Part Two (2024)": 58, "Oppenheimer (2023)": 41, "The Matrix (1999)": 14, "Blade Runner 2049 (2017)": 33,
+             "Interstellar (2014)": 36, "Inception (2010)": 19, "Parasite (2019)": 12, "Mad Max Fury Road (2015)": 27,
+             "Arrival (2016)": 9, "Alien (1979)": 7, "Heat (1995)": 11, "Whiplash (2014)": 6}
+    for name, size in films.items():
+        folder = root / "Movies" / name
+        _sparse(folder / f"{name}.mkv", int(size * gb))
+        _sparse(folder / f"{name}.en.srt", 90_000)
+        _sparse(folder / "poster.jpg", 2 * mb)
+        _sparse(folder / "Extras" / "Making of.mkv", int(size * gb * 0.08))
+        _sparse(folder / "Extras" / "Trailer.mkv", 300 * mb)
+    shows = {"Breaking Bad": (5, 9, 4), "House of the Dragon": (2, 8, 5), "The Wire": (5, 10, 3),
+             "Severance": (2, 9, 3), "Succession": (4, 10, 2), "Chernobyl": (1, 5, 5)}
+    for show, (seasons, eps, gb_per) in shows.items():
+        for season in range(1, seasons + 1):
+            for ep in range(1, eps + 1):
+                base = root / "TV Shows" / show / f"Season {season:02d}"
+                _sparse(base / f"{show} - S{season:02d}E{ep:02d}.mkv", int(gb_per * gb * 0.9))
+                _sparse(base / f"{show} - S{season:02d}E{ep:02d}.srt", 70_000)
+    downloads = {"Ubuntu-24.04-desktop-amd64.iso": 6 * gb, "Xcode_16.xip": 3 * gb, "backup-2024.zip": 2 * gb,
+                 "Holiday videos/IMG_0001.mov": 1 * gb, "Holiday videos/IMG_0002.mov": gb // 2,
+                 "Papers/thesis.pdf": 24 * mb, "Papers/notes.docx": 3 * mb, "installer.dmg": 900 * mb,
+                 "The.Batman.2022.1080p.WEB-DL-GRP.mkv": 4 * gb}
+    for rel, size in downloads.items():
+        _sparse(root / "Downloads" / rel, size)
+    albums = {"Daft Punk - Discovery": 14, "Radiohead - OK Computer": 12, "Massive Attack - Mezzanine": 11}
+    for album, tracks in albums.items():
+        for n in range(1, tracks + 1):
+            _sparse(root / "Music" / album / f"{n:02d} Track.flac", 28 * mb)
+    return [root / "Movies", root / "TV Shows", root / "Downloads", root / "Music"]
+
+
+def _sizes_shots(app, work: Path, out: Path, *, dark: bool) -> None:
+    """The Sizes view on a realistic library (real index walk); dark also gets the zoomed shot."""
+    from cleanname.core.config import Settings
+    from cleanname.ui.main_window import MainWindow
+
+    shortcuts = _sizes_library(work) if not (work / "sizes").exists() else [
+        work / "sizes" / n for n in ("Movies", "TV Shows", "Downloads", "Music")]
+    window = MainWindow(Settings(), state_path=work / "home" / f"ui_sizes_{dark}.json")
+    window.resize(1280, 800)
+    window.splitter.setSizes([260, 1020])
+    window.sizes.chart.animated = False
+    window.add_shortcuts(shortcuts)
+    for folder in shortcuts:
+        window.session.library_index.index_shortcut(folder)
+    window.set_view("sizes")
+    deadline = time.monotonic() + 30
+    while window.sizes.state != "content" and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    print("sizes:", window.sizes.state, window.sizes.info_label.text())
+    suffix = "dark" if dark else "light"
+    _grab(window, app, out / f"sizes_{suffix}.png")
+    if dark:
+        chart = window.sizes.chart
+        tv = next(c for c in chart.current.children if c.name == "TV Shows")
+        chart.zoom_into(tv)
+        bb = next(c for c in tv.children if c.name == "Breaking Bad")
+        chart.zoom_into(bb)
+        arcs = [a for a in chart.arcs if a.depth == 1]
+        window.sizes.list.set_highlight(0)
+        chart.set_highlight_row(0)
+        _grab(window, app, out / "sizes_zoom_dark.png")
+        print("zoom path:", [n.name for n in chart.stack], len(arcs), "arcs on ring 1")
+    window.close()
+
+
 def main() -> int:
     work = Path(tempfile.mkdtemp(prefix="cleanname-shots-"))
     os.environ["CLEANNAME_HOME"] = str(work / "home")
@@ -286,8 +363,10 @@ def main() -> int:
     _extra_shots(dark, app, work, out)
     _banner_shot(app, work, out)
     _cleanup_shots(app, work, out)
+    _sizes_shots(app, work, out, dark=True)
     _set_scheme(app, dark=False)
     _cleanup_shots(app, work, out, dark=False)
+    _sizes_shots(app, work, out, dark=False)
     dark.close()
     return 0
 
