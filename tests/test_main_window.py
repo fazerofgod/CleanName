@@ -182,8 +182,9 @@ def test_content_type_delegate_edit_and_paint(window: MainWindow, qtbot, dl: Pat
     reel = _index(window, "Gag Reel.mkv", col)
     option = QStyleOptionViewItem()
     editor = delegate.createEditor(window.tree.viewport(), option, reel)
-    assert isinstance(editor, QComboBox) and editor.count() == 11
-    assert [editor.itemText(i) for i in range(3)] == ["Movie", "Episode", "Trailer"]
+    assert isinstance(editor, QComboBox) and editor.count() == 14
+    assert [editor.itemText(i) for i in range(6)] == [
+        "Movie", "Episode", "Movie version", "Personal / Home video", "Special", "Trailer"]
     editor.setCurrentIndex(editor.findData("behindthescenes"))
     with wait_worker(qtbot, window.worker.edit_finished):
         delegate.setModelData(editor, window.proxy, reel)

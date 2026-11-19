@@ -93,9 +93,10 @@ def test_content_type_column_labels_and_editability(session: Session) -> None:
     assert not model.flags(_col(model, sub, COL_CONTENT)) & Qt.ItemFlag.ItemIsEditable
     assert model.data(_col(model, _find(model, f"{MATRIX}.nfo"), COL_CONTENT)) == "Metadata"
     assert [label for _k, label in CONTENT_CHOICES] == [
-        "Movie", "Episode", "Trailer", "Behind The Scenes", "Deleted Scene", "Featurette",
+        "Movie", "Episode", "Movie version", "Personal / Home video", "Special", "Trailer",
+        "Behind The Scenes", "Deleted Scene", "Featurette",
         "Interview", "Scene", "Short", "Other", "Ignore"]
-    assert len(CONTENT_LABELS) == 11
+    assert len(CONTENT_LABELS) == 14
     assert content_label(MediaItem(source=Path("/x/a.png"), role=FileRole.IMAGE)) == "Image"
 
 

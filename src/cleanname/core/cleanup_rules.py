@@ -89,7 +89,7 @@ SCREENSHOT_FOLDERS = ("Screenshots", "Screenshot")
 PROTECTED_VIDEO = frozenset({
     "mkv", "mp4", "m4v", "avi", "mov", "wmv", "mpg", "mpeg", "ts", "m2ts",
     "webm", "vob", "ogv", "divx"})
-PROTECTED_SUBTITLE = frozenset({"srt", "ass", "ssa", "sub", "idx", "vtt", "sup"})
+PROTECTED_SUBTITLE = frozenset({"srt", "ass", "ssa", "sub", "idx", "vtt", "sup", "smi"})
 PROTECTED_AUDIO = frozenset({"ac3", "dts", "aac", "mka", "flac", "wav", "mp3", "m4a", "opus"})
 PROTECTED_DISC = frozenset({"ifo", "bup", "mpls", "clpi", "bdmv"})
 PROTECTED_ARCHIVE = frozenset({"rar", "zip", "7z", "iso", "img", "tar", "gz", "bz2", "xz"})
@@ -100,9 +100,15 @@ DISC_FOLDERS = frozenset({"video_ts", "bdmv"})
 #: file names (stem, lower case) of Plex artwork, plus seasonNN-poster style names
 PLEX_ARTWORK_NAMES = frozenset({
     "poster", "fanart", "folder", "cover", "background", "backdrop", "banner", "logo",
-    "clearlogo", "landscape", "thumb"})
+    "clearlogo", "landscape", "thumb", "default", "movie", "show", "art", "square", "squareart",
+    "backgroundsquare", "theme"})
+#: ``poster-2``, ``fanart-1``: Plex accepts a ``-N`` index after the name
+ARTWORK_INDEX_RE = re.compile(r"-\d+$")
+#: ``Season01``, ``Season01a``, ``Season01-poster``, ``Season01-bannera``, ``season-specials-poster``
 PLEX_SEASON_ARTWORK_RE = re.compile(
-    r"^season(\d{1,3}|-?specials)-(poster|banner|landscape|thumb|fanart|background)$")
+    r"^season(?:\d{1,3}|-?specials)"
+    r"(?:-(?:poster|banner|landscape|thumb|fanart|background|backdrop|cover|clearlogo|logo))?"
+    r"[a-z]?(?:-\d+)?$")
 #: every image extension: used only to recognise artwork, never to select candidates
 IMAGE_EXTENSIONS = frozenset({
     "jpg", "jpeg", "png", "gif", "bmp", "webp", "avif", "ico", "tbn", "thumb", "tif", "tiff"})

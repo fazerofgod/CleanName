@@ -13,6 +13,7 @@ from cleanname.core.formatting import (
     format_episode_stem,
     format_movie_folder,
     format_movie_stem,
+    MAX_PLEX_PARTS,
     format_season_folder,
     format_show_folder,
     format_sidecar_name,
@@ -155,6 +156,25 @@ def _show_folder(
     return _resolve(match, release, release.title, "show", target, settings)
 
 
+def _part_warning(part: str | None, target: PlexTarget) -> None:
+    if part and part.isdigit() and int(part) > MAX_PLEX_PARTS:
+        target.warnings.append(f"part {int(part)}: Plex supports at most {MAX_PLEX_PARTS} parts")
+
+
+def build_personal_name(stem: str, ext: str, settings: Settings) -> str:
+    """File name of a personal / home video: the name is KEPT, only separators and tech tags go.
+
+    Plex takes any name for personal media (no year, no folder); a series-like ``s2012e01`` code
+    (4-digit season) is left untouched.
+    """
+    text = normalize_separators(stem)
+    words = [w for w in text.split() if classify_token(w) is None]
+    text = collapse_spaces(" ".join(words)).strip(" -–") or stem
+    safe = _safe(text, settings)
+    safe, _ = truncate_name(safe, ext)
+    return safe + ext
+
+
 def build_movie_target(
     release: ReleaseInfo, ext: str, *, roots: LibraryRoots, library: LibraryIndex,
     settings: Settings, version: str | None = None,
@@ -176,6 +196,7 @@ def build_movie_target(
     )
     target.folders = [res.folder]
     target.filename = _file_name(stem, ext, settings, target)
+    _part_warning(rel.part, target)
     if res.year is None:
         target.warnings.append("no year recognized: folder and file have no year")
         target.confidence_delta += YEAR_DELTA
@@ -211,9 +232,10 @@ def build_episode_target(
         return target
     stem = format_episode_stem(
         res.title, res.year, rel.season, rel.episodes,
-        episode_title=rel.episode_title, air_date=rel.air_date,
+        episode_title=rel.episode_title, air_date=rel.air_date, part=rel.part,
     )
     target.filename = _file_name(stem, ext, settings, target)
+    _part_warning(rel.part, target)
     return target
 
 
@@ -223,13 +245,18 @@ def _descriptive_name(
     """Name of an extra without inline suffix, title, year, episode code or technical tokens."""
     text = INLINE_EXTRA_RE.sub("", original_stem)
     text = normalize_separators(text)
+    had_title = False
     if context.title:
         title = normalize_separators(context.title)
         pattern = r"\s+".join(re.escape(w) for w in title.split())
         if pattern:
-            text = re.sub(pattern, " ", text, flags=re.I)
+            text, n_title = re.subn(pattern, " ", text, flags=re.I)
+            had_title = n_title > 0
     text = _EPISODE_CODE.sub(" ", text)
-    text = _SEASON_WORD.sub(" ", text)
+    # "Season 2" is release noise next to the show title; in a name such as "A look at season 1" it is
+    # part of the description and stays (Plex example)
+    if had_title or _SEASON_WORD.match(text.lstrip()):
+        text = _SEASON_WORD.sub(" ", text)
     text = _YEAR.sub(" ", text)
     text = re.sub(r"[\[\](){}]", " ", text)
     words = [w for w in text.split() if classify_token(w) is None]
@@ -278,10 +305,6 @@ def build_extra_target(
     if scope is ExtraScope.MOVIE or scope is ExtraScope.SHOW:
         target.folders = [res.folder, category.folder_name]
         name = desc
-    elif scope is ExtraScope.SEASON and category is ExtraCategory.TRAILER:
-        assert season is not None
-        target.folders = [res.folder, category.folder_name]
-        name = f"{format_season_folder(season)} - {desc}"
     elif scope is ExtraScope.SEASON:
         assert season is not None
         target.folders = [res.folder, format_season_folder(season), category.folder_name]
@@ -311,7 +334,8 @@ def build_extra_target(
 def build_sidecar_target(video_target_path: Path, item: MediaItem) -> Path:
     """Path of a subtitle/NFO/image next to its video's target (same stem, original extension)."""
     ext = item.source.suffix
-    sidecar = item.sidecar if item.role is FileRole.SUBTITLE else None
+    sidecar = item.sidecar if item.role is FileRole.SUBTITLE or (
+        item.sidecar is not None and item.sidecar.suffix) else None
     stem = video_target_path.stem
     mid = format_sidecar_name("", sidecar, "")
     stem, _ = truncate_name(stem, mid + ext)
@@ -322,6 +346,8 @@ def merge_context(child: ReleaseInfo, parent: ReleaseInfo) -> ReleaseInfo:
     """Copy of ``child`` completed with title, year and season from ``parent`` (never overwrites)."""
     out = copy.deepcopy(child)
     inherited: list[str] = []
+    if not out.provider_ids and parent.provider_ids:
+        out.provider_ids = dict(parent.provider_ids)  # silent: the ids of the folder are kept
     if not out.title and parent.title:
         out.title = parent.title
         inherited.append("title")

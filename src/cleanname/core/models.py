@@ -183,6 +183,8 @@ class SidecarInfo:
 
     lang: str | None = None
     flags: list[str] = field(default_factory=list)
+    #: artwork suffix kept between the video stem and the extension (``-poster``, ``-fanart-2``)
+    suffix: str = ""
 
 
 @dataclass(slots=True)

@@ -25,6 +25,17 @@ INLINE_EXTRA_RE = re.compile(
     r"-(behindthescenes|deleted|featurette|interview|scene|short|trailer|other)(\d+)?$", re.I
 )
 SAMPLE_FOLDERS = frozenset({"sample", "samples"})
+#: Plex ignores a file named "sample" below this size (bytes)
+PLEX_SAMPLE_MAX_BYTES = 300 * 1024 * 1024
+#: folders Plex does not scan for extras (lower case)
+PLEX_IGNORED_FOLDERS = frozenset({"extras", "samples", "bonus", "bonus disc"})
+DISC_IMAGE_EXTENSIONS = frozenset({".iso", ".img", ".dvdmedia"})
+DISC_STRUCTURE_FOLDERS = frozenset({"video_ts", "bdmv"})
+WARN_SAMPLE_IGNORED = "Ignored by Plex: file named 'sample' under 300 MB"
+WARN_FOLDER_IGNORED = (
+    "Plex ignores this folder: it will be moved next to the movie with its extra suffix")
+WARN_DISC = "Plex does not play disc images/structures"
+WARN_PLEXIGNORE = ".plexignore present: Plex may skip this folder"
 
 FOLDER_CATEGORIES: dict[str, ExtraCategory] = {
     "behind the scenes": ExtraCategory.BEHINDTHESCENES,
@@ -41,6 +52,7 @@ FOLDER_CATEGORIES: dict[str, ExtraCategory] = {
     "extras": ExtraCategory.OTHER,
     "extra": ExtraCategory.OTHER,
     "bonus": ExtraCategory.OTHER,
+    "bonus disc": ExtraCategory.OTHER,
     "bonus features": ExtraCategory.OTHER,
     "special features": ExtraCategory.OTHER,
 }
@@ -87,10 +99,22 @@ def file_role(path: Path, is_dir: bool, settings: Settings) -> FileRole:
     return role_from_suffix(path.suffix, is_dir, settings)
 
 
-def is_sample(path: Path) -> bool:
-    """True for a lone "sample" token in the stem or a parent folder named Sample(s)."""
+def is_sample(path: Path, size: int | None = None) -> bool:
+    """True for a lone "sample" token in the stem or a parent folder named Sample(s).
+
+    Plex only ignores a "sample" FILE under 300 MB: with a known ``size`` of 300 MB or more, the
+    stem token no longer makes a certain sample (the Sample(s) folder still does).
+    """
+    if path.parent.name.lower() in SAMPLE_FOLDERS:
+        return True
     tokens = re.split(r"[\s._\-\[\]()]+", path.stem.lower())
-    return "sample" in tokens or path.parent.name.lower() in SAMPLE_FOLDERS
+    return "sample" in tokens and (size is None or size < PLEX_SAMPLE_MAX_BYTES)
+
+
+def is_disc_structure(path: Path) -> bool:
+    """True for a disc image (.iso, .img, .dvdmedia) or a file inside VIDEO_TS / BDMV."""
+    return path.suffix.lower() in DISC_IMAGE_EXTENSIONS or any(
+        p.name.lower() in DISC_STRUCTURE_FOLDERS for p in path.parents)
 
 
 def _scope(release: ReleaseInfo | None) -> ExtraScope:
@@ -153,6 +177,8 @@ def classify_item(item: MediaItem, settings: Settings, parser: ReleaseParser | N
     item.release = release
 
     if release is None:  # metadata, images, unknown files: nothing to parse
+        if not item.is_dir and is_disc_structure(path):
+            item.warnings.append(WARN_DISC)
         item.media_type = MediaType.UNKNOWN
         item.confidence = 1.0
         item.status = ItemStatus.READY
@@ -161,8 +187,12 @@ def classify_item(item: MediaItem, settings: Settings, parser: ReleaseParser | N
     item.media_type = release.media_type
     item.confidence = release.confidence
     item.warnings = list(release.warnings)
+    if not item.is_dir and is_disc_structure(path):
+        item.warnings.append(WARN_DISC)
     needs_review = False
-    if item.role is FileRole.VIDEO and is_sample(path):
+    if item.role is FileRole.VIDEO and is_sample(path, item.size):
+        if path.parent.name.lower() not in SAMPLE_FOLDERS:
+            item.warnings.append(WARN_SAMPLE_IGNORED)
         item.media_type = MediaType.SAMPLE
         item.included = False
         item.status = ItemStatus.EXCLUDED
@@ -174,5 +204,7 @@ def classify_item(item: MediaItem, settings: Settings, parser: ReleaseParser | N
             item.media_type = MediaType.EXTRA
             item.confidence = extra.confidence
             needs_review = extra.needs_review
+            if path.parent.name.casefold() in PLEX_IGNORED_FOLDERS:
+                item.warnings.append(WARN_FOLDER_IGNORED)
     low = item.confidence < settings.review_threshold
     item.status = ItemStatus.REVIEW if (low or needs_review) else ItemStatus.READY

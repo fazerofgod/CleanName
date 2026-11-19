@@ -20,7 +20,7 @@ from cleanname.core.tokens import (
 _SXXEYY = re.compile(r"^[Ss](\d{1,2})[Ee](\d{1,3})((?:-?[Ee]\d{1,3})*)$")
 _NXNN = re.compile(r"^(\d{1,2})[xX](\d{2,3})$")
 _SEASON_ONLY = re.compile(r"^[Ss](\d{1,2})$")
-_PART = re.compile(r"^(?:cd|disc|disk|part|pt)(\d)$", re.I)
+_PART = re.compile(r"^(?:cd|disc|disk|dvd|part|pt)(\d{1,2})$", re.I)
 _CRC = re.compile(r"^[0-9A-Fa-f]{8}$")
 _LEADING_GROUP = re.compile(r"^\s*\[([^\]]+)\]\s*")
 _TRAILING_GROUP = re.compile(r"-([A-Za-z0-9]{2,})$")

@@ -343,13 +343,7 @@
     "warnings": []
    },
    {
-    "conflicts": [
-     [
-      "duplicate_target",
-      "same target as another operation: <root>/dl/Dune (2021)/Dune (2021).mkv",
-      true
-     ]
-    ],
+    "conflicts": [],
     "depends_on": false,
     "dirs": [
      "<root>/dl/Dune (2021)"
@@ -357,19 +351,13 @@
     "errors": [],
     "selected": true,
     "source": "<root>/dl/Dune (2021).mkv",
-    "state": "blocked",
-    "target": "<root>/dl/Dune (2021)/Dune (2021).mkv",
+    "state": "valid",
+    "target": "<root>/dl/Dune (2021)/Dune (2021) - Version 2.mkv",
     "type": "move",
     "warnings": []
    },
    {
-    "conflicts": [
-     [
-      "duplicate_target",
-      "same target as another operation: <root>/dl/Dune (2021)/Dune (2021).mkv",
-      true
-     ]
-    ],
+    "conflicts": [],
     "depends_on": false,
     "dirs": [
      "<root>/dl/Dune (2021)"
@@ -377,7 +365,7 @@
     "errors": [],
     "selected": true,
     "source": "<root>/dl/Dune.2021.2160p.BluRay-GRP.mkv",
-    "state": "blocked",
+    "state": "valid",
     "target": "<root>/dl/Dune (2021)/Dune (2021).mkv",
     "type": "move",
     "warnings": []
@@ -535,13 +523,7 @@
     "warnings": []
    },
    {
-    "conflicts": [
-     [
-      "duplicate_target",
-      "same target as another operation: <root>/dl/Dune (2021)/Dune (2021).mkv",
-      true
-     ]
-    ],
+    "conflicts": [],
     "depends_on": false,
     "dirs": [
      "<root>/dl/Dune (2021)"
@@ -549,19 +531,13 @@
     "errors": [],
     "selected": true,
     "source": "<root>/dl/Dune (2021).mkv",
-    "state": "blocked",
-    "target": "<root>/dl/Dune (2021)/Dune (2021).mkv",
+    "state": "valid",
+    "target": "<root>/dl/Dune (2021)/Dune (2021) - Version 2.mkv",
     "type": "move",
     "warnings": []
    },
    {
-    "conflicts": [
-     [
-      "duplicate_target",
-      "same target as another operation: <root>/dl/Dune (2021)/Dune (2021).mkv",
-      true
-     ]
-    ],
+    "conflicts": [],
     "depends_on": false,
     "dirs": [
      "<root>/dl/Dune (2021)"
@@ -569,7 +545,7 @@
     "errors": [],
     "selected": true,
     "source": "<root>/dl/Dune.2021.2160p.BluRay-GRP.mkv",
-    "state": "blocked",
+    "state": "valid",
     "target": "<root>/dl/Dune (2021)/Dune (2021).mkv",
     "type": "move",
     "warnings": []

@@ -36,6 +36,7 @@ ItemRole = Qt.ItemDataRole.UserRole + 1
 SortRole = Qt.ItemDataRole.UserRole + 2
 ContentKeyRole = Qt.ItemDataRole.UserRole + 3  # content-type key of a video (None otherwise)
 EditableTypeRole = Qt.ItemDataRole.UserRole + 4  # True when the content type can be chosen
+ExtraScopeRole = Qt.ItemDataRole.UserRole + 5  # True for an extra of a series (scope can be chosen)
 
 COL_ORIGINAL = "original"
 COL_TRANSFORMED = "transformed"
@@ -75,6 +76,9 @@ _PROBLEMS = (ItemStatus.REVIEW, ItemStatus.CONFLICT, ItemStatus.ERROR, ItemStatu
 CONTENT_CHOICES: list[tuple[str, str]] = [
     ("movie", "Movie"),
     ("episode", "Episode"),
+    ("movie_version", "Movie version"),
+    ("personal", "Personal / Home video"),
+    ("special", "Special"),
     ("trailer", "Trailer"),
     ("behindthescenes", "Behind The Scenes"),
     ("deleted", "Deleted Scene"),
@@ -86,6 +90,13 @@ CONTENT_CHOICES: list[tuple[str, str]] = [
     ("ignore", "Ignore"),
 ]
 CONTENT_LABELS = dict(CONTENT_CHOICES)
+#: scope of a series extra (applied to its current category and stored as ``trailer@season``)
+SCOPE_CHOICES: list[tuple[str, str]] = [
+    ("@show", "Scope: Show"),
+    ("@season", "Scope: Season"),
+    ("@episode", "Scope: Episode"),
+]
+SCOPE_LABELS = dict(SCOPE_CHOICES)
 assert set(CONTENT_LABELS) == set(CONTENT_TYPES)  # keep in step with inplace.CONTENT_TYPES
 
 _CATEGORY_LABELS = {c: CONTENT_LABELS[c.value] for c in ExtraCategory}
@@ -203,8 +214,9 @@ def content_key(item: MediaItem) -> str | None:
     """Current content type of a video: the user's choice, else the analysed one."""
     if not is_video(item):
         return None
-    if item.content_override in CONTENT_LABELS:
-        return item.content_override
+    base = (item.content_override or "").partition("@")[0]
+    if base in CONTENT_LABELS:
+        return base
     if item.media_type is MediaType.MOVIE:
         return "movie"
     if item.media_type is MediaType.EPISODE:
@@ -460,7 +472,8 @@ class FileTreeModel(QAbstractItemModel):
         return True
 
     def set_content_type(self, item: MediaItem, key: str | None) -> bool:
-        if not is_video(item) or key == content_key(item):
+        current = item.content_override if item.content_override is not None else content_key(item)
+        if not is_video(item) or key == current:
             return False
         if self._pending:
             self.edit_rejected.emit()
@@ -533,7 +546,8 @@ class FileTreeModel(QAbstractItemModel):
                 return False
             return self.set_user_name(item, text)
         if key == COL_CONTENT:
-            return self.set_content_type(item, value if value in CONTENT_LABELS else None)
+            return self.set_content_type(
+                item, value if value in CONTENT_LABELS or value in SCOPE_LABELS else None)
         return False
 
     # -- data --------------------------------------------------------------------------------
@@ -552,6 +566,9 @@ class FileTreeModel(QAbstractItemModel):
             return self._sort_value(item, key)
         if role == ContentKeyRole:
             return content_key(item) if key == COL_CONTENT else None
+        if role == ExtraScopeRole:
+            return (key == COL_CONTENT and is_video(item) and item.media_type is MediaType.EXTRA
+                    and (item.group_id or "").startswith("show:"))
         if role == EditableTypeRole:
             return key == COL_CONTENT and is_video(item) and (self._editable or self._pending)
         if role == Qt.ItemDataRole.DisplayRole:

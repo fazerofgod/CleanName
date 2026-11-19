@@ -16,6 +16,7 @@ from cleanname.core.associations import SUBS_FOLDERS, associate
 from cleanname.core.classify import FOLDER_CATEGORIES, SAMPLE_FOLDERS, classify_item
 from cleanname.core.cleaner import clean_item
 from cleanname.core.config import Settings
+from cleanname.core.formatting import SEASON_DIR_RE
 from cleanname.core.library import LibraryIndex, title_key
 from cleanname.core.models import (
     ExtraCategory,
@@ -39,7 +40,7 @@ from cleanname.core.plex import (
 from cleanname.core.rename_rules import Rule, RuleError, apply_rules
 
 _SIDECAR_ROLES = (FileRole.SUBTITLE, FileRole.METADATA, FileRole.IMAGE)
-_SEASON_FOLDER = re.compile(r"^season[\s._-]*\d{1,3}$", re.I)
+_SEASON_FOLDER = SEASON_DIR_RE
 _GENERIC_FOLDERS: frozenset[str] = frozenset(
     {*SUBS_FOLDERS, *SAMPLE_FOLDERS, *FOLDER_CATEGORIES, "specials",
      *(c.folder_name.casefold() for c in ExtraCategory)}

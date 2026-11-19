@@ -17,7 +17,13 @@ from PySide6.QtWidgets import (
 
 from cleanname.ui import style
 from cleanname.ui.widgets import StyledComboBox
-from cleanname.ui.table_model import CONTENT_CHOICES, ContentKeyRole, EditableTypeRole
+from cleanname.ui.table_model import (
+    CONTENT_CHOICES,
+    SCOPE_CHOICES,
+    ContentKeyRole,
+    EditableTypeRole,
+    ExtraScopeRole,
+)
 
 
 class _PopupCombo(StyledComboBox):
@@ -104,6 +110,9 @@ class ContentTypeDelegate(RowDelegate):
         combo = _PopupCombo(parent, compact=True)
         for key, label in CONTENT_CHOICES:
             combo.addItem(label, key)
+        if index.data(ExtraScopeRole):  # extra of a series: scope of the extra (Show / Season / Episode)
+            for key, label in SCOPE_CHOICES:
+                combo.addItem(label, key)
         combo.setCurrentIndex(combo.findData(index.data(ContentKeyRole)))
         combo.activated.connect(lambda _i, c=combo: self._picked(c))
         combo.popup_closed.connect(lambda c=combo: QTimer.singleShot(0, lambda: self._dismissed(c)))

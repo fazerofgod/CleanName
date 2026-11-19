@@ -25,9 +25,10 @@ from cleanname.core.cleanup import (
 )
 from cleanname.core.cleanup import detect as cleanup_detect
 from cleanname.core.history import KIND_APPLY, KIND_CLEANUP, KIND_UNDO, BatchSummary, HistoryStore
-from cleanname.core.inplace import CONTENT_TYPES, IGNORE, analyze_plex
+from cleanname.core.inplace import IGNORE, analyze_plex, is_valid_override, split_override
 from cleanname.core.library_index import LibraryIndex
 from cleanname.core.models import (
+    ExtraCategory,
     ItemStatus,
     MediaItem,
     MediaType,
@@ -504,15 +505,25 @@ class Session:
         Returns the items of the affected groups whose proposal changed. Only those groups are
         compared and re-analysed (no pass over the whole list per call).
         """
-        if value is not None and value not in CONTENT_TYPES:
+        scope_only = value is not None and value.startswith("@")
+        if value is not None and not scope_only and not is_valid_override(value):
             raise ValueError(f"unknown content type: {value!r}")
+        if scope_only and not is_valid_override("trailer" + value):
+            raise ValueError(f"unknown extra scope: {value!r}")
         wanted = set(item_ids)
         chosen = [i for i in self.items if i.id in wanted]
+        if scope_only:  # "@season": keep the category of each extra, only its scope changes
+            chosen = [i for i in chosen if i.media_type is MediaType.EXTRA]
         if not chosen:
             return []
+        if scope_only:
+            assert value is not None
+            wanted_values = {i.id: f"{self._extra_base(i)}{value}" for i in chosen}
+        else:
+            wanted_values = {i.id: value for i in chosen}
         if self.mode is not Mode.PLEX:
             for item in chosen:
-                item.content_override = value
+                item.content_override = wanted_values[item.id]
             return []
         by_group: dict[str, list[MediaItem]] = {}
         needed = {i.group_id for i in chosen if i.group_id is not None}
@@ -529,11 +540,19 @@ class Session:
                 groups.append(by_group[item.group_id])
         before = {i.id: self._fingerprint(i) for g in groups for i in g}
         for item in chosen:
-            item.content_override = value
+            item.content_override = wanted_values[item.id]
             item.user_name = None  # the name follows the new type
         for group in groups:
             self._reanalyze_group(group=group)
         return [i for g in groups for i in g if self._fingerprint(i) != before[i.id]]
+
+    @staticmethod
+    def _extra_base(item: MediaItem) -> str:
+        """Category key of an extra: the user's choice (without scope), else the detected one."""
+        base = split_override(item.content_override)[0]
+        if base is not None and base != IGNORE:
+            return base
+        return (item.extra.category if item.extra is not None else ExtraCategory.OTHER).value
 
     def _group_of(self, item: MediaItem) -> list[MediaItem]:
         group = [i for i in self.items if item.group_id is not None and i.group_id == item.group_id]

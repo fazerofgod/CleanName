@@ -18,6 +18,11 @@ CONF_SAME_STEM = 0.95
 CONF_SUBS_FOLDER = 0.85
 CONF_SUBS_STEM_FOLDER = 0.9
 
+#: ``<video stem>-poster.jpg``, ``<video stem>-fanart-2.png``: artworks named after the video
+ARTWORK_SUFFIX_RE = re.compile(
+    r"^(?P<base>.+?)(?P<suffix>-(?:poster|fanart|banner|landscape|thumb|background|backdrop|"
+    r"clearlogo|logo|art|cover|folder|square|squareart|backgroundsquare)(?:-\d+)?)$", re.I)
+
 _IETF = re.compile(r"^[A-Za-z]{2}-[A-Za-z]{2}$")
 _WORD = re.compile(r"[A-Za-z]+(?:-[A-Za-z]{2})?")
 
@@ -125,6 +130,14 @@ def associate(items: list[MediaItem]) -> None:
         same = [v for v in by_dir.get(path.parent, []) if _key(v.source.stem) == _key(base)]
         if same:
             _link(item, same[0], info, "a", CONF_SAME_STEM)
+            continue
+        if item.role is FileRole.IMAGE:
+            # a') <video stem>-poster.jpg: the artwork follows the renamed video, suffix kept
+            m = ARTWORK_SUFFIX_RE.match(stem)
+            if m is not None:
+                art = [v for v in by_dir.get(path.parent, []) if _key(v.source.stem) == _key(m["base"])]
+                if art:
+                    _link(item, art[0], SidecarInfo(suffix=m["suffix"].lower()), "a", CONF_SAME_STEM)
             continue
         if not is_sub:
             continue  # d) NFO and images: rule a only

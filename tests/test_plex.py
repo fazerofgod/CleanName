@@ -166,9 +166,10 @@ def test_extra_default_name() -> None:
 
 
 def test_extra_season_trailer() -> None:
+    # documented Plex form: Season NN/Trailers/ (no more "Trailers/Season 02 - Trailer")
     ctx = ep(year=2008, season=2)
     t = ex("Trailer", extra(ExtraCategory.TRAILER, ExtraScope.SEASON), ctx)
-    assert t.path == Path("/lib/TV Shows/Breaking Bad (2008)/Trailers/Season 02 - Trailer.mkv")
+    assert t.path == Path("/lib/TV Shows/Breaking Bad (2008)/Season 02/Trailers/Trailer.mkv")
 
 
 def test_extra_season_bts_and_show() -> None:

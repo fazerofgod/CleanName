@@ -165,6 +165,13 @@ class GuessitParser:
             normalize_separators(matches["alternative_title"][0].raw)
             if matches.get("alternative_title") else None
         )
+        if info.air_date and not info.episode_title and info.alternative_title:
+            # "Show (2005) - 2011-11-15 - Guest": with a year guessit calls the guest an alternative title
+            dates = matches.get("date") or []
+            alt = matches["alternative_title"][0]
+            if dates and alt.start >= dates[0].end:
+                info.episode_title = self._case(info.alternative_title.strip(" -")) or None
+                info.alternative_title = None
         details = {str(v).lower() for v in _as_list(result.get("episode_details"))}
         info.is_special = "special" in details
         for val in _as_list(result.get("other")):
@@ -180,6 +187,12 @@ class GuessitParser:
             info.part = str(parts[0].value)
         elif result.get("cd") is not None:
             info.part = str(_as_list(result.get("cd"))[0])
+        else:  # disc / disk / dvd N at the end of the name (guessit only knows cd, part, pt)
+            tail = _DISC_TAIL.search(work)
+            if tail is not None and tail.start() > 0:
+                info.part = tail.group(1).lstrip("0") or "0"
+                if info.episode_title and info.episode_title.lower().replace(" ", "") == tail.group(0).strip(" ._-[()]").lower().replace(" ", ""):
+                    info.episode_title = None
         for val in _as_list(result.get("edition")):
             canon = canonical_edition(str(val))
             if canon and info.edition is None:
@@ -231,6 +244,9 @@ class GuessitParser:
             confidence = min(confidence, 0.5)
         info.confidence = round(max(0.0, min(1.0, confidence)), 2)
         return info
+
+
+_DISC_TAIL = re.compile(r"[\s._\-\[(](?:disc|disk|dvd)[\s._-]?(\d{1,2})[\s.)\]]*$", re.I)
 
 
 def _opt_str(value: Any) -> str | None:

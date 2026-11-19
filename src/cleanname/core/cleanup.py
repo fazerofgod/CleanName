@@ -209,7 +209,8 @@ def _is_plex_artwork(stem: str, ext: str, ctx: FolderContext) -> bool:
     if ext not in rules.IMAGE_EXTENSIONS:
         return False
     low = stem.casefold()
-    if low in rules.PLEX_ARTWORK_NAMES or rules.PLEX_SEASON_ARTWORK_RE.match(low):
+    if (low in rules.PLEX_ARTWORK_NAMES or rules.ARTWORK_INDEX_RE.sub("", low) in rules.PLEX_ARTWORK_NAMES
+            or rules.PLEX_SEASON_ARTWORK_RE.match(low)):
         return True
     return any(low == v or low.startswith(v + "-") for v in ctx.video_stems)
 

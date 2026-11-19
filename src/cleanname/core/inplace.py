@@ -18,10 +18,10 @@ from pathlib import Path
 
 from cleanname.core.analysis import is_generic_folder, sidecar_name_for
 from cleanname.core.associations import SUBS_FOLDERS, associate, language_from_name, link_sidecar
-from cleanname.core.classify import classify_item, known_extensions
+from cleanname.core.classify import WARN_PLEXIGNORE, classify_item, known_extensions
 from cleanname.core.cleaner import looks_like_release
 from cleanname.core.config import LibraryRoots, Settings
-from cleanname.core.formatting import format_season_folder
+from cleanname.core.formatting import SEASON_DIR_RE, format_season_folder, season_dir_number
 from cleanname.core.library import LibraryIndex, title_key
 from cleanname.core.models import (
     ExtraCategory,
@@ -41,15 +41,30 @@ from cleanname.core.plex import (
     build_episode_target,
     build_extra_target,
     build_movie_target,
+    build_personal_name,
     build_sidecar_target,
     descriptive_extra_name,
     merge_context,
 )
 
-CONTENT_TYPES: tuple[str, ...] = ("movie", "episode", *(c.value for c in ExtraCategory), "ignore")
+CONTENT_TYPES: tuple[str, ...] = (
+    "movie", "episode", "movie_version", "personal", "special",
+    *(c.value for c in ExtraCategory), "ignore")
 IGNORE = "ignore"
+MOVIE_VERSION = "movie_version"
+PERSONAL = "personal"
+SPECIAL = "special"
+#: scopes an extra of a series can be forced to: stored as ``<category>@<scope>``
+SCOPE_CHOICES: dict[str, ExtraScope] = {
+    "show": ExtraScope.SHOW, "season": ExtraScope.SEASON, "episode": ExtraScope.EPISODE}
+_EXTRA_VALUES = frozenset(c.value for c in ExtraCategory)
+WARN_SUBTITLE_LANG = "subtitle language unknown (Plex shows Unknown)"
+WARN_VERSIONS_EXTRAS = ("several versions and extras: Plex recommends extras in sub-folders "
+                        "(Trailers, Featurettes...); nothing was moved")
+SPECIAL_NEEDS_EPISODE = ("special needs an episode number "
+                         "(Plex advises making it a show extra instead)")
 
-_SEASON_DIR = re.compile(r"^season[\s._-]*(\d{1,3})$", re.I)
+_SEASON_DIR = SEASON_DIR_RE
 _PLEX_TAGS = re.compile(r"\s*(?:\((?:19|20)\d{2}\)|\{[^}]*\})")
 _SIDECAR_ROLES = (FileRole.SUBTITLE, FileRole.METADATA, FileRole.IMAGE)
 
@@ -69,8 +84,32 @@ def _is_plex_name(name: str) -> bool:
 
 
 def _season_number(name: str) -> int | None:
-    m = _SEASON_DIR.match(name)
-    return int(m.group(1)) if m else None
+    return season_dir_number(name)
+
+
+def split_override(value: str | None) -> tuple[str | None, ExtraScope | None]:
+    """``"trailer@season"`` -> ``("trailer", SEASON)``; an override without ``@`` has no scope."""
+    if value is None:
+        return None, None
+    base, _, scope = value.partition("@")
+    return base, SCOPE_CHOICES.get(scope)
+
+
+def is_valid_override(value: str) -> bool:
+    """A content type, or an extra category with a scope (``trailer@season``)."""
+    base, sep, scope = value.partition("@")
+    if not sep:
+        return base in CONTENT_TYPES
+    return base in _EXTRA_VALUES and scope in SCOPE_CHOICES
+
+
+def _override_base(item: MediaItem) -> str | None:
+    return split_override(item.content_override)[0]
+
+
+def _extra_override(item: MediaItem) -> ExtraCategory | None:
+    base = _override_base(item)
+    return ExtraCategory(base) if base in _EXTRA_VALUES else None
 
 
 def _same_file(a: Path, b: Path) -> bool:
@@ -125,6 +164,7 @@ class _Group:
     parent: Path
     videos: list[MediaItem]
     series: bool = False
+    personal: bool = False
 
 
 class _Run:
@@ -229,6 +269,8 @@ class _Run:
             if sc is None:
                 continue
             sc.warnings = []
+            if sc.role is FileRole.SUBTITLE and not (sc.sidecar is not None and sc.sidecar.lang):
+                sc.warnings.append(WARN_SUBTITLE_LANG)
             sc_final = build_sidecar_target(final, sc)
             self.assign(sc, dirmap.to_exec(sc_final), review=video.status is ItemStatus.REVIEW)
 
@@ -278,16 +320,17 @@ def _add(target: list[str], text: str) -> None:
 
 def _apply_override(item: MediaItem) -> None:
     """Force the media type chosen by the user (``ignore`` is handled by the group logic)."""
-    ov = item.content_override
+    ov, scope = split_override(item.content_override)
     if ov is None or ov == IGNORE or item.is_dir or item.role is not FileRole.VIDEO:
         return
-    if ov == "movie":
+    if ov in ("movie", MOVIE_VERSION, PERSONAL):
         item.media_type, item.extra = MediaType.MOVIE, None
-    elif ov == "episode":
+    elif ov in ("episode", SPECIAL):
         item.media_type, item.extra = MediaType.EPISODE, None
-    elif ov in {c.value for c in ExtraCategory}:
+    elif ov in _EXTRA_VALUES:
         item.media_type = MediaType.EXTRA
-        item.extra = ExtraInfo(ExtraCategory(ov), ExtraScope.MOVIE, 1.0, "chosen by the user")
+        item.extra = ExtraInfo(ExtraCategory(ov), scope or ExtraScope.MOVIE, 1.0,
+                               "chosen by the user")
     else:
         return
     item.confidence = 1.0
@@ -316,7 +359,7 @@ def _movie_release(run: _Run, main: MediaItem, root: Path | None) -> ReleaseInfo
     folder = run.parse_dir(root)
     if not folder.title:
         return rel
-    if main.content_override == "movie" or not rel.title:
+    if main.content_override in ("movie", MOVIE_VERSION) or not rel.title:
         rel.title = folder.title
         rel.year = folder.year or rel.year
         return rel
@@ -327,7 +370,10 @@ def _pick_mains(run: _Run, live: list[MediaItem], root: Path | None) -> list[Med
     forced = [v for v in live if v.content_override == "movie"]
     if forced:
         return forced
-    pool = [v for v in live if v.media_type is not MediaType.EXTRA]
+    pool = [v for v in live if v.media_type is not MediaType.EXTRA
+            and v.content_override != MOVIE_VERSION]
+    if not pool:  # all videos are versions chosen by the user: the biggest is the main one
+        pool = [v for v in live if v.content_override == MOVIE_VERSION]
     if not pool:  # only keyword-detected "extras" (weak evidence) may still be the movie
         pool = [v for v in live if v.extra is not None and v.extra.confidence < 0.8]
         if not pool:
@@ -341,6 +387,81 @@ def _pick_mains(run: _Run, live: list[MediaItem], root: Path | None) -> list[Med
     if len(parts) >= 2:
         return parts
     return [max(pick, key=lambda v: (_size(v), str(v.source)))]
+
+
+_RES_WORD = re.compile(r"^(?:\d{3,4}[pi]|sd|hd|uhd|4k|8k|fhd|qhd)$", re.I)
+_TRAILING_LABEL = re.compile(r"\s-\s([^-]+)$")
+
+
+def _norm_resolution(text: str) -> str:
+    low = text.lower()
+    return low if re.fullmatch(r"\d{3,4}[pi]", low) else text.upper()
+
+
+def _known_resolution(item: MediaItem) -> str | None:
+    """Resolution of a video: from its release, else a trailing `` - SD`` / `` - 720p`` of its name."""
+    if item.release is not None and item.release.resolution:
+        return _norm_resolution(item.release.resolution)
+    m = _TRAILING_LABEL.search(item.source.stem)
+    if m and _RES_WORD.match(m.group(1).strip()):
+        return _norm_resolution(m.group(1).strip())
+    return None
+
+
+def _same_movie(a: MediaItem, b: MediaItem) -> bool:
+    if a.release is None or b.release is None or not a.release.title or not b.release.title:
+        return False
+    return (title_key(a.release.title) == title_key(b.release.title)
+            and a.release.year == b.release.year)
+
+
+def _pick_versions(live: list[MediaItem], mains: list[MediaItem]) -> list[MediaItem]:
+    """Other videos of the movie group that are versions of the single main video.
+
+    Versions: videos the user marked ``movie_version``, plus videos with the same title and the
+    same year as the main one (Plex multi-version movies).
+    """
+    if len(mains) != 1 or (mains[0].release is not None and mains[0].release.part):
+        return [v for v in live if v.content_override == MOVIE_VERSION and v not in mains]
+    main = mains[0]
+    out: list[MediaItem] = []
+    for v in live:
+        if v is main or v.content_override == IGNORE:
+            continue
+        forced = v.content_override == MOVIE_VERSION
+        auto = (v.media_type is MediaType.MOVIE and v.content_override is None
+                and not (v.release is not None and v.release.part) and _same_movie(main, v))
+        if forced or auto:
+            out.append(v)
+    return out
+
+
+def _version_labels(main: MediaItem, versions: list[MediaItem]) -> dict[str, str | None]:
+    """Plex version label of each video (None: bare name).
+
+    Choice: when EVERY video has a known, distinct resolution (``1080p``, ``SD``...), all take
+    `` - <resolution>`` (this keeps the Plex example ``Pulp Fiction (1994) - 1080p.mkv`` +
+    ``- SD.m4v`` unchanged). Otherwise the biggest video (the main one) keeps the bare name and
+    the others take their resolution when it is known and unique, else `` - Version N`` (N from 2,
+    biggest first).
+    """
+    ordered = [main, *sorted(versions, key=lambda v: (-_size(v), str(v.source)))]
+    res = {v.id: _known_resolution(v) for v in ordered}
+    keys = [r.casefold() for r in res.values() if r]
+    if len(keys) == len(ordered) and len(set(keys)) == len(keys):
+        return dict(res)
+    labels: dict[str, str | None] = {main.id: None}
+    used: set[str] = set()
+    number = 2
+    for v in ordered[1:]:
+        r = res[v.id]
+        if r and r.casefold() not in used and r.casefold() != (res[main.id] or "").casefold():
+            labels[v.id] = r
+            used.add(r.casefold())
+        else:
+            labels[v.id] = f"Version {number}"
+            number += 1
+    return labels
 
 
 def _relink_subtitles(run: _Run, root: Path | None, mains: list[MediaItem]) -> None:
@@ -369,6 +490,8 @@ def _film(run: _Run, g: _Group) -> None:
         else:
             live.append(v)
     mains = _pick_mains(run, live, g.root)
+    versions = _pick_versions(live, mains) if mains else []
+    labels = _version_labels(mains[0], versions) if versions else {}
     if not mains:
         for v in live:
             run.leave(v, "extras without a main video: left in place")
@@ -401,10 +524,12 @@ def _film(run: _Run, g: _Group) -> None:
         target_dir = parent if _same_key(parent.name, folder) else parent / folder
 
     finals: dict[str, Path] = {}
-    for main in mains:
+    for v in versions:
+        v.media_type, v.extra = MediaType.MOVIE, None
+    for main in [*mains, *versions]:
         rel = _movie_release(run, main, g.root)
         built = build_movie_target(rel, main.source.suffix, roots=roots, library=library,
-                                   settings=settings)
+                                   settings=settings, version=labels.get(main.id))
         if built.error is not None or built.filename is None:
             run.fail(main, built.error or "movie target unknown")
             continue
@@ -416,12 +541,14 @@ def _film(run: _Run, g: _Group) -> None:
         run.sync_sidecars(main, final, dirmap)
 
     # extras: Plex inline suffix next to the movie, with an index when names collide
-    extras = [v for v in live if v not in mains]
+    extras = [v for v in live if v not in mains and v not in versions]
+    if versions and extras:
+        _add(mains[0].warnings, WARN_VERSIONS_EXTRAS)
     planned: list[tuple[MediaItem, ExtraInfo, str, str]] = []
     for v in extras:
         info = v.extra
-        if v.content_override in {c.value for c in ExtraCategory}:
-            info = v.extra or ExtraInfo(ExtraCategory(v.content_override), ExtraScope.MOVIE, 1.0, "user")
+        if (cat := _extra_override(v)) is not None:
+            info = v.extra or ExtraInfo(cat, ExtraScope.MOVIE, 1.0, "user")
         if info is None:
             info = ExtraInfo(ExtraCategory.OTHER, ExtraScope.MOVIE, 0.5,
                              "not the main video: kept as other", needs_review=True)
@@ -500,7 +627,7 @@ def _series(run: _Run, g: _Group) -> None:
             run.exclude(v, "ignored by user")
         elif v.media_type is MediaType.SAMPLE and v.content_override is None:
             run.exclude(v, "sample: left intact")
-        elif v.content_override == "movie":
+        elif _override_base(v) in ("movie", MOVIE_VERSION):
             run.leave(v, "movie type does not apply inside a series")
         elif v.media_type is MediaType.EXTRA:
             extras.append(v)
@@ -526,6 +653,14 @@ def _series(run: _Run, g: _Group) -> None:
         if rel is None:
             run.fail(v, "release not parsed")
             continue
+        if v.content_override == SPECIAL:
+            if not rel.episodes:
+                run.fail(v, SPECIAL_NEEDS_EPISODE)
+                continue
+            rel.season = 0
+        elif (rel.is_special and rel.episodes and v.release is not None
+              and v.release.season in (None, 0)):
+            rel.season = 0  # detected special: Season 00
         built = build_episode_target(rel, v.source.suffix, roots=roots, library=library,
                                      settings=settings)
         if built.error is not None or built.filename is None:
@@ -593,7 +728,9 @@ def _series(run: _Run, g: _Group) -> None:
             base.title = rel.title
         scope = (ExtraScope.EPISODE if base.season is not None and rel.episodes
                  else ExtraScope.SEASON if base.season is not None else ExtraScope.SHOW)
-        info = ExtraInfo(info.category, scope, info.confidence, info.reason, info.needs_review)
+        forced_scope = split_override(v.content_override)[1]
+        info = ExtraInfo(info.category, forced_scope or scope, info.confidence, info.reason,
+                         info.needs_review)
         key = (base.season, tuple(rel.episodes), info.category)
         planned.append((v, info, rel, base, key))
     counts: dict[tuple, int] = {}
@@ -624,6 +761,20 @@ def _series(run: _Run, g: _Group) -> None:
     _finish_dirs(run, g, dirmap, ok[0][0])
 
 
+# -- personal / home videos ----------------------------------------------------------------------
+
+def _personal(run: _Run, g: _Group) -> None:
+    """Personal media: the name is kept (cleaned), no folder is created, no year is required."""
+    for v in g.videos:
+        stem, ext = split_extension(v.source.name, False, run.exts)
+        v.media_type, v.extra = MediaType.MOVIE, None
+        final = v.source.with_name(build_personal_name(stem, ext, run.settings))
+        v.errors = []
+        v.confidence = 1.0
+        run.assign(v, final)
+        run.sync_sidecars(v, final, _DirMap())
+
+
 # -- grouping -------------------------------------------------------------------------------------
 
 def _is_series(run: _Run, vids: list[MediaItem], root: Path | None) -> bool:
@@ -635,22 +786,73 @@ def _is_series(run: _Run, vids: list[MediaItem], root: Path | None) -> bool:
     return rel.season is not None or rel.media_type in (MediaType.EPISODE, MediaType.SEASON_PACK)
 
 
+def _film_key(v: MediaItem) -> tuple[str, int | None] | None:
+    """``(title key, year)`` of a video analysed as a movie, else None."""
+    if (v.media_type is not MediaType.MOVIE or v.release is None or not v.release.title
+            or v.content_override in (IGNORE, PERSONAL)):
+        return None
+    return title_key(v.release.title), v.release.year
+
+
+def _split_films(run: _Run, root: Path, vids: list[MediaItem]) -> list[_Group] | None:
+    """One movie group per distinct ``(title, year)`` when a folder holds several unrelated films.
+
+    Only when no film matches the folder title (a pack folder): the folder is then left as it is
+    and each film takes its own ``Title (Year)/`` folder like an isolated film.
+    """
+    keyed: dict[tuple[str, int | None], list[MediaItem]] = {}
+    for v in sorted(vids, key=lambda i: str(i.source)):
+        key = _film_key(v)
+        if key is not None and v.content_override not in ("movie", MOVIE_VERSION):
+            keyed.setdefault(key, []).append(v)
+    if len(keyed) < 2:
+        return None
+    folder_key = title_key(run.parse_dir(root).title or "")
+    if folder_key and any(k[0] == folder_key for k in keyed):
+        return None
+    groups: list[_Group] = []
+    for (key, year), films in keyed.items():
+        groups.append(_Group(f"movie:{root}:{key}:{year}", None, False, run.scope_of(films[0]),
+                             films[0].source.parent, films))
+    taken = {id(v) for g in groups for v in g.videos}
+    for v in vids:
+        if id(v) in taken:
+            continue
+        if v.media_type is MediaType.SAMPLE and v.content_override is None:
+            run.exclude(v, "sample: left intact")
+        elif v.content_override == IGNORE:
+            run.exclude(v, "ignored by user")
+        else:
+            run.leave(v, "extra without a main video: left in place")
+    return groups
+
+
 def _build_groups(run: _Run) -> list[_Group]:
     by_root: dict[tuple[Path, bool], list[MediaItem]] = {}
     isolated: list[MediaItem] = []
+    groups: list[_Group] = []
     for v in run.videos:
+        if v.content_override == PERSONAL:
+            groups.append(_Group(f"personal:{v.source}", None, False, run.scope_of(v),
+                                 v.source.parent, [v], personal=True))
+            continue
         root, fixed = run.release_dir(v)
         if root is None:
             isolated.append(v)
         else:
             by_root.setdefault((root, fixed), []).append(v)
-    groups: list[_Group] = []
     for (root, fixed), vids in sorted(by_root.items(), key=lambda kv: str(kv[0][0])):
         series = _is_series(run, vids, root)
+        if not series and not fixed:
+            split = _split_films(run, root, vids)
+            if split is not None:
+                groups.extend(split)
+                continue
         scope = run.scope_of(vids[0])
         gid = f"{'show' if series else 'movie'}:{root}"
         groups.append(_Group(gid, root, fixed, scope, root.parent, vids, series))
     iso_shows: dict[tuple[Path, str], list[MediaItem]] = {}
+    iso_films: dict[tuple[Path, tuple[str, int | None]], _Group] = {}
     for v in sorted(isolated, key=lambda i: str(i.source)):
         if v.content_override == IGNORE or (
                 v.media_type is MediaType.SAMPLE and v.content_override is None):
@@ -662,8 +864,15 @@ def _build_groups(run: _Run) -> list[_Group]:
         elif v.media_type is MediaType.EXTRA:
             run.leave(v, "extra without a main video: left in place")
         else:
-            groups.append(_Group(f"movie:{v.source}", None, False, run.scope_of(v),
-                                 v.source.parent, [v]))
+            key = _film_key(v)
+            film = iso_films.get((v.source.parent, key)) if key is not None else None
+            if film is not None:  # same title and year next to it: another version of the movie
+                film.videos.append(v)
+                continue
+            g = _Group(f"movie:{v.source}", None, False, run.scope_of(v), v.source.parent, [v])
+            groups.append(g)
+            if key is not None:
+                iso_films[(v.source.parent, key)] = g
     for (parent, title), vids in iso_shows.items():
         groups.append(_Group(f"show:{parent}:{title}", None, False, run.scope_of(vids[0]),
                              parent, vids, True))
@@ -682,6 +891,26 @@ def _register(run: _Run, g: _Group) -> None:
         for item in run.items:
             if item.group_id is None and (item.source == g.root or item.source.is_relative_to(g.root)):
                 item.group_id = g.gid
+
+
+def _plexignore_warnings(items: list[MediaItem]) -> None:
+    """Warn on videos below a folder holding a ``.plexignore`` (read-only look, no action)."""
+    cache: dict[Path, bool] = {}
+
+    def has_ignore(folder: Path) -> bool:
+        if folder not in cache:
+            cache[folder] = os.path.lexists(folder / ".plexignore")
+        return cache[folder]
+
+    for item in items:
+        if item.is_dir or item.role is not FileRole.VIDEO:
+            continue
+        scope = item.scope_root or item.source.parent
+        folders = [item.source.parent]
+        if scope in item.source.parents:
+            folders = list(item.source.parents[: list(item.source.parents).index(scope) + 1])
+        if any(has_ignore(f) for f in folders):
+            _add(item.warnings, WARN_PLEXIGNORE)
 
 
 def analyze_plex(
@@ -726,6 +955,7 @@ def analyze_plex(
         elif item.role in _SIDECAR_ROLES and item.parent_id is None:
             _add(item.warnings, "not linked to a video: left in place")
 
+    _plexignore_warnings(items)
     run = _Run(items, settings, parser, siblings_cache=siblings_cache, reuse_release=reuse_release)
     groups = _build_groups(run)
     done = 0
@@ -733,7 +963,9 @@ def analyze_plex(
         if _cancelled(cancel):
             return False
         _register(run, g)
-        if g.series:
+        if g.personal:
+            _personal(run, g)
+        elif g.series:
             _series(run, g)
         else:
             _film(run, g)

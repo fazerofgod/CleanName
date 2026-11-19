@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from datetime import date
 
 from cleanname.core.models import SidecarInfo
 
+#: season folder names, English or localised ("Saison 1", "Staffel 01"...), or "Specials" (season 0).
+#: Plex only understands the English word "Season": localised folders are renamed to ``Season NN``.
+SEASON_DIR_RE = re.compile(
+    r"^(?:(?:season|saison|staffel|temporada|stagione|seizoen|s[äa]song)[\s._-]*(\d{1,3})|(specials?))$",
+    re.I)
+MAX_PLEX_PARTS = 8
 MAX_EDITION_LENGTH = 32
 _ID_ORDER = ("imdb", "tmdb", "tvdb")
 
@@ -69,6 +76,14 @@ def format_show_folder(
     return _with_year(show, year) + format_provider_ids(provider_ids)
 
 
+def season_dir_number(name: str) -> int | None:
+    """Season number of a season folder name (``Specials`` is season 0), else None."""
+    m = SEASON_DIR_RE.match(name.strip())
+    if m is None:
+        return None
+    return 0 if m.group(2) else int(m.group(1))
+
+
 def format_season_folder(season: int) -> str:
     """Build ``Season 02`` (``Season 00`` for specials)."""
     return f"Season {season:02d}"
@@ -95,8 +110,9 @@ def format_episode_stem(
     episode_title: str | None = None,
     air_date: date | None = None,
     provider_ids: Mapping[str, str] | None = None,
+    part: str | None = None,
 ) -> str:
-    """Build ``Show (Year) - S02E03 - Title``, ``Show - 2011-11-15`` or ``Show - 01``."""
+    """Build ``Show (Year) - S02E03[ - ptN][ - Title]``, ``Show - 2011-11-15`` or ``Show - 01``."""
     base = format_show_folder(show, year, provider_ids)
     if season is not None and episodes:
         out = f"{base} - {format_episode_code(season, episodes)}"
@@ -106,6 +122,8 @@ def format_episode_stem(
         out = f"{base} - {_num(episodes[0])}"
     else:
         out = base
+    if part:
+        out += " - " + (part if part.lower().startswith("pt") else f"pt{part}")
     if episode_title:
         out += f" - {episode_title}"
     return out
@@ -125,6 +143,7 @@ def format_sidecar_name(video_stem: str, sidecar: SidecarInfo | None, ext: str) 
     """Build ``stem.fr.forced.srt``; ``ext`` may be given with or without its dot."""
     out = video_stem
     if sidecar is not None:
+        out += sidecar.suffix
         if sidecar.lang:
             out += f".{sidecar.lang}"
         out += "".join(f".{flag}" for flag in sidecar.flags)
