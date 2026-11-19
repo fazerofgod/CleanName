@@ -285,6 +285,7 @@ def _sizes_shots(app, work: Path, out: Path, *, dark: bool) -> None:
     window.add_shortcuts(shortcuts)
     for folder in shortcuts:
         window.session.library_index.index_shortcut(folder)
+    window.shortcuts.select_path(None)  # Sizes is disabled on Drop, where the app opens
     window.set_view("sizes")
     deadline = time.monotonic() + 30
     while window.sizes.state != "content" and time.monotonic() < deadline:
@@ -304,6 +305,34 @@ def _sizes_shots(app, work: Path, out: Path, *, dark: bool) -> None:
         chart.set_highlight_row(0)
         _grab(window, app, out / "sizes_zoom_dark.png")
         print("zoom path:", [n.name for n in chart.stack], len(arcs), "arcs on ring 1")
+    window.close()
+
+
+def _nav_shots(app, work: Path, out: Path) -> None:
+    """nav_drop_dark (the app opens on Drop), nav_shortcut_dark (full content of a shortcut), header_icons_dark."""
+    from cleanname.core.config import Settings
+    from cleanname.ui.main_window import MainWindow
+
+    mixed = work / "mixed"  # compliant movies and releases to rename side by side
+    for rel in ("Heat (1995)/Heat (1995).mkv", "The Matrix (1999)/The Matrix (1999).mkv",
+                "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX-GROUP/Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX-GROUP.mkv",
+                "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX-GROUP/Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX-GROUP.en.srt",
+                "Oppenheimer.2023.1080p.WEB-DL-GROUP.mkv"):
+        (mixed / rel).parent.mkdir(parents=True, exist_ok=True)
+        (mixed / rel).write_bytes(rel.encode())
+    _set_scheme(app, dark=True)
+    window = MainWindow(Settings(bookmarks=[str(mixed), str(work / "library")]),
+                        state_path=work / "home" / "ui_state_nav.json")
+    window.resize(1280, 800)
+    window.splitter.setSizes([260, 1020])
+    _grab(window, app, out / "nav_drop_dark.png")
+    window.shortcuts.select_path(str(mixed))  # first selection loads it by itself
+    _wait_idle(window, app)
+    if window._scan_dialog is not None:
+        window._scan_dialog.accept()
+    window.tree.expandAll()
+    _grab(window, app, out / "nav_shortcut_dark.png")
+    _grab(window.header, app, out / "header_icons_dark.png")
     window.close()
 
 
@@ -359,6 +388,8 @@ def main() -> int:
     dark.shortcuts.select_path(str(work / "downloads"))
     _grab(dark, app, out / "shortcut_filter_dark.png")
     dark.shortcuts.select_path(None)
+    _nav_shots(app, work, out)
+    _set_scheme(app, dark=True)
     _scan_shots(dark, app, work, out)
     _extra_shots(dark, app, work, out)
     _banner_shot(app, work, out)

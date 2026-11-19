@@ -80,8 +80,12 @@ def test_review_loads_the_new_items_then_shows_all_shortcuts(qtbot, tmp_path: Pa
     _relaunch(qtbot, tmp_path, list(libs), 1)
     _add_news(libs[0])
     win = _relaunch(qtbot, tmp_path, list(libs), 2)
-    win.shortcuts.select_path(str(libs[1]))
     from helpers import wait_worker
+    with wait_worker(qtbot, win.worker.finished):
+        win.shortcuts.select_path(str(libs[1]))  # loads that shortcut by itself
+    qtbot.waitUntil(lambda: not win.is_busy, timeout=30000)
+    if win._scan_dialog is not None:
+        win._scan_dialog.accept()
     with wait_worker(qtbot, win.worker.finished):
         win.banner.review_button.click()
     qtbot.waitUntil(lambda: not win.is_busy, timeout=30000)
@@ -89,7 +93,9 @@ def test_review_loads_the_new_items_then_shows_all_shortcuts(qtbot, tmp_path: Pa
         win._scan_dialog.accept()
     names = {i.source.name for i in win.session.items}
     assert any(n.startswith("New.Film") for n in names) and "Lone.Movie.2023.720p-GRP.mkv" in names
-    assert not any(n.startswith("Old.Movie") for n in names)
+    assert not any(n.startswith("Old.Movie") for n in names)  # Films was not loaded: only its news were
+    news = [i for i in win.session.items if i.source.name.startswith(("New.Film", "Lone.Movie"))]
+    assert news and all(i.origin == str(libs[0]) for i in news)  # they belong to their shortcut, not to the drops
     assert not win.banner.isVisibleTo(win) and win.shortcuts.selected_path() is None
     assert "to rename" in win.statusBar().currentMessage()
 

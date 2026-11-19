@@ -28,7 +28,13 @@ PathRole = Qt.ItemDataRole.UserRole + 1
 BadgeRole = Qt.ItemDataRole.UserRole + 2
 MissingRole = Qt.ItemDataRole.UserRole + 3
 AllRole = Qt.ItemDataRole.UserRole + 4
+DropRole = Qt.ItemDataRole.UserRole + 5
 ALL_LABEL = "All shortcuts"
+DROP_LABEL = "Drop Files or Folders"
+SOURCE_DROPS = "drops"
+SOURCE_ALL = "all"
+SOURCE_SHORTCUT = "shortcut"
+Source = tuple[str, str | None]  # ("drops", None), ("all", None) or ("shortcut", path)
 _ROW_HEIGHT = 32
 
 
@@ -60,7 +66,10 @@ class _ShortcutDelegate(QStyledItemDelegate):
         fg = QColor("#ffffff") if selected else (theme.dim if missing else theme.text)
         icon = index.data(Qt.ItemDataRole.DecorationRole)
         left = row.left() + 8
-        if isinstance(icon, QIcon):
+        if index.data(DropRole):
+            style.paint_drop_icon(painter, QRectF(left, row.center().y() - 8, 18, 16),
+                                  QColor("#ffffff") if selected else theme.text)
+        elif isinstance(icon, QIcon):
             mode = QIcon.Mode.Disabled if missing and not selected else QIcon.Mode.Normal
             icon.paint(painter, QRect(int(left), int(row.center().y()) - 9, 18, 18), mode=mode)
         left += 26
@@ -100,24 +109,39 @@ class _ShortcutDelegate(QStyledItemDelegate):
 
 
 class ShortcutsPanel(QWidget):
-    """Bookmarked folders with add/remove buttons and Verify All; accepts dropped folders."""
+    """Source list: Drop Files or Folders, then the bookmarked folders ("Shortcuts", with All) with
+    add/remove buttons and Verify All; accepts dropped folders. One source is selected at a time."""
 
     add_requested = Signal()
     remove_requested = Signal(list)  # paths of the selected shortcuts
     verify_requested = Signal(list)  # paths to verify (empty: all)
     folders_dropped = Signal(list)  # list[Path]
-    shortcut_selected = Signal(object)  # str path of the selected shortcut, None for "All shortcuts"
+    shortcut_selected = Signal(object)  # the selected source: ("drops", None), ("all", None), ("shortcut", path)
     reveal_requested = Signal(str)
     clean_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._enabled = True
+        self._source: Source | None = None
+        self._syncing = False
         self.setAcceptDrops(True)
         self.setMinimumWidth(170)
         layout = QVBoxLayout(self)
         style.compact(layout, style.PANEL_MARGIN)
         layout.setSpacing(10)
+        self.drop_list = QListWidget()
+        self.drop_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.drop_list.setItemDelegate(_ShortcutDelegate(self.drop_list))
+        self.drop_list.setFrameShape(QListWidget.Shape.NoFrame)
+        self.drop_list.setFixedHeight(_ROW_HEIGHT + 6)
+        self.drop_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.drop_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        drop_item = QListWidgetItem(DROP_LABEL)
+        drop_item.setData(DropRole, True)
+        drop_item.setToolTip("Files and folders you dropped or added: they are listed here, not in a shortcut")
+        self.drop_list.addItem(drop_item)
+        layout.addWidget(self.drop_list)
         header = QHBoxLayout()
         header.setSpacing(6)
         title = QLabel("Shortcuts")
@@ -148,9 +172,11 @@ class ShortcutsPanel(QWidget):
         self.remove_button.clicked.connect(lambda: self.remove_requested.emit(self.selected_paths()))
         self.verify_button.clicked.connect(lambda: self.verify_requested.emit([]))
         self.list.currentItemChanged.connect(self._on_current_changed)
+        self.drop_list.currentItemChanged.connect(self._on_drop_current_changed)
         self.list.itemSelectionChanged.connect(self._update_buttons)
         self.list.customContextMenuRequested.connect(self._show_context_menu)
-        style.ThemeWatcher(self.list, lambda _t: "QListWidget { background: transparent; border: none; outline: 0; }")
+        for widget in (self.list, self.drop_list):
+            style.ThemeWatcher(widget, lambda _t: "QListWidget { background: transparent; border: none; outline: 0; }")
         self._update_buttons()
 
     # -- content -----------------------------------------------------------------------------
@@ -163,7 +189,7 @@ class ShortcutsPanel(QWidget):
         tooltips = tooltips or {}
         folder_icon = file_icon(Path("/"), True)
         alert = self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning)
-        previous = self.selected_path()
+        previous = self._source
         verified = [badges[p] for p in paths if p in badges and p not in missing]
         self.list.blockSignals(True)
         try:
@@ -183,38 +209,81 @@ class ShortcutsPanel(QWidget):
                 item.setIcon(alert if path in missing else folder_icon)
                 item.setToolTip(tooltips.get(path) or (f"{path} (missing)" if path in missing else path))
                 self.list.addItem(item)
-            row = paths.index(previous) + 1 if previous in paths else 0
-            self.list.setCurrentRow(row)
         finally:
             self.list.blockSignals(False)
+        wanted = previous if previous is not None and (
+            previous[0] != SOURCE_SHORTCUT or previous[1] in paths) else (SOURCE_DROPS, None)
+        self._select(wanted, emit=False)
         self._update_buttons()
-        if self.selected_path() != previous:
-            self.shortcut_selected.emit(self.selected_path())
+        if self._source != previous:
+            self.shortcut_selected.emit(self._source)
 
     def paths(self) -> list[str]:
         return [self.list.item(r).data(PathRole) for r in range(self.list.count())
                 if self.list.item(r).data(PathRole)]
 
+    def selected_source(self) -> Source:
+        """The selected source (Drop Files or Folders until something else is chosen)."""
+        return self._source or (SOURCE_DROPS, None)
+
     def selected_path(self) -> str | None:
-        """The selected shortcut, or None when "All shortcuts" is selected."""
-        item = self.list.currentItem()
-        return item.data(PathRole) if item is not None and item.isSelected() else None
+        """The selected shortcut, or None when a source other than a single shortcut is selected."""
+        kind, path = self.selected_source()
+        return path if kind == SOURCE_SHORTCUT else None
 
     def selected_paths(self) -> list[str]:
         path = self.selected_path()
         return [path] if path else []
 
     def select_path(self, path: str | None) -> None:
-        """Select a shortcut (None: All); ``shortcut_selected`` is emitted when it changes."""
-        for row in range(self.list.count()):
-            if self.list.item(row).data(PathRole) == path:
+        """Select a shortcut (None: All shortcuts); ``shortcut_selected`` is emitted when it changes."""
+        self.select_source((SOURCE_ALL, None) if path is None else (SOURCE_SHORTCUT, path))
+
+    def select_source(self, source: Source) -> None:
+        """Select a source; ``shortcut_selected`` is emitted when it changes."""
+        self._select(source, emit=True)
+
+    def _select(self, source: Source, *, emit: bool) -> None:
+        previous = self._source
+        kind, path = source
+        row = -1
+        if kind == SOURCE_ALL:
+            row = 0
+        elif kind == SOURCE_SHORTCUT:
+            row = next((r for r in range(self.list.count()) if self.list.item(r).data(PathRole) == path), -1)
+            if row < 0:
+                kind, path, row = SOURCE_ALL, None, 0
+        self._syncing = True
+        try:
+            if kind == SOURCE_DROPS:
+                self.list.setCurrentRow(-1)
+                self.list.clearSelection()
+                self.drop_list.setCurrentRow(0)
+            else:
+                self.drop_list.setCurrentRow(-1)
+                self.drop_list.clearSelection()
                 self.list.setCurrentRow(row)
-                return
-        self.list.setCurrentRow(0)
+        finally:
+            self._syncing = False
+        self._source = (kind, path)
+        self._update_buttons()
+        if emit and self._source != previous:
+            self.shortcut_selected.emit(self._source)
+
+    def follow_move(self, old: str, new: str) -> None:
+        """A shortcut folder was renamed or moved: the selection follows it."""
+        if self._source == (SOURCE_SHORTCUT, old):
+            self._source = (SOURCE_SHORTCUT, new)
 
     def _on_current_changed(self, current: QListWidgetItem | None, _previous) -> None:
-        if current is not None:
-            self.shortcut_selected.emit(current.data(PathRole))
+        if self._syncing or current is None:
+            return
+        path = current.data(PathRole)
+        self._select((SOURCE_SHORTCUT, path) if path else (SOURCE_ALL, None), emit=True)
+
+    def _on_drop_current_changed(self, current: QListWidgetItem | None, _previous) -> None:
+        if not self._syncing and current is not None:
+            self._select((SOURCE_DROPS, None), emit=True)
 
     def context_menu(self, path: str) -> QMenu:
         """The menu of a shortcut (actions are disabled while a task runs)."""

@@ -94,8 +94,7 @@ def test_no_mode_actions_and_no_checkbox_column(window: MainWindow) -> None:
     assert window.view_actions["files"].shortcut().toString() == "Ctrl+1"
     assert window.view_actions["folders"].shortcut().toString() == "Ctrl+2"
     assert window.view_actions["sizes"].shortcut().toString() == "Ctrl+3"
-    assert window.apply_button.text() == "Apply" and not window.apply_button.isEnabled()
-    assert window.header.apply_caption.text() == "Nothing to apply"
+    assert window.apply_button.text() == "Nothing to apply" and not window.apply_button.isEnabled()
     assert window.act_undo.text() == "Undo Last Apply" and window.act_undo.shortcut().toString() == "Ctrl+Z"
     assert window.act_verify.shortcut().toString() == "Ctrl+R"
 
@@ -142,7 +141,7 @@ def test_filters_and_search(window: MainWindow, qtbot, dl: Path) -> None:
     window.type_combo.setCurrentIndex(2)  # Episodes
     assert 0 < window.proxy.rowCount() < total
     window.type_combo.setCurrentIndex(0)
-    window.status_combo.setCurrentIndex(2)  # Needs review
+    window.status_combo.setCurrentIndex(3)  # Needs review
     assert 0 < window.proxy.rowCount() < total
 
 
@@ -266,18 +265,20 @@ def test_dropping_a_folder_on_the_panel_adds_a_shortcut(window: MainWindow, qtbo
     assert not window.shortcuts._dropped_folders(files_only)
 
 
-def test_verify_lists_only_what_must_be_renamed(window: MainWindow, qtbot, tmp_path: Path, dl: Path) -> None:
+def test_verify_keeps_the_whole_content_of_the_shortcuts(window: MainWindow, qtbot, tmp_path: Path, dl: Path) -> None:
     lib = tmp_path / "lib"
     (lib / "The Matrix (1999)").mkdir(parents=True)
     (lib / "The Matrix (1999)" / "The Matrix (1999).mkv").write_bytes(b"ok")
     window.add_shortcuts([dl, lib])
     _verify(window, qtbot)
-    assert all(lib not in i.source.parents for i in window.session.items)
+    compliant = [i for i in window.session.items if lib in i.source.parents]
+    assert compliant and all(i.origin == str(lib) and i.status is ItemStatus.UNCHANGED for i in compliant)
     assert any(MATRIX in str(i.source) for i in window.session.items)
     message = window.statusBar().currentMessage()
     assert message.startswith("Verified 2 shortcuts · ") and "1 already compliant" in message
     assert window.shortcuts.badge_of(str(dl)) > 0 and window.shortcuts.badge_of(str(lib)) == 0  # verified, nothing to rename: green check
-    assert window.header.apply_caption.text() == f"{window.session.pending_count} changes"
+    assert window.shortcuts.selected_source() == ("all", None)  # Verify All from the drops opens All
+    assert window.apply_button.text() == f"Apply {window.session.pending_count} changes"
     assert window.session.pending_count > 0
 
 
@@ -286,7 +287,10 @@ def test_verify_all_and_context_menu_single(window: MainWindow, qtbot, tmp_path:
     (other / "Dune.2021.2160p.BluRay-GRP").mkdir(parents=True)
     (other / "Dune.2021.2160p.BluRay-GRP" / "Dune.2021.2160p.BluRay-GRP.mkv").write_bytes(b"d")
     window.add_shortcuts([dl, other])
-    window.shortcuts.select_path(str(other))  # the selection does not restrict Verify All
+    with wait_worker(qtbot, window.worker.verify_finished):
+        window.shortcuts.select_path(str(other))  # first selection loads that shortcut by itself
+    _idle(window, qtbot)
+    assert window.session.loaded_origins == {str(other)}
     assert window.shortcuts.verify_button.text() == "Verify All"
     with wait_worker(qtbot, window.worker.verify_finished):
         window.verify()
@@ -315,7 +319,7 @@ def test_apply_end_to_end_then_undo(window: MainWindow, qtbot, tmp_path: Path, d
     monkeypatch.setattr(window, "_show_problems", lambda *a: dialogs.append(a[2]))
     _load(window, qtbot, dl)
     pending = window.session.pending_count
-    assert pending > 0 and window.header.apply_caption.text() == f"{pending} changes"
+    assert pending > 0 and window.apply_button.text() == f"Apply {pending} changes"
     assert window.apply_button.isEnabled() and window.act_apply.shortcut().toString() == "Ctrl+Return"
 
     with wait_worker(qtbot, window.worker.apply_finished):
@@ -335,8 +339,7 @@ def test_apply_end_to_end_then_undo(window: MainWindow, qtbot, tmp_path: Path, d
     assert sorted(file_contents(dl).values()) == sorted(before_files.values())  # contents intact
     message = window.statusBar().currentMessage()
     assert message.startswith("Renamed ") and message.endswith(" items · Undo ⌘Z")
-    assert window.apply_button.text() == "Apply" and not window.apply_button.isEnabled()
-    assert window.header.apply_caption.text() == "Nothing to apply"
+    assert window.apply_button.text() == "Nothing to apply" and not window.apply_button.isEnabled()
 
     monkeypatch.setattr(window, "_ask", lambda title, text: asked.append(text) or True)
     asked: list[str] = []

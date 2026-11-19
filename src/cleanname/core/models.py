@@ -229,6 +229,9 @@ class MediaItem:
     group_id: str | None = None
     #: size in bytes of a file, read with lstat by the scanner
     size: int | None = None
+    #: where the item comes from: None for a dropped or added file/folder, else the path of the
+    #: shortcut whose verification listed it
+    origin: str | None = None
 
     @property
     def final_name(self) -> str:

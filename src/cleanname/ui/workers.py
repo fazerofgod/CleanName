@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -73,10 +74,10 @@ class AnalysisWorker(QObject):
     finished = Signal(bool)  # cancelled
     failed = Signal(str)
 
-    _request_add = Signal(object, bool)
+    _request_add = Signal(object, bool, object)
     _request_reanalyze = Signal()
     _request_verify = Signal(object)
-    _request_apply = Signal(object)
+    _request_apply = Signal(object, object, object)
     _request_undo = Signal(object)
     _request_undo_batch = Signal(object, str)
     _request_edit = Signal(str, object, object)
@@ -98,9 +99,11 @@ class AnalysisWorker(QObject):
         self._request_edit.connect(self._run_edit)
 
     # -- UI-thread API -----------------------------------------------------------------------
-    def add_paths(self, paths: list[Path], allow_exceed_limit: bool = False) -> None:
+    def add_paths(self, paths: list[Path], allow_exceed_limit: bool = False,
+                  origins: dict[Path, str] | None = None) -> None:
+        """Add ``paths``; ``origins`` maps a path to the shortcut it was found in (default: a drop)."""
         self._cancel.clear()
-        self._request_add.emit(list(paths), allow_exceed_limit)
+        self._request_add.emit(list(paths), allow_exceed_limit, dict(origins) if origins else None)
 
     def reanalyze(self) -> None:
         self._cancel.clear()
@@ -111,9 +114,11 @@ class AnalysisWorker(QObject):
         self._cancel.clear()
         self._request_verify.emit(None if bookmarks is None else list(bookmarks))
 
-    def apply(self, history: HistoryStore) -> None:
+    def apply(self, history: HistoryStore, item_filter: Callable[[MediaItem], bool] | None = None,
+              cleanup_roots: list[Path] | None = None) -> None:
+        """Apply (only the items accepted by ``item_filter``; the automatic cleanup on ``cleanup_roots``)."""
         self._cancel.clear()
-        self._request_apply.emit(history)
+        self._request_apply.emit(history, item_filter, cleanup_roots)
 
     def undo(self, history: HistoryStore) -> None:
         self._cancel.clear()
@@ -188,8 +193,8 @@ class AnalysisWorker(QObject):
         self.finished.emit(False)
 
     # -- tasks (run in the worker thread) ----------------------------------------------------
-    @Slot(object, bool)
-    def _run_add(self, paths: list[Path], allow_exceed_limit: bool) -> None:
+    @Slot(object, bool, object)
+    def _run_add(self, paths: list[Path], allow_exceed_limit: bool, origins: object) -> None:
         session = self.session
         try:
             self._reset_activity()
@@ -198,7 +203,8 @@ class AnalysisWorker(QObject):
             previous_paths = list(session.input_paths)
             result = session.add_paths(
                 paths, cancel=self._cancel, allow_exceed_limit=allow_exceed_limit,
-                progress=lambda n: self._emit_progress(n, 0, PHASE_SCAN), on_path=self._on_path)
+                progress=lambda n: self._emit_progress(n, 0, PHASE_SCAN), on_path=self._on_path,
+                origins=origins if isinstance(origins, dict) else None)
             self._flush_activity(force=True)
             self.scan_finished.emit(result)
             if result.limit_exceeded and not allow_exceed_limit:
@@ -280,14 +286,15 @@ class AnalysisWorker(QObject):
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The verification", exc)
 
-    @Slot(object)
-    def _run_apply(self, history: HistoryStore) -> None:
+    @Slot(object, object, object)
+    def _run_apply(self, history: HistoryStore, item_filter: object, cleanup_roots: object) -> None:
         try:
             if self.session.settings.cleanup.mode == "auto":  # automatic cleanup first, own batch
                 self._emit_progress(0, 0, PHASE_CLEANUP, force=True)
                 auto = self.session.auto_cleanup(
                     history, cancel=self._cancel,
-                    progress=lambda d, t, _op: self._emit_progress(d, t, PHASE_CLEANUP))
+                    progress=lambda d, t, _op: self._emit_progress(d, t, PHASE_CLEANUP),
+                    roots=cleanup_roots if isinstance(cleanup_roots, list) else None)
                 if auto is not None:
                     self.auto_cleanup_finished.emit(auto)
                     if self._cancel.is_set():
@@ -296,7 +303,7 @@ class AnalysisWorker(QObject):
                         return
             self._emit_progress(0, 0, PHASE_APPLY, force=True)
             report = self.session.apply(
-                history, cancel=self._cancel,
+                history, cancel=self._cancel, item_filter=item_filter if callable(item_filter) else None,
                 progress=lambda d, t, _op: self._emit_progress(d, t, PHASE_APPLY))
             self.apply_finished.emit(report)
             self.finished.emit(report.cancelled)

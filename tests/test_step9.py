@@ -54,14 +54,16 @@ def test_header_is_one_aligned_row(window: MainWindow) -> None:
     window.resize(1180, 720)
     window.show()
     h = window.header
-    row = [h.segmented, h.type_combo, h.status_combo, h.search, h.apply_button, h.menu_button]
+    row = [h.segmented, h.type_combo, h.status_combo, h.search, h.apply_button, h.clean_button,
+           h.verify_button, h.menu_button]
     xs = [w.mapTo(h, w.rect().topLeft()).x() for w in row]
     assert xs == sorted(xs) and len(set(xs)) == len(xs)
     assert len({w.height() for w in row}) == 1 and row[0].height() == 32
     axis = h.apply_button.geometry().center().y()
     assert all(abs(w.geometry().center().y() - axis) <= 1 for w in row)
-    assert h.apply_caption.geometry().top() > h.apply_button.geometry().bottom() - 2
-    assert h.menu_button.width() == 32
+    assert not hasattr(h, "apply_caption")
+    assert all(b.width() == b.height() == 32 for b in (h.clean_button, h.verify_button, h.menu_button))
+    assert h.clean_button.toolTip().startswith("Clean Directory") and "Verify" in h.verify_button.toolTip()
     texts = {b.text() for b in h.findChildren(QPushButton)}
     assert not texts & {"Add Files…", "Add Folder…"}
     assert not hasattr(window, "filter_bar") and not hasattr(h, "add_files_button")

@@ -119,10 +119,11 @@ TYPE_FILTERS = [
     ("Other", "other"),
 ]
 STATUS_FILTERS = [
-    ("All statuses", "all"), ("Ready", "ready"), ("Needs review", "review"),
+    ("All statuses", "all"), ("To rename", "to_rename"), ("Ready", "ready"), ("Needs review", "review"),
     ("Conflicts & errors", "problems"), ("Unchanged", "unchanged"), ("Excluded", "excluded"),
 ]
 _STATUS_FILTER_SETS = {
+    "to_rename": {ItemStatus.READY, ItemStatus.REVIEW, ItemStatus.CONFLICT},
     "ready": {ItemStatus.READY},
     "review": {ItemStatus.REVIEW},
     "problems": {ItemStatus.CONFLICT, ItemStatus.ERROR, ItemStatus.FAILED},
@@ -397,8 +398,10 @@ class FileTreeModel(QAbstractItemModel):
 
         return [n.item for n in self._roots if n.children and problem(n)]
 
-    def counts(self) -> dict[str, int]:
-        items = [n.item for n in self._by_id.values()]  # every row, children included
+    def counts(self, source: tuple[str | None, str | None] = (None, None)) -> dict[str, int]:
+        """Rows per status; ``source`` (kind, path) restricts them to one source (see origin_matches)."""
+        items = [n.item for n in self._by_id.values()  # every row, children included
+                 if origin_matches(*source, n.item.origin)]
         count = lambda *s: sum(1 for i in items if i.status in s)  # noqa: E731
         return {"total": len(items), "ready": count(ItemStatus.READY),
                 "review": count(ItemStatus.REVIEW),
@@ -647,6 +650,26 @@ class FileTreeModel(QAbstractItemModel):
         return len(item.warnings) + len(item.errors)
 
 
+SOURCE_DROPS = "drops"
+SOURCE_ALL = "all"
+SOURCE_SHORTCUT = "shortcut"
+
+
+def origin_matches(kind: str | None, path: str | None, origin: str | None) -> bool:
+    """Is an item of origin ``origin`` part of the source ``(kind, path)``? (``kind`` None: everything)
+
+    ``drops``: dropped or added items (no origin); ``all``: every item that came from a shortcut;
+    ``shortcut``: the items of that shortcut only.
+    """
+    if kind == SOURCE_DROPS:
+        return origin is None
+    if kind == SOURCE_ALL:
+        return origin is not None
+    if kind == SOURCE_SHORTCUT:
+        return origin is not None and origin == path
+    return True
+
+
 def path_is_under(path: Path, base: Path) -> bool:
     """``path`` is ``base`` or inside it (both made absolute)."""
     path = Path(path).expanduser().absolute()
@@ -662,6 +685,7 @@ class ItemFilterProxy(QSortFilterProxyModel):
         self._type = "all"
         self._status = "all"
         self._path: Path | None = None
+        self._source: tuple[str | None, str | None] = (None, None)
         self.setSortRole(SortRole)
         self.setDynamicSortFilter(True)
         self.setRecursiveFilteringEnabled(True)  # a parent stays when one of its children matches
@@ -687,6 +711,12 @@ class ItemFilterProxy(QSortFilterProxyModel):
         self._path = None if path is None else Path(path).expanduser().absolute()
         self.endFilterChange()
 
+    def set_source_filter(self, kind: str | None, path: str | None = None) -> None:
+        """Keep only the items of a source (``drops``, ``all`` or one ``shortcut``); None: no restriction."""
+        self.beginFilterChange()
+        self._source = (kind, str(Path(path)) if path else None)
+        self.endFilterChange()
+
     def _text_matches(self, item: MediaItem) -> bool:
         return self._text in item.source.name.casefold() or self._text in item.final_name.casefold()
 
@@ -703,6 +733,8 @@ class ItemFilterProxy(QSortFilterProxyModel):
                 probe = probe.parent()
             if not any(self._text_matches(i) for i in chain):
                 return False
+        if self._source[0] is not None and not origin_matches(*self._source, item.origin):
+            return False
         if self._path is not None and not path_is_under(item.source, self._path):
             return False
         if self._type != "all" and type_filter_key(item) != self._type:
@@ -834,12 +866,18 @@ class FolderFilterProxy(QSortFilterProxyModel):
         super().__init__(parent)
         self._text = ""
         self._path: Path | None = None
+        self._source: tuple[str | None, str | None] = (None, None)
         self.setSortRole(SortRole)
         self.setDynamicSortFilter(True)
 
     def set_text_filter(self, text: str) -> None:
         self.beginFilterChange()
         self._text = text.strip().casefold()
+        self.endFilterChange()
+
+    def set_source_filter(self, kind: str | None, path: str | None = None) -> None:
+        self.beginFilterChange()
+        self._source = (kind, str(Path(path)) if path else None)
         self.endFilterChange()
 
     def set_path_filter(self, path: Path | None) -> None:
@@ -849,6 +887,9 @@ class FolderFilterProxy(QSortFilterProxyModel):
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex | QPersistentModelIndex) -> bool:
         model = self.sourceModel()
+        if self._source[0] is not None and isinstance(model, FolderTableModel):
+            if not origin_matches(*self._source, model.row_at(source_row).origin):
+                return False
         if self._path is not None and isinstance(model, FolderTableModel):
             row = model.row_at(source_row)
             if not any(p is not None and path_is_under(p, self._path) for p in (row.path, row.target)):

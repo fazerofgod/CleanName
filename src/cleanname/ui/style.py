@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -380,7 +381,8 @@ def paint_chevron(p: QPainter, center: QPointF, color: QColor, half_width: float
 
 
 def paint_glyph(p: QPainter, kind: str, center: QPointF, color: QColor) -> None:
-    """Small vector glyphs: ``menu`` (three bars), ``plus``, ``minus``, ``search`` (magnifier)."""
+    """Small vector glyphs: ``menu`` (three bars), ``plus``, ``minus``, ``search`` (magnifier),
+    ``broom`` (clean) and ``refresh`` (two circular arrows, verify)."""
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setPen(_glyph_pen(color))
@@ -397,6 +399,29 @@ def paint_glyph(p: QPainter, kind: str, center: QPointF, color: QColor) -> None:
         p.setPen(_glyph_pen(color, 1.5))
         p.drawEllipse(QPointF(cx - 1.2, cy - 1.2), 4.3, 4.3)
         p.drawLine(QPointF(cx + 1.9, cy + 1.9), QPointF(cx + 5.4, cy + 5.4))
+    elif kind == "broom":
+        p.setPen(_glyph_pen(color, 1.5))
+        p.drawLine(QPointF(cx + 6.5, cy - 6.5), QPointF(cx + 0.8, cy - 0.8))  # handle
+        head = QPainterPath()  # bristles: a wedge opening toward the bottom left
+        head.moveTo(cx + 0.8, cy - 0.8)
+        head.lineTo(cx + 3.6, cy + 2.0)
+        head.lineTo(cx - 4.2, cy + 6.4)
+        head.lineTo(cx - 6.4, cy + 4.2)
+        head.lineTo(cx - 2.0, cy - 3.6)
+        head.closeSubpath()
+        p.drawPath(head)
+        p.drawLine(QPointF(cx - 1.4, cy + 1.2), QPointF(cx - 3.2, cy + 5.4))
+    elif kind == "refresh":
+        p.setPen(_glyph_pen(color, 1.5))
+        box = QRectF(cx - 5.6, cy - 5.6, 11.2, 11.2)
+        for start in (30, 210):  # two arcs of 120 degrees, each ending with an arrow head
+            p.drawArc(box, start * 16, 120 * 16)
+            angle = math.radians(start + 120)
+            tip = QPointF(cx + 5.6 * math.cos(angle), cy - 5.6 * math.sin(angle))
+            tangent = angle + math.pi / 2  # direction of travel (counter-clockwise)
+            for spread in (2.5, -0.7):
+                back = tangent + math.pi + spread * 0.5
+                p.drawLine(tip, QPointF(tip.x() + 3.2 * math.cos(back), tip.y() - 3.2 * math.sin(back)))
     p.restore()
 
 

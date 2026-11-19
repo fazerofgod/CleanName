@@ -165,8 +165,9 @@ def test_verify_compliant_then_new_folder(tmp_path: Path) -> None:
     })
     session = make_session(tmp_path, dl)
     result = session.verify()
-    assert result.added == [] and result.compliant == 2
-    assert session.items == []
+    assert result.compliant == 2 and result.to_rename == {}
+    assert {i.origin for i in result.added} == {str(dl)}  # compliant groups are kept too
+    assert not any(i.status is ItemStatus.READY for i in result.added)
     (dl / "Dune.2021.2160p.BluRay-GRP").mkdir()
     (dl / "Dune.2021.2160p.BluRay-GRP" / "Dune.2021.2160p.BluRay-GRP.mkv").write_bytes(b"d" * 70)
     again = session.verify()

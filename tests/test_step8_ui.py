@@ -122,12 +122,11 @@ def test_header_footer_margins_and_blue_apply(window: MainWindow) -> None:
     footer = window.statusBar().contentsMargins()
     assert footer.left() == footer.right() == 20
     assert window.search.width() <= 220 and window.search.placeholderText() == "Search"
-    assert window.apply_button.text() == "Apply"
+    assert window.apply_button.text() == "Nothing to apply"
     light, dark = style.theme_for(QPalette()), style.theme_for(_dark_palette())
     assert light.apply[0].name() == "#2e8bff" and light.apply[1].name() == "#0a6cff"
     assert dark.apply[0].name() == "#3b9bff" and dark.apply[1].name() == "#0a84ff"
     assert window.type_combo.itemText(0) == "All types" and window.status_combo.itemText(0) == "All statuses"
-    assert window.header.apply_caption.text() == "Nothing to apply"
 
 
 def test_columns_default_and_toggle_via_view_menu(window: MainWindow, qtbot, dl: Path, tmp_path: Path) -> None:

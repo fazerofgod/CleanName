@@ -66,15 +66,16 @@ def test_click_filters_files_and_folders_and_all_restores(win: MainWindow, two) 
     assert not any(n.startswith("Show") for n in names)
     assert win.folder_proxy.rowCount() < folders_all or folders_all == 0
     assert win.counts_label.text().startswith("Showing a · ")
-    assert win.header.apply_caption.text().endswith("(all shortcuts)")
-    assert win.session.pending_count > 0  # Apply stays global
+    here = win.session.pending_by_origin[str(a)]
+    assert win.apply_button.text() == f"Apply {here} change{'s' if here != 1 else ''}"  # Apply follows the source
+    assert win.session.pending_count > here
     _click(win, b)
     assert "Show.S01E01.1080p.WEB-DL-GRP.mkv" in _files(win)
     assert not any(n.startswith("The.Matrix") for n in _files(win))
     _click(win, None)
     assert _files(win) == everything and win.folder_proxy.rowCount() == folders_all
     assert not win.counts_label.text().startswith("Showing")
-    assert "all shortcuts" not in win.header.apply_caption.text()
+    assert win.apply_button.text() == f"Apply {win.session.pending_count} changes"
 
 
 def test_child_under_shortcut_keeps_its_parent(win: MainWindow, two) -> None:
@@ -92,15 +93,17 @@ def test_selection_kept_after_refresh_and_persisted(win: MainWindow, two, qtbot,
     a, _b = two
     _click(win, a)
     win._refresh_shortcuts()
-    assert win.shortcuts.selected_path() == str(a) and win._path_filter == a
+    assert win.shortcuts.selected_path() == str(a) and win._source == ("shortcut", str(a))
     win.close()
     state = (tmp_path / "ui.json").read_text()
     assert str(a) in state
     again = MainWindow(Settings(bookmarks=[str(a)]), state_path=tmp_path / "ui.json")
     qtbot.addWidget(again)
-    assert again.shortcuts.selected_path() == str(a) and again._path_filter == a
+    # the selection is saved but the app always opens on Drop Files or Folders
+    assert again.shortcuts.selected_source() == ("drops", None) and again.central.currentWidget() is again.empty_state
+    again.shortcuts.select_path(str(a))
     again.remove_shortcuts([str(a)])
-    assert again.shortcuts.selected_path() is None and again._path_filter is None
+    assert again.shortcuts.selected_source() == ("drops", None) and again._source == ("drops", None)
 
 
 def test_double_click_no_longer_verifies(win: MainWindow, two) -> None:

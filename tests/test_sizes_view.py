@@ -15,7 +15,7 @@ from cleanname.core.config import Settings
 from cleanname.core.library_index import LibraryIndex, SizeNode
 from cleanname.core.sunburst_layout import OTHER_NAME
 from cleanname.ui import style
-from cleanname.ui.main_window import VIEWS, MainWindow
+from cleanname.ui.main_window import SIZES_DISABLED_TIP, VIEWS, MainWindow
 from cleanname.ui.sizes_view import SizesView, indexed_text
 from cleanname.ui.sunburst import SunburstChart, arc_color, hue_for
 from helpers import wait_worker
@@ -372,6 +372,7 @@ def win(qtbot, tmp_path: Path, lib) -> MainWindow:
     window._index_worker.index_store = index  # the index worker was built with the default one
     window.sizes.chart.animated = False
     window.add_shortcuts([a, b])
+    window.shortcuts.select_path(None)  # All shortcuts: the app opens on Drop, where Sizes is disabled
     return window
 
 
@@ -393,6 +394,10 @@ def test_sizes_view_is_persisted(qtbot, win: MainWindow, tmp_path: Path) -> None
     win.close()
     again = MainWindow(Settings(), state_path=tmp_path / "ui.json")
     qtbot.addWidget(again)
+    assert again._view == "files" and again._preferred_view == "sizes"  # the app always opens on Drop
+    assert not again.segmented.buttons[2].isEnabled()
+    again.add_shortcuts([tmp_path])
+    again.shortcuts.select_path(None)
     assert again._view == "sizes" and again.segmented.current() == 2 and again.central.currentWidget() is again.sizes
     again.close()
 
@@ -403,7 +408,12 @@ def test_no_dropzone_in_sizes_even_with_an_empty_list(win: MainWindow) -> None:
     win._on_model_changed()
     assert win.central.currentWidget() is win.sizes
     win.set_view("files")
+    assert win.central.currentWidget() is win.notice  # All shortcuts, none loaded yet
+    win.shortcuts.select_source(("drops", None))
     assert win.central.currentWidget() is win.empty_state
+    assert not win.segmented.buttons[2].isEnabled() and win.segmented.buttons[2].toolTip() == SIZES_DISABLED_TIP
+    win.set_view("sizes")  # refused on Drop
+    assert win._view == "files"
 
 
 def test_list_actions_are_disabled_without_exception(win: MainWindow) -> None:
@@ -431,13 +441,21 @@ def test_filters_are_disabled_in_sizes(win: MainWindow) -> None:
     assert win.act_find.isEnabled() and win._filter_menu.isEnabled()
 
 
+def _settle(win: MainWindow, qtbot) -> None:
+    """Let the verification started by a first selection end, and close its sheet."""
+    qtbot.waitUntil(lambda: not win.is_busy, timeout=30000)
+    if win._scan_dialog is not None:
+        win._scan_dialog.accept()
+
+
 def test_sidebar_selection_recentres_the_chart(qtbot, win: MainWindow, lib) -> None:
     _index, a, b = lib
     win.set_view("sizes")
     qtbot.waitUntil(lambda: win.sizes.state == "content", timeout=10000)
     assert win.sizes.chart.current.name == "All"
-    win.shortcuts.select_path(str(b))
+    win.shortcuts.select_path(str(b))  # also loads that shortcut (scan sheet)
     qtbot.waitUntil(lambda: win.sizes.chart.current.name == "series", timeout=10000)
+    _settle(win, qtbot)
     assert win.sizes.target == str(b)
     win.shortcuts.select_path(None)
     qtbot.waitUntil(lambda: win.sizes.chart.current.name == "All", timeout=10000)
@@ -469,6 +487,7 @@ def test_context_actions_reuse_the_window_actions(qtbot, win: MainWindow, lib, m
     win.clean_directory = lambda paths=None: cleaned.append(paths)  # type: ignore[method-assign]
     win.set_view("sizes")
     win.shortcuts.select_path(str(a))
+    _settle(win, qtbot)
     qtbot.waitUntil(lambda: win.sizes.state == "content" and win.sizes.chart.current.name == "films", timeout=10000)
     win.sizes.reveal_requested.emit(str(a))
     win.sizes.clean_requested.emit(str(a))

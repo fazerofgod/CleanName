@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPainter, QPen
-from PySide6.QtWidgets import QGridLayout, QLabel, QMenu, QWidget
+from PySide6.QtWidgets import QGridLayout, QMenu, QWidget
 
 from cleanname.ui import style
 from cleanname.ui.widgets import ApplyButton, ControlButton, SearchField, SegmentedControl, StyledComboBox
@@ -13,20 +13,17 @@ HEADER_V_MARGIN = 12
 SEARCH_WIDTH = 220
 
 
-def changes_text(count: int, scoped: bool = False) -> str:
-    """Caption under the Apply button (``scoped``: a shortcut filters the lists, Apply stays global)."""
+def apply_text(count: int) -> str:
+    """Label of the Apply button: ``Apply N changes`` (``Apply 1 change``), ``Nothing to apply`` at 0."""
     if count <= 0:
         return "Nothing to apply"
-    text = f"{count} change" if count == 1 else f"{count} changes"
-    return f"{text} (all shortcuts)" if scoped else text
+    return f"Apply {count} change" if count == 1 else f"Apply {count} changes"
 
 
 class HeaderBar(QWidget):
     """One row, 20 px side margins and 12 px top and bottom.
 
-    Left to right: Files | Folders, type filter, status filter, stretch, search, Apply (caption
-    below it) and the ☰ menu button. All controls are 32 px high and share the vertical centre of
-    the Apply button (they sit in the same grid row; only the caption has a row of its own).
+    Left to right: Files | Folders, type filter, status filter, stretch, search, Apply, the broom (Clean Directory), the circular arrows (Verify All) and the ☰ menu button. All controls are 32 px high and share the same vertical centre.
     """
 
     def __init__(self, labels: list[str], type_filters: list[tuple[str, str]],
@@ -49,25 +46,22 @@ class HeaderBar(QWidget):
         self.search = SearchField()
         self.search.setPlaceholderText("Search")
         self.search.setFixedWidth(SEARCH_WIDTH)
-        self.apply_button = ApplyButton("Apply")
+        self.apply_button = ApplyButton(apply_text(0))
         self.apply_button.setToolTip("Rename everything now (⌘↩)")
         self.apply_button.setDefault(True)
-        self.apply_caption = QLabel(changes_text(0))
-        self.apply_caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.clean_button = ControlButton(glyph="broom")
+        self.clean_button.setToolTip("Clean Directory… (⇧⌘K)")
+        self.verify_button = ControlButton(glyph="refresh")
+        self.verify_button.setToolTip("Verify All Shortcuts (⌘R)")
         self.menu_button = ControlButton(glyph="menu")
         self.menu_button.setToolTip("Menu")
         self._menu: QMenu | None = None
         row = [self.segmented, self.type_combo, self.status_combo, None, self.search,
-               self.apply_button, self.menu_button]
+               self.apply_button, self.clean_button, self.verify_button, self.menu_button]
         for column, widget in enumerate(row):
             if widget is not None:
                 grid.addWidget(widget, 0, column, Qt.AlignmentFlag.AlignVCenter)
         grid.setColumnStretch(3, 1)
-        grid.addWidget(self.apply_caption, 1, 5)
-        style.ThemeHook(self, self._recolor)
-
-    def _recolor(self, t: style.Theme) -> None:
-        self.apply_caption.setStyleSheet(f"color: {style.css(t.dim)}; font-size: 11px;")
 
     def set_menu(self, menu: QMenu) -> None:
         """Attach the ☰ menu (built by the window)."""
@@ -78,8 +72,9 @@ class HeaderBar(QWidget):
     def menu(self) -> QMenu | None:
         return self._menu
 
-    def set_pending(self, count: int, scoped: bool = False) -> None:
-        self.apply_caption.setText(changes_text(count, scoped))
+    def set_pending(self, count: int) -> None:
+        self.apply_button.setText(apply_text(count))
+        self.apply_button.updateGeometry()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         t = style.current_theme()

@@ -178,7 +178,11 @@ class _SegmentButton(QPushButton):
     def paintEvent(self, _event) -> None:  # noqa: N802
         t = style.current_theme()
         p = QPainter(self)
-        p.setPen(t.text if self.isChecked() or self.underMouse() else t.dim)
+        ink = t.text if (self.isChecked() or self.underMouse()) and self.isEnabled() else t.dim
+        if not self.isEnabled():  # greyed out: fainter than the other inactive segments
+            ink = QColor(ink)
+            ink.setAlpha(110)
+        p.setPen(ink)
         p.drawText(self.rect().adjusted(0, 0, 0, -2), int(Qt.AlignmentFlag.AlignCenter), self.text())
         p.end()
 
@@ -398,6 +402,49 @@ class _DropOverlay(QWidget):
         fill.setAlpha(28)
         painter.setBrush(fill)
         painter.drawRoundedRect(QRectF(self.rect()).adjusted(4, 4, -4, -4), 12, 12)
+
+
+class NoticePane(QWidget):
+    """Centred message (title and subtitle) for a source with nothing to list."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        box = QVBoxLayout(self)
+        box.setSpacing(6)
+        box.addStretch(1)
+        self.title_label = QLabel()
+        font = self.title_label.font()
+        font.setPointSize(font.pointSize() + 4)
+        font.setWeight(QFont.Weight.DemiBold)
+        self.title_label.setFont(font)
+        self.subtitle_label = QLabel()
+        for widget in (self.title_label, self.subtitle_label):
+            widget.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            widget.setWordWrap(True)
+            box.addWidget(widget)
+        box.addStretch(2)
+        style.ThemeHook(self, lambda t: self.subtitle_label.setStyleSheet(f"color: {style.css(t.dim)};"))
+
+    def set_text(self, title: str, subtitle: str = "") -> None:
+        self.title_label.setText(title)
+        self.subtitle_label.setText(subtitle)
+
+
+class LoadBar(QWidget):
+    """Slim strip above the list: some shortcuts are not loaded yet, with a button to load them."""
+
+    def __init__(self, text: str = "", button: str = "Load all shortcuts", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setVisible(False)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(style.PAGE_MARGIN, 10, style.PAGE_MARGIN, 0)
+        row.setSpacing(10)
+        self.label = QLabel(text)
+        self.button = ControlButton(button)
+        row.addWidget(self.label, 1)
+        row.addWidget(self.button)
+        style.ThemeHook(self, lambda t: (style.apply_window_background(self, t),
+                                         self.label.setStyleSheet(f"color: {style.css(t.dim)};")))
 
 
 class CentralArea(QStackedWidget):

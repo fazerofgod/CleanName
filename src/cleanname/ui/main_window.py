@@ -11,6 +11,7 @@ import logging
 import os
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -78,7 +79,7 @@ from cleanname.ui.new_items_dialog import NewItemsDialog
 from cleanname.ui.startup_banner import StartupBanner, banner_text
 from cleanname.ui.preferences_dialog import PreferencesDialog
 from cleanname.ui.quarantine_dialog import EmptyQuarantineDialog
-from cleanname.ui.shortcuts_panel import ShortcutsPanel
+from cleanname.ui.shortcuts_panel import SOURCE_ALL, SOURCE_DROPS, SOURCE_SHORTCUT, ShortcutsPanel, Source
 from cleanname.ui.table_model import (
     COL_CONFIDENCE,
     COL_CONTENT,
@@ -96,11 +97,12 @@ from cleanname.ui.table_model import (
     FolderTableModel,
     ItemFilterProxy,
     ResetCoalescer,
+    origin_matches,
     target_path_of,
 )
 from cleanname.ui.ui_state import load_ui_state, save_ui_state, ui_state_path
 from cleanname.ui.sizes_view import SizesView
-from cleanname.ui.widgets import CentralArea, DropZone, FooterBar, ItemTreeView
+from cleanname.ui.widgets import CentralArea, DropZone, FooterBar, ItemTreeView, LoadBar, NoticePane
 from cleanname.ui import style
 from cleanname.ui.workers import PHASE_ANALYZE, AnalysisWorker, EditResult, IndexWorker, ScanActivity, WorkerThread
 
@@ -115,6 +117,7 @@ _LIST_VIEWS = (VIEW_FILES, VIEW_FOLDERS)  # the views that are item lists (the o
 _DEFAULT_WIDTHS = {COL_CONTENT: 150, COL_STATUS: 120, COL_CONFIDENCE: 90, COL_WARNINGS: 80}
 _STRETCHED = (COL_ORIGINAL, COL_TRANSFORMED)
 _SIDEBAR_WIDTH = 240
+SIZES_DISABLED_TIP = "Select a shortcut to see sizes"
 _OPTIONAL_COLUMNS = [COL_CONTENT, COL_STATUS, COL_CONFIDENCE, COL_WARNINGS]
 
 
@@ -170,12 +173,17 @@ class MainWindow(QMainWindow):
         self._startup_check = False  # the launch check (index walk) is running
         self._findings: StartupFindings | None = None  # what the banner announces
         self._review_pending = False  # Review & Rename was clicked: report once the analysis ends
-        self._path_filter: Path | None = None  # the selected shortcut filters Files and Folders
+        self._source: Source = (SOURCE_DROPS, None)  # what the lists show (the app opens on the drops)
+        self._loading: set[str] = set()  # shortcuts being verified
+        self._silent_verify = False  # the running verification was started by a selection
+        self._goto_all_after_verify = False
+        self._current_origins: dict[Path, str] | None = None
         self._queued_verify: list[str] = []  # new shortcuts to scan once the running task ends
         self._expanded: set[str] = set()
         self._auto_seen: set[str] = set()
         self._restoring = False
-        self._view = self._initial_view()
+        self._preferred_view = self._initial_view()  # the user's choice (kept in ui_state)
+        self._view = VIEW_FILES if self._preferred_view == VIEW_SIZES else self._preferred_view  # opens on Drop
         self._col_widths: dict[str, int] = {
             k: int(v) for k, v in (self._state.get("columns") or {}).items()
             if isinstance(v, int | float)}
@@ -223,10 +231,7 @@ class MainWindow(QMainWindow):
         self._wire()
         self._restore_state()
         self._sync_view_widgets()
-        self._refresh_shortcuts()
-        saved = self._state.get("selected_shortcut")
-        if isinstance(saved, str) and saved in self.session.bookmarks:
-            self.shortcuts.select_path(saved)
+        self._refresh_shortcuts()  # selects Drop Files or Folders: the saved selection is kept but not restored
         self._after_reset()
         self._on_model_changed()
 
@@ -260,6 +265,8 @@ class MainWindow(QMainWindow):
         self.central.addWidget(self.views)
         self.sizes = SizesView(lambda: self.session.library_index, lambda: self.session.bookmarks)
         self.central.addWidget(self.sizes)  # index 2: shown for the Sizes view, even with an empty list
+        self.notice = NoticePane()
+        self.central.addWidget(self.notice)  # index 3: a source with nothing to list
 
         self.shortcuts = ShortcutsPanel()
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -274,6 +281,10 @@ class MainWindow(QMainWindow):
         center_box.setContentsMargins(0, 0, 0, 0)
         center_box.setSpacing(0)
         center_box.addWidget(self.banner)  # above the list/DropZone, which keeps all the room
+        self.load_bar = LoadBar()
+        self.load_bar.button.clicked.connect(self.load_all_shortcuts)
+        self.load_all_button = self.load_bar.button
+        center_box.addWidget(self.load_bar)
         center_box.addWidget(self.central, 1)
         self.splitter.addWidget(center)
         self.splitter.setCollapsible(0, True)
@@ -319,7 +330,7 @@ class MainWindow(QMainWindow):
             self.view_group.addAction(action)
             self.view_actions[view] = action
 
-        self.act_clean = self._action("Clean Directory…", self.clean_directory, "Ctrl+Shift+K")
+        self.act_clean = self._action("Clean Directory…", self.clean_current_source, "Ctrl+Shift+K")
         self.act_empty_quarantine = self._action("Empty Quarantine…", self.empty_quarantine_dialog)
         self.act_undo = self._action("Undo Last Apply", self.undo_last, "Ctrl+Z")
         self.act_edit = self._action("Edit Name", self.edit_name, "F2")
@@ -353,6 +364,10 @@ class MainWindow(QMainWindow):
         self.apply_button = self.header.apply_button
         self.type_combo = self.header.type_combo
         self.status_combo = self.header.status_combo
+        self.clean_button = self.header.clean_button
+        self.verify_button = self.header.verify_button
+        self.clean_button.clicked.connect(self.act_clean.trigger)
+        self.verify_button.clicked.connect(self.act_verify.trigger)
         self.header.set_menu(self._build_header_menu())
         body = QWidget()
         box = QVBoxLayout(body)
@@ -584,7 +599,7 @@ class MainWindow(QMainWindow):
         self.shortcuts.remove_requested.connect(self.remove_shortcuts)
         self.shortcuts.verify_requested.connect(lambda paths: self.verify(paths or None))
         self.shortcuts.folders_dropped.connect(self.add_and_scan_shortcuts)
-        self.shortcuts.shortcut_selected.connect(self._on_shortcut_selected)
+        self.shortcuts.shortcut_selected.connect(self._on_source_selected)
         self.shortcuts.reveal_requested.connect(self.reveal_shortcut)
         self.shortcuts.clean_requested.connect(lambda path: self.clean_directory([Path(path)]))
         self.shortcuts.list.itemSelectionChanged.connect(self._update_actions)
@@ -611,10 +626,11 @@ class MainWindow(QMainWindow):
             "geometry": bytes(self.saveGeometry().toBase64()).decode("ascii"),
             "columns": dict(self._col_widths),
             "details_visible": self.dock.isVisibleTo(self),
-            "view": self._view,
             "columns_visible": list(self._visible_columns),
             "splitter": [int(s) for s in self.splitter.sizes()],
             "shortcuts_visible": self.shortcuts.isVisibleTo(self),
+            "view": self._preferred_view,
+            "selected_source": list(self._source),
             "selected_shortcut": self.shortcuts.selected_path(),
         })
         save_ui_state(self._state, self._state_path)
@@ -773,8 +789,8 @@ class MainWindow(QMainWindow):
         busy = self._busy
         view = self.active_view if hasattr(self, "tree") else None
         selected = bool(view.selectionModel().selectedRows()) if view is not None else False
-        pending = self.session.pending_count
-        self.header.set_pending(pending, self._path_filter is not None)
+        pending = self._pending_for_source()
+        self.header.set_pending(pending)
         can_apply = not busy and pending > 0
         self.apply_button.setEnabled(can_apply)
         self.act_apply.setEnabled(can_apply)
@@ -782,6 +798,10 @@ class MainWindow(QMainWindow):
                        self.act_clean, self.act_empty_quarantine):
             action.setEnabled(not busy)
         self.act_verify.setEnabled(not busy and bool(self.session.bookmarks))
+        self.verify_button.setEnabled(self.act_verify.isEnabled())
+        self.clean_button.setEnabled(not busy and (self._source[0] != SOURCE_DROPS or bool(self._dropped_dirs())))
+        self.clean_button.setToolTip(self._clean_tooltip())
+        self.load_bar.button.setEnabled(not busy)
         self.act_reanalyze.setEnabled(not busy and bool(self.session.items))
         for action in (self.act_edit, self.act_reset, self.act_reanalyze_selected):
             action.setEnabled(not busy and selected)
@@ -798,22 +818,90 @@ class MainWindow(QMainWindow):
 
     def _on_model_changed(self) -> None:
         self._sync_central()
-        c = self.model.counts()
+        c = self.model.counts(self._source)
         self.setWindowTitle(f"CleanName — {_plural(c['total'], 'item')}")
         text = (f"{c['total']} items · {c['ready']} ready · {c['review']} need review "
                 f"· {c['error']} errors · {c['unchanged']} unchanged · {c['excluded']} excluded")
-        if self._path_filter is not None:
-            text = f"Showing {self._path_filter.name or self._path_filter} · {text}"
+        kind, path = self._source
+        if kind == SOURCE_SHORTCUT and path:
+            text = f"Showing {Path(path).name or path} · {text}"
         self.counts_label.setText(text)
         self._update_actions()
         self._refresh_details()
 
+    # -- source on screen --------------------------------------------------------------------
+    def _item_filter(self):
+        """Predicate selecting the items of the source on screen (also used to restrict Apply)."""
+        kind, path = self._source
+        return lambda item: origin_matches(kind, path, item.origin)
+
+    def _pending_for_source(self) -> int:
+        """Operations ready to run in the source on screen."""
+        by_origin = self.session.pending_by_origin
+        kind, path = self._source
+        if kind == SOURCE_DROPS:
+            return by_origin.get(None, 0)
+        if kind == SOURCE_SHORTCUT:
+            return by_origin.get(path, 0)
+        return sum(n for origin, n in by_origin.items() if origin is not None)
+
+    def _dropped_dirs(self) -> list[Path]:
+        return [p for p in self.session.input_paths if p.is_dir()]
+
+    def _source_roots(self) -> list[Path] | None:
+        """Folders of the source on screen (None for All: every root)."""
+        kind, path = self._source
+        if kind == SOURCE_SHORTCUT and path:
+            return [Path(path)]
+        if kind == SOURCE_DROPS:
+            return self._dropped_dirs()
+        return None
+
+    def _clean_tooltip(self) -> str:
+        kind, path = self._source
+        what = {SOURCE_SHORTCUT: Path(path).name if path else "", SOURCE_ALL: "all shortcuts",
+                SOURCE_DROPS: "dropped folders"}[kind]
+        return f"Clean Directory… ({what}) (⇧⌘K)"
+
     def _sync_central(self) -> None:
-        """DropZone (empty list), the lists, or the Sizes view (never replaced by the DropZone)."""
+        """DropZone (nothing dropped), the lists, a notice (empty source) or the Sizes view."""
+        kind, path = self._source
+        counts = Counter(i.origin for i in self.session.items)
+        loaded = self.session.loaded_origins
+        unloaded = [b for b in self.session.bookmarks if b not in loaded and Path(b).is_dir()]
+        self.load_bar.setVisible(kind == SOURCE_ALL and bool(unloaded) and self._view != VIEW_SIZES)
+        n = len(unloaded)
+        self.load_bar.label.setText(f"{n} shortcut{'s' if n != 1 else ''} not loaded yet")
         if self._view == VIEW_SIZES:
             self.central.setCurrentWidget(self.sizes)
+            return
+        if kind == SOURCE_DROPS:
+            self.central.setCurrentWidget(self.views if counts.get(None) else self.empty_state)
+        elif kind == SOURCE_ALL:
+            if any(origin is not None for origin in counts):
+                self.central.setCurrentWidget(self.views)
+            elif not self.session.bookmarks:
+                self._show_notice("No shortcuts yet", "Add a folder with + in the sidebar.")
+            else:
+                self._show_notice("No shortcut loaded yet", "Select a shortcut, or load them all.")
+        elif counts.get(path):
+            self.central.setCurrentWidget(self.views)
         else:
-            self.central.setCurrentIndex(1 if self.session.items else 0)
+            self._show_notice(*self._empty_shortcut_text(path or ""))
+
+    def _show_notice(self, title: str, subtitle: str = "") -> None:
+        self.notice.set_text(title, subtitle)
+        self.central.setCurrentWidget(self.notice)
+
+    def _empty_shortcut_text(self, path: str) -> tuple[str, str]:
+        record = self.shortcut_state.get(path)
+        if not Path(path).is_dir() or (record is not None and record.missing):
+            return "Volume not available", path
+        if path in self.session.loaded_origins:
+            return "This folder has no media", path
+        if path in self._loading or path in self._queued_verify:
+            return "Loading…", path
+        return "Not loaded yet", "Verify it with ⌘R or the context menu."
 
     def _on_files_edited(self) -> None:
         self._reset_folders(coalesce=True)
@@ -906,6 +994,12 @@ class MainWindow(QMainWindow):
         index = VIEWS.index(self._view)
         self.view_actions[self._view].setChecked(True)
         self.segmented.set_current(index)
+        sizes_ok = self._source[0] != SOURCE_DROPS  # Sizes needs a shortcut (or All)
+        sizes_button = self.segmented.buttons[VIEWS.index(VIEW_SIZES)]
+        sizes_button.setEnabled(sizes_ok)
+        sizes_button.setToolTip(f"{_VIEW_LABELS[VIEW_SIZES]} ({self.view_actions[VIEW_SIZES].shortcut().toString()})"
+                                if sizes_ok else SIZES_DISABLED_TIP)
+        self.view_actions[VIEW_SIZES].setEnabled(sizes_ok)
         if self._view in _LIST_VIEWS:
             self.views.setCurrentIndex(index)
         sizes = self._view == VIEW_SIZES
@@ -917,10 +1011,11 @@ class MainWindow(QMainWindow):
         self.sizes.set_active(sizes)
 
     def set_view(self, view: str) -> None:
-        """Switch between the files tree, the folders list and the sizes chart."""
-        if view not in VIEWS:
+        """Switch between the files tree, the folders list and the sizes chart (not Sizes on Drop)."""
+        if view not in VIEWS or (view == VIEW_SIZES and self._source[0] == SOURCE_DROPS):
+            self.view_actions[self._view].setChecked(True)
             return
-        self._view = view
+        self._view = self._preferred_view = view
         self._state["view"] = view
         if view == VIEW_FOLDERS and self._folders_dirty:
             self._reset_folders()
@@ -955,14 +1050,45 @@ class MainWindow(QMainWindow):
         self.act_shortcuts.setChecked(visible)
         self.act_toggle_sidebar.setText("Hide Shortcuts" if visible else "Show Shortcuts")
 
-    def _on_shortcut_selected(self, path: object) -> None:
-        """A click on a shortcut (None: All) filters Files and Folders on its folder."""
-        self._path_filter = Path(str(path)) if path else None
-        self.proxy.set_path_filter(self._path_filter)
-        self.folder_proxy.set_path_filter(self._path_filter)
-        self._state["selected_shortcut"] = str(path) if path else None
-        self.sizes.set_target(str(path) if path else None)
+    def _on_source_selected(self, source: object) -> None:
+        """A click in the sidebar: Drop Files or Folders, All shortcuts or one shortcut.
+
+        The lists are filtered on that source; a shortcut not loaded yet is verified at once.
+        """
+        kind, path = source  # type: ignore[misc]
+        self._source = (kind, path)
+        self.proxy.set_source_filter(kind, path)
+        self.folder_proxy.set_source_filter(kind, path)
+        self._state["selected_source"] = [kind, path]
+        self._state["selected_shortcut"] = path if kind == SOURCE_SHORTCUT else None
+        self.sizes.set_target(path if kind == SOURCE_SHORTCUT else None)
+        self._view = self._preferred_view if kind != SOURCE_DROPS or self._preferred_view != VIEW_SIZES else VIEW_FILES
+        if self._view == VIEW_FOLDERS and self._folders_dirty:
+            self._reset_folders()
+        self._sync_view_widgets()
+        if kind == SOURCE_SHORTCUT and path:
+            self._autoload(path)
         self._on_model_changed()
+
+    def _autoload(self, path: str) -> None:
+        """Verify a shortcut the first time it is selected (queued while a task runs)."""
+        if (path in self.session.loaded_origins or path in self._loading or path in self._queued_verify
+                or path not in self.session.bookmarks or not Path(path).is_dir()):
+            return
+        if self._busy:
+            self._queued_verify.append(path)
+        else:
+            self.verify([path], auto=True)
+
+    def load_all_shortcuts(self) -> None:
+        """Verify the shortcuts whose content is not in the session yet (the All view never does it alone)."""
+        todo = [b for b in self.session.bookmarks if b not in self.session.loaded_origins and Path(b).is_dir()]
+        if todo:
+            self.verify(todo)
+
+    def clean_current_source(self) -> CleanupDialog | None:
+        """Clean Directory for the source on screen: a shortcut, every root (All) or the dropped folders."""
+        return self.clean_directory(self._source_roots() or None)
 
     def add_shortcut_dialog(self) -> None:
         name = QFileDialog.getExistingDirectory(self, "Add Shortcut", self._last_dir())
@@ -986,11 +1112,11 @@ class MainWindow(QMainWindow):
         """Add folders, select the first one, scan the new ones (queued while busy) and index them."""
         new = self.add_shortcuts(folders)
         first = next((str(Path(f).expanduser().absolute()) for f in folders if Path(f).is_dir()), None)
+        self._queued_verify.extend(p for p in new if p not in self._queued_verify)
         if first is not None:
-            self.shortcuts.select_path(first)
+            self.shortcuts.select_path(first)  # a new shortcut is already queued: no second verification
         if not new:
             return
-        self._queued_verify.extend(p for p in new if p not in self._queued_verify)
         self._run_queued_verify()
         self.reindex_shortcuts(new)
 
@@ -1007,18 +1133,31 @@ class MainWindow(QMainWindow):
 
     def remove_shortcuts(self, paths: list[str]) -> None:
         for path in paths:
+            key = str(Path(path).expanduser().absolute())
             self.session.remove_bookmark(path)
-            self.shortcut_state.remove(str(Path(path).expanduser().absolute()))
+            if not self._busy:  # its items leave the list with it
+                self.session.remove_origin(key)
+            self.shortcut_state.remove(key)
         self._save_shortcut_state()
+        if not self._busy:
+            self.model.reset()
+            self._reset_folders()
         self._refresh_shortcuts()
+        self._on_model_changed()
 
-    def verify(self, bookmarks: list[str] | None = None, *, background: bool = False) -> None:
-        """Scan every shortcut (or only ``bookmarks``) and list what must be renamed.
+    def verify(self, bookmarks: list[str] | None = None, *, background: bool = False,
+               auto: bool = False) -> None:
+        """Scan every shortcut (or only ``bookmarks``) and list its content, what must be renamed first.
 
         ``background``: no scan sheet, progress in the footer only (startup verification).
+        ``auto``: started by the selection of a shortcut: the sheet closes by itself when all is well.
         """
         if self._busy or not self.session.bookmarks:
             return
+        self._loading = set(self.session.bookmarks if bookmarks is None else bookmarks)
+        self._silent_verify = auto
+        # Verify All from the drops would show nothing new: go to All shortcuts when it is done
+        self._goto_all_after_verify = not (auto or background) and self._source[0] == SOURCE_DROPS
         self._pending_message = ""
         self._verify_result = None
         if background:
@@ -1087,7 +1226,8 @@ class MainWindow(QMainWindow):
         self._findings = None
         self.banner.dismiss()
         self._review_pending = True
-        self.add_paths(found.paths)
+        origins = {p: s for p in found.paths for s in found.shortcuts if p.is_relative_to(Path(s))}
+        self.add_paths(found.paths, origins=origins)
 
     @Slot(object)
     def _on_verify_finished(self, result: VerifyResult) -> None:
@@ -1119,17 +1259,26 @@ class MainWindow(QMainWindow):
             self._remember_dir(Path(name))
             self.add_paths([Path(name)])
 
-    def add_paths(self, paths: list[Path], *, allow_exceed: bool = False) -> None:
-        """Scan then analyse ``paths`` in the background (ignored while busy)."""
+    def add_paths(self, paths: list[Path], *, allow_exceed: bool = False,
+                  origins: dict[Path, str] | None = None) -> None:
+        """Scan then analyse ``paths`` in the background (ignored while busy).
+
+        They are drops (listed under Drop Files or Folders) unless ``origins`` says which shortcut
+        a path was found in; ``origins`` is None for a drop, which also selects that source.
+        """
         if self._busy or not paths:
             return
+        if origins is None:
+            self.shortcuts.select_source((SOURCE_DROPS, None))
+        self._silent_verify = False
         self._current_paths = list(paths)
+        self._current_origins = origins
         self._allow_exceed = allow_exceed
         self._pending_message = ""
         self._scan_result = None
         self._verify_result = None
         self._begin_task("Scanning", dialog_title="Scanning")
-        self.worker.add_paths(self._current_paths, allow_exceed)
+        self.worker.add_paths(self._current_paths, allow_exceed, origins)
 
     def reanalyze(self) -> None:
         if self._busy or not self.session.items:
@@ -1216,6 +1365,10 @@ class MainWindow(QMainWindow):
             details = [f"Warning: {w}" for w in (result.warnings if result is not None else [])]
         if cancelled:
             summary = "Cancelled · " + summary
+        elif self._silent_verify and not details:  # a shortcut loaded by a click: nothing to read
+            self._close_scan_dialog()
+            self.statusBar().showMessage(summary)
+            return
         dialog.finish(summary, details)
 
     def _ask(self, title: str, text: str) -> bool:
@@ -1250,13 +1403,16 @@ class MainWindow(QMainWindow):
 
     # -- apply / undo ------------------------------------------------------------------------
     def apply(self) -> None:
-        """Rename everything that is pending, without any preview."""
-        if self._busy or self.session.pending_count == 0:
+        """Rename everything that is pending in the source on screen, without any preview."""
+        if self._busy or self._pending_for_source() == 0:
             return
         self._executing = True
         self._auto_cleanup = None
         self._begin_task("Renaming")
-        self.worker.apply(self.history)
+        roots = self._source_roots()
+        if roots is None:  # All: the shortcuts
+            roots = [Path(b) for b in self.session.bookmarks]
+        self.worker.apply(self.history, self._item_filter(), roots)
 
     def undo_last(self) -> None:
         """Undo the last Apply after a confirmation."""
@@ -1313,6 +1469,12 @@ class MainWindow(QMainWindow):
         moves = self.session.take_bookmark_moves()
         if moves:
             changed = self.shortcut_state.remap(moves) or changed
+            for old, new in moves:  # the selected shortcut follows its folder
+                if self._source == (SOURCE_SHORTCUT, old):
+                    self._source = (SOURCE_SHORTCUT, new)
+                    self.proxy.set_source_filter(SOURCE_SHORTCUT, new)
+                    self.folder_proxy.set_source_filter(SOURCE_SHORTCUT, new)
+                self.shortcuts.follow_move(old, new)
         if changed:
             self._save_shortcut_state()
 
@@ -1350,6 +1512,8 @@ class MainWindow(QMainWindow):
     @Slot(bool)
     def _on_finished(self, cancelled: bool) -> None:
         self._executing = False
+        self._loading.clear()
+        goto_all, self._goto_all_after_verify = self._goto_all_after_verify, False
         self._set_busy(False)
         QTimer.singleShot(0, self._run_queued_verify)
         self.model.set_pending(False)
@@ -1359,9 +1523,11 @@ class MainWindow(QMainWindow):
         if self._history_dialog is not None:
             self._history_dialog.refresh()
         self._refresh_shortcuts()
+        if goto_all and not cancelled and self._source[0] == SOURCE_DROPS:
+            self.shortcuts.select_path(None)
         if self._rescan_paths is not None:
             paths, self._rescan_paths = self._rescan_paths, None
-            self.add_paths(paths, allow_exceed=True)
+            self.add_paths(paths, allow_exceed=True, origins=self._current_origins)
             return
         self._finish_scan_dialog(cancelled)
         review, self._review_pending = self._review_pending, False
@@ -1377,6 +1543,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_failed(self, message: str) -> None:
+        self._loading.clear()
         self._close_scan_dialog()
         self._show_error(f"{message}")
 

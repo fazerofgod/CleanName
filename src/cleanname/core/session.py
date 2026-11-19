@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -87,6 +87,7 @@ class FolderRow:
     target: Path | None = None
     item: MediaItem | None = None
     virtual: bool = False
+    origin: str | None = None  # source of the folder (None: dropped or added)
 
 
 def _relative(path: Path, base: Path) -> str:
@@ -125,6 +126,10 @@ class Session:
         #: whenever the disk or the item list may have changed
         self._siblings: dict[tuple[Path, Path | None], list[str]] = {}
         self.bookmark_moves: list[tuple[str, str]] = []  # (old, new) of renamed/moved bookmarks, until taken
+        #: shortcuts whose full content was loaded by a verification
+        self.loaded_origins: set[str] = set()
+        #: operations ready to run per origin (None: dropped items), refreshed with the plan
+        self.pending_by_origin: dict[str | None, int] = {}
 
     @property
     def library_index(self) -> LibraryIndex:
@@ -241,6 +246,13 @@ class Session:
         self.input_paths = []
         self.inclusion_overrides.clear()
         self._previous_status.clear()
+        self.loaded_origins.clear()
+        self.pending_by_origin = {}
+
+    def remove_origin(self, origin: str) -> None:
+        """Drop every item that came from the shortcut ``origin`` (disk untouched)."""
+        self.loaded_origins.discard(origin)
+        self.remove([i.id for i in self.items if i.origin == origin])
 
     # -- views -------------------------------------------------------------------------------
     def primary_items(self) -> list[MediaItem]:
@@ -341,8 +353,13 @@ class Session:
                         self._apply_flag(sidecar, value)
 
     # -- plan --------------------------------------------------------------------------------
-    def build_plan(self) -> OperationPlan:
-        plan = build_plan(self.items, self.mode, self.settings)
+    def build_plan(self, item_filter: Callable[[MediaItem], bool] | None = None) -> OperationPlan:
+        """Plan of the items accepted by ``item_filter`` (default: all of them).
+
+        A filtered plan only holds the operations, sidecars and folder operations of those items.
+        """
+        items = self.items if item_filter is None else [i for i in self.items if item_filter(i)]
+        plan = build_plan(items, self.mode, self.settings)
         inputs = self.input_paths
         if self.mode is Mode.PLEX:  # bookmarks are never removed, even when emptied
             inputs = [*self._scope_roots(), *(Path(b) for b in self.settings.bookmarks)]
@@ -384,8 +401,13 @@ class Session:
         self, paths: Iterable[str | Path], *, cancel: threading.Event | None = None,
         progress: Callable[[int], None] | None = None, allow_exceed_limit: bool = False,
         on_path: Callable[[Path, bool], None] | None = None,
+        origins: Mapping[Path, str] | None = None,
     ) -> ScanResult:
-        """Scan dropped files/folders (scope = their parent) and add them; analysis is up to the caller."""
+        """Scan dropped files/folders (scope = their parent) and add them; analysis is up to the caller.
+
+        ``origins`` maps a path to the shortcut it belongs to (new items found in a shortcut);
+        any other path is a drop (origin None).
+        """
         total = ScanResult()
         for raw in paths:
             path = Path(raw).expanduser().absolute()
@@ -395,15 +417,17 @@ class Session:
             if result.limit_exceeded and not allow_exceed_limit:
                 total.limit_exceeded = True  # nothing is added: the caller asks, then retries
                 continue
+            origin = (origins or {}).get(path)
             for item in result.items:
                 item.scope_root = path.parent
+                item.origin = origin
             total.items.extend(result.items)
             total.skipped.extend(result.skipped)
             total.duplicates.extend(result.duplicates)
             total.warnings.extend(result.warnings)
             total.limit_exceeded = total.limit_exceeded or result.limit_exceeded
             if result.items:
-                self.add_items(result.items, [path])
+                self.add_items(result.items, [] if origin else [path])
         return total
 
     def _container_dirs(self) -> set[Path]:
@@ -416,15 +440,17 @@ class Session:
                on_path: Callable[[Path, bool], None] | None = None,
                on_item: Callable[[MediaItem], None] | None = None,
                progress: Callable[[int, int], None] | None = None) -> VerifyResult:
-        """Scan the bookmarks (folder included) and add the media groups where something has to change.
+        """Scan the bookmarks (folder included) and add every media group found, compliant ones too.
 
-        A bookmark folder is itself analysed (scope = its parent) so it can be renamed when it is a
-        release folder; a container (library root, generic folder) is only scanned for its contents.
+        The items get the bookmark as ``origin`` (an item already listed as a drop takes it). The
+        result still counts the groups to rename and the compliant ones. A bookmark folder is itself
+        analysed (scope = its parent) so it can be renamed when it is a release folder; a container
+        (library root, generic folder) is only scanned for its contents.
         """
         out = VerifyResult()
         self.invalidate_caches()
         parser = self._context().parser
-        known = {os.path.realpath(i.source) for i in self.items}
+        known = {os.path.realpath(i.source): i for i in self.items}
         containers = self._container_dirs()
 
         current_files = 0
@@ -458,6 +484,7 @@ class Session:
                 out.warnings.append(f"{folder}: scan truncated at {self.settings.scan.max_items} items")
             out.warnings.extend(result.warnings)
             out.skipped.extend(f"{s.path} ({s.reason})" for s in result.skipped)
+            origin = str(folder)
             for item in result.items:
                 item.scope_root = folder if container else folder.parent
             if not analyze_plex(result.items, self.settings, parser, cancel=cancel,
@@ -469,26 +496,33 @@ class Session:
                     groups.setdefault(item.group_id, []).append(item)
             record = ShortcutRecord(last_verified=now_iso())
             for members in groups.values():
-                if not any(_changes(m) or m.status is ItemStatus.ERROR for m in members):
+                needs_rename = any(_changes(m) or m.status is ItemStatus.ERROR for m in members)
+                if needs_rename:
+                    record.to_rename += 1
+                    record.pending.extend(
+                        _relative(m.source, folder) for m in members
+                        if _changes(m) or m.status is ItemStatus.ERROR)
+                else:
                     out.compliant += 1
                     record.compliant += 1
-                    continue
-                record.to_rename += 1
-                record.pending.extend(
-                    _relative(m.source, folder) for m in members
-                    if _changes(m) or m.status is ItemStatus.ERROR)
                 fresh = False
                 for m in members:
                     real = os.path.realpath(m.source)
-                    if real not in known:
-                        known.add(real)
+                    existing = known.get(real)
+                    if existing is None:
+                        m.origin = origin
+                        known[real] = m
                         out.added.append(m)
                         fresh = True
-                if fresh:
-                    out.to_rename[str(folder)] = out.to_rename.get(str(folder), 0) + 1
+                    elif existing.origin is None:  # dropped earlier: it now belongs to the shortcut
+                        existing.origin = origin
+                        fresh = True
+                if fresh and needs_rename:
+                    out.to_rename[origin] = out.to_rename.get(origin, 0) + 1
+            self.loaded_origins.add(origin)
             record.files_scanned = current_files
             record.pending = sorted(set(record.pending))
-            out.records[str(folder)] = record
+            out.records[origin] = record
         if out.added:
             self.add_items(out.added, [])
             if self.mode is Mode.PLEX:
@@ -635,7 +669,14 @@ class Session:
             self._conflicts[item.id] = (item.status, message)
             item.status = ItemStatus.CONFLICT
             item.errors = [*item.errors, message]
-        self.pending_count = sum(1 for op in plan.operations if op.selected and not op.is_blocked)
+        self.pending_count = 0
+        self.pending_by_origin = {}
+        for op in plan.operations:
+            if op.selected and not op.is_blocked:
+                self.pending_count += 1
+                item = by_id.get(op.item_id or "")
+                origin = item.origin if item is not None else None
+                self.pending_by_origin[origin] = self.pending_by_origin.get(origin, 0) + 1
         self.plan = plan
         log.debug("refresh_plan: %d operations in %.1f ms", len(plan.operations),
                   (time.perf_counter() - started) * 1000)
@@ -644,9 +685,16 @@ class Session:
     def apply(
         self, history: HistoryStore, *, progress: Callable[[int, int, Operation], None] | None = None,
         cancel: threading.Event | None = None,
+        item_filter: Callable[[MediaItem], bool] | None = None,
     ) -> ExecutionReport:
-        """Execute the plan (conflicts are skipped and reported), then update the session."""
+        """Execute the plan (conflicts are skipped and reported), then update the session.
+
+        ``item_filter`` restricts the run to the items it accepts (e.g. one source): the plan is
+        rebuilt from those items only, so nothing of the others (sidecars, folder operations) runs.
+        """
         plan = self.refresh_plan()
+        if item_filter is not None:
+            plan = self.build_plan(item_filter)
         self.invalidate_caches()
         report = execute(plan, self.settings, history=history, progress=progress, cancel=cancel)
         self.apply_report(report)
@@ -720,15 +768,17 @@ class Session:
     def auto_cleanup(
         self, history: HistoryStore, *, cancel: threading.Event | None = None,
         progress: Callable[[int, int, Operation], None] | None = None,
+        roots: Iterable[Path] | None = None,
     ) -> tuple[CleanupReport, ExecutionReport | None] | None:
         """Automatic mode (before Apply): ``enabled AND auto`` categories on the session roots.
 
         None when ``cleanup.mode`` is not ``auto``. One separate ``cleanup`` history batch. Items
         whose file left the disk are then dropped from the session (the caller re-analyses).
+        ``roots`` restricts the cleanup (default: every session root).
         """
         if self.settings.cleanup.mode != "auto":
             return None
-        result = run_auto_cleanup(self.cleanup_roots(), self.settings, history, cancel=cancel,
+        result = run_auto_cleanup(list(roots) if roots is not None else self.cleanup_roots(), self.settings, history, cancel=cancel,
                                   progress=progress)
         if self.prune_missing():
             self.analyze()  # sidecars may have left: the groups are recomputed
@@ -784,6 +834,13 @@ class Session:
             moves = [(old, str(new)) for old, new in zip(self.settings.bookmarks, current, strict=True)
                      if old != str(new)]
             self.bookmark_moves.extend(moves)
+            for old, new in moves:
+                for item in self.items:
+                    if item.origin == old:
+                        item.origin = new
+                if old in self.loaded_origins:
+                    self.loaded_origins.discard(old)
+                    self.loaded_origins.add(new)
             self.set_bookmarks(current)
             for old, new in moves:
                 self._index_call("remap_shortcut", lambda idx, o=old, n=new: idx.remap_shortcut(o, n))
@@ -841,8 +898,14 @@ class Session:
 
     def folder_rows(self) -> list[FolderRow]:
         """Folders that change, then virtual rows for the folders the plan will create."""
-        rows = [FolderRow(i.source, i.target_path, i, False) for i in self.items
+        rows = [FolderRow(i.source, i.target_path, i, False, i.origin) for i in self.items
                 if i.is_dir and _changes(i)]
         plan = self.plan or self.refresh_plan()
-        rows.extend(FolderRow(d, d, None, True) for d in plan.dirs_to_create)
+        by_id = {i.id: i for i in self.items}
+        origin_of: dict[Path, str | None] = {}  # source of the first operation that needs the folder
+        for op in plan.operations:
+            item = by_id.get(op.item_id or "")
+            for d in op.dirs_to_create:
+                origin_of.setdefault(d, item.origin if item is not None else None)
+        rows.extend(FolderRow(d, d, None, True, origin_of.get(d)) for d in plan.dirs_to_create)
         return rows
