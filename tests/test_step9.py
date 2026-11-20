@@ -111,7 +111,8 @@ def test_state_save_reload_atomic(tmp_path: Path) -> None:
     loaded = load_shortcut_state(path)
     assert loaded.records == state.records
     data = json.loads(path.read_text())["shortcuts"]["/a"]
-    assert set(data) == {"last_verified", "to_rename", "compliant", "files_scanned", "missing", "pending"}
+    assert set(data) == {"last_verified", "to_rename", "compliant", "files_scanned", "missing", "pending",
+                       "mount_url", "dev"}
     assert shortcut_state_path() == Path(__import__("os").environ["CLEANNAME_HOME"]) / "shortcuts_state.json"
     path.write_text("{broken")
     assert load_shortcut_state(path).records == {}

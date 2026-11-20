@@ -90,19 +90,21 @@ class _Scanner:
             self.result.limit_exceeded = True
             raise _Stop
         self.seen.add(real)
-        self.result.items.append(MediaItem(source=path, is_dir=is_dir, size=self._size(path, is_dir)))
+        size, mtime = self._stat(path, is_dir)
+        self.result.items.append(MediaItem(source=path, is_dir=is_dir, size=size, mtime=mtime))
         if self.progress is not None:
             self.progress(len(self.result.items))
 
     @staticmethod
-    def _size(path: Path, is_dir: bool) -> int | None:
-        """Size of a file via lstat (read-only); None for folders or unreadable entries."""
+    def _stat(path: Path, is_dir: bool) -> tuple[int | None, int | None]:
+        """(size, mtime in ns) of a file via lstat (read-only); None for folders or unreadable entries."""
         if is_dir:
-            return None
+            return None, None
         try:
-            return os.lstat(path).st_size
+            st = os.lstat(path)
+            return st.st_size, st.st_mtime_ns
         except OSError:
-            return None
+            return None, None
 
     # -- traversal -------------------------------------------------------------------------
     def _lstat(self, path: Path) -> os.stat_result | None:

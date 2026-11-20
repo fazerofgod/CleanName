@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from cleanname.core.analysis import AnalysisContext, is_generic_folder, analyze_items, make_context, refresh_item_proposal
+from cleanname.core import volumes
 from cleanname.core.config import Settings, save_settings
 from cleanname.core.executor import ExecutionReport, execute
 from cleanname.core.cleanup import (
@@ -50,6 +51,10 @@ from cleanname.core.shortcut_state import ShortcutRecord, now_iso
 from cleanname.core.scanner import ScanResult, is_filtered_name, scan
 
 log = logging.getLogger(__name__)
+
+MSG_CHANGED = "Changed on disk since last scan — verify this shortcut"
+MSG_MISSING = "Missing on disk — verify this shortcut"
+MSG_OFFLINE = "Volume offline"
 
 _TOGGLEABLE = (ItemStatus.READY, ItemStatus.REVIEW)
 _SIDECAR_ROLES = (FileRole.SUBTITLE, FileRole.METADATA, FileRole.IMAGE)
@@ -195,6 +200,16 @@ class Session:
         self.user_edits = UserEdits()
         #: items whose disk conflicts are not known yet (their group changed after the last plan)
         self.pending_check: set[str] = set()
+        #: is a shortcut folder reachable? The window plugs the volume monitor's cached answer in; the
+        #: default asks the disk (a stale empty mountpoint of an unmounted NAS counts as unreachable)
+        self.is_origin_available: Callable[[str], bool] = lambda origin: volumes.is_available(origin)
+        #: markers written on rows by an Apply (changed on disk, offline, failed), by source path;
+        #: re-applied after every analysis, dropped when the shortcut is verified again
+        self.apply_alerts: dict[str, tuple[ItemStatus, str]] = {}
+
+    def offline_origins(self, origins: Iterable[str | None]) -> set[str]:
+        """The shortcuts among ``origins`` that are not reachable (one availability call each)."""
+        return {o for o in {o for o in origins if o} if not self.is_origin_available(o)}
 
     @property
     def library_index(self) -> LibraryIndex:
@@ -221,7 +236,11 @@ class Session:
     def save_analysis_cache(self, origins: Iterable[str]) -> None:
         """Write the items of the shortcuts to the cache (a failure never breaks the session)."""
         fingerprint = self.cache_fingerprint()
+        origins = list(origins)
+        offline = self.offline_origins(origins)
         for origin in origins:
+            if origin in offline:  # never overwrite the cache with what an unreachable volume shows
+                continue
             base = Path(origin)
             rows: dict[str, CacheRow] = dict(self._cache_blanks.get(origin, {}))
             for item in self.items:
@@ -245,7 +264,7 @@ class Session:
         fingerprint = self.cache_fingerprint()
         for origin in origins:
             base = Path(origin)
-            if origin in self.loaded_origins or not base.is_dir():
+            if origin in self.loaded_origins:
                 continue
             try:
                 rows = self.analysis_cache.load(origin, fingerprint)
@@ -259,8 +278,8 @@ class Session:
             except (ValueError, KeyError, TypeError) as exc:
                 log.warning("Analysis cache: unusable for %s: %s", origin, exc)
                 continue
-            known = {os.path.realpath(i.source) for i in self.items}
-            items = [i for i in items if os.path.realpath(i.source) not in known]
+            known = {i.source for i in self.items}  # stored paths as they are: no disk call per item
+            items = [i for i in items if i.source not in known]
             for item in items:
                 item.origin = origin
             self._cache_blanks[origin] = {r.relpath: r for r in rows if r.data is None}
@@ -318,9 +337,10 @@ class Session:
                          cancel: threading.Event | None = None) -> bool:
         """Update a loaded shortcut from a diff: additions and modified files are analysed, removals
         leave the list, the touched groups are re-analysed. False when nothing was done."""
-        if origin not in self.loaded_origins or diff.empty:
+        if origin not in self.loaded_origins or diff.empty or not self.is_origin_available(origin):
             return False
         base = Path(origin)
+        self._drop_alerts(base / r for r in (*diff.removed, *diff.changed, *diff.added))
         self.invalidate_caches()
         blanks = self._cache_blanks.setdefault(origin, {})
         for rel in (*diff.removed, *diff.changed):
@@ -923,6 +943,7 @@ class Session:
         analysed: list[list[MediaItem]] = []  # the item list of each folder analysed in this call
 
         current_files = 0
+        purged = False  # apply markers dropped: the rows are re-analysed below
 
         def seen(path: Path, is_dir: bool) -> None:
             nonlocal current_files
@@ -936,7 +957,7 @@ class Session:
 
         for raw in (self.settings.bookmarks if bookmarks is None else bookmarks):
             folder = Path(raw).expanduser().absolute()
-            if not folder.exists():
+            if not folder.exists() or not self.is_origin_available(str(folder)):
                 out.missing.append(str(folder))
                 out.records[str(folder)] = ShortcutRecord(last_verified=now_iso(), missing=True)
                 continue
@@ -944,6 +965,7 @@ class Session:
                 out.skipped.append(f"{folder}: not a folder")
                 continue
             container = folder in containers or is_generic_folder(folder.name)
+            purged = self._drop_alerts([folder]) or purged
             if str(folder) in self.loaded_origins:  # refresh: what left the disk leaves the list
                 self.remove([i.id for i in self.items
                              if i.origin == str(folder) and not os.path.lexists(i.source)])
@@ -1028,6 +1050,9 @@ class Session:
                        and all(a is b for a, b in zip(only, self.items, strict=True)))
             if self.mode is Mode.PLEX and not covered:
                 self.analyze()
+                purged = False
+        if purged and self.mode is Mode.PLEX:
+            self.analyze()
         if self.mode is Mode.PLEX and out.records:
             self.save_analysis_cache([o for o, r in out.records.items() if not r.missing])
         return out
@@ -1211,6 +1236,7 @@ class Session:
             self._conflicts[item.id] = (item.status, message)
             item.status = ItemStatus.CONFLICT
             item.errors = [*item.errors, message]
+        self._reapply_alerts()
         self.pending_count = 0
         self.pending_by_origin = {}
         for op in plan.operations:
@@ -1239,10 +1265,110 @@ class Session:
         plan = self.refresh_plan()
         if item_filter is not None:
             plan = self.build_plan(item_filter)
+        skipped: dict[str, str] = {}
+        bad = self._preflight_disk(plan)  # one listing per folder: what changed since the last scan
+        if bad:
+            out = set(bad)
+            for item, message in bad.values():
+                if not item.is_dir:
+                    out.update(item.linked_ids)
+                skipped[str(item.source)] = message
+                if message != MSG_OFFLINE:  # an offline row keeps its offline state, nothing to mark
+                    self.apply_alerts[str(item.source)] = (ItemStatus.CONFLICT, message)
+                    item.status = ItemStatus.CONFLICT
+                    if message not in item.errors:
+                        item.errors.append(message)
+            plan = self.build_plan(lambda i: i.id not in out and (item_filter is None or item_filter(i)))
         self.invalidate_caches()
         report = execute(plan, self.settings, history=history, progress=progress, cancel=cancel)
+        report.preflight_skipped = skipped
         self.apply_report(report)
         return report
+
+    def _preflight_disk(self, plan: OperationPlan) -> dict[str, tuple[MediaItem, str]]:
+        """Items of ``plan`` whose file is gone or differs from what the app knows (item id -> item, message).
+
+        Compares presence, size and mtime with the library index (else the scanned values of the item),
+        with ONE directory listing per parent folder; items of an unreachable volume are not touched.
+        """
+        by_id = self.item_map()
+        items: list[MediaItem] = []
+        seen: set[str] = set()
+        for op in plan.operations:
+            item = by_id.get(op.item_id or "")
+            if item is None or item.origin is None or item.id in seen or not op.selected:
+                continue
+            seen.add(item.id)
+            items.append(item)
+        bad: dict[str, tuple[MediaItem, str]] = {}
+        offline = self.offline_origins(i.origin for i in items)
+        by_folder: dict[Path, list[MediaItem]] = {}
+        for item in items:
+            if item.origin in offline:
+                bad[item.id] = (item, MSG_OFFLINE)
+            else:
+                by_folder.setdefault(item.source.parent, []).append(item)
+        known: dict[str, dict[str, tuple[bool, int, int]]] = {}
+        for folder, members in by_folder.items():
+            wanted = {_nfc(m.source.name) for m in members}
+            found: dict[str, tuple[bool, int, int]] = {}
+            try:
+                with os.scandir(folder) as it:
+                    for entry in it:
+                        if _nfc(entry.name) not in wanted:
+                            continue
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                            found[_nfc(entry.name)] = (entry.is_dir(follow_symlinks=False),
+                                                       st.st_size, st.st_mtime_ns)
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+            for m in members:
+                now = found.get(_nfc(m.source.name))
+                if now is None:
+                    bad[m.id] = (m, MSG_MISSING)
+                elif not m.is_dir and self._differs(m, now, known):
+                    bad[m.id] = (m, MSG_CHANGED)
+        return bad
+
+    def _differs(self, item: MediaItem, now: tuple[bool, int, int],
+                 known: dict[str, dict[str, tuple[bool, int, int]]]) -> bool:
+        size, mtime = item.size, item.mtime
+        origin = item.origin or ""
+        if origin not in known:
+            try:
+                known[origin] = self.library_index.entries(origin)
+            except (sqlite3.Error, OSError):
+                known[origin] = {}
+        if item.source != Path(origin):
+            entry = known[origin].get(str(item.source.relative_to(origin))) if Path(origin) in item.source.parents else None
+            if entry is not None and not entry[0]:
+                size, mtime = entry[1], entry[2]
+        return (size is not None and size != now[1]) or (mtime is not None and mtime != now[2])
+
+    def _drop_alerts(self, paths: Iterable[Path]) -> bool:
+        """Forget the Apply markers of these paths and of everything below them; True when any went."""
+        if not self.apply_alerts:
+            return False
+        roots = [str(p) for p in paths]
+        doomed = [k for k in self.apply_alerts
+                  if any(k == r or k.startswith(r + os.sep) for r in roots)]
+        for key in doomed:
+            del self.apply_alerts[key]
+        return bool(doomed)
+
+    def _reapply_alerts(self) -> None:
+        """Put the Apply markers back on the rows (an analysis rebuilds statuses and messages)."""
+        if not self.apply_alerts:
+            return
+        for item in self.items:
+            alert = self.apply_alerts.get(str(item.source))
+            if alert is not None:
+                item.status = alert[0]
+                if alert[1] not in item.errors:
+                    item.errors = [*item.errors, alert[1]]
 
     @staticmethod
     def last_apply_batch(history: HistoryStore) -> BatchSummary | None:
@@ -1335,7 +1461,10 @@ class Session:
         return len(self.items) != before
 
     def _prune_items(self, gone: set[Path]) -> None:
-        self.items = [i for i in self.items if i.source not in gone and os.path.lexists(i.source)]
+        offline = self.offline_origins(i.origin for i in self.items)  # never judge an unreachable volume
+        flagged = {k for k, (_s, m) in self.apply_alerts.items() if m == MSG_MISSING}  # row stays, with its alert
+        self.items = [i for i in self.items if i.source not in gone
+                      and (i.origin in offline or str(i.source) in flagged or os.path.lexists(i.source))]
         ids = {i.id for i in self.items}
         for item in self.items:
             item.linked_ids = [s for s in item.linked_ids if s in ids]
@@ -1353,6 +1482,14 @@ class Session:
         self._reported.add(report.batch_id)
         self.invalidate_caches()
         done = [(r.source, r.target) for r in report.results if r.state is OpState.DONE]
+        if report.kind == KIND_APPLY:  # failures stay visible on their rows
+            listed = {str(i.source) for i in self.items}
+            for r in report.results:
+                key = str(r.source)
+                if r.state is OpState.DONE:
+                    self.apply_alerts.pop(key, None)
+                elif r.state is OpState.FAILED and key in listed:
+                    self.apply_alerts[key] = (ItemStatus.FAILED, r.message or "Failed")
         self._remap_many(done)
         self.edits_store.remap(done)
         if done and self.settings.bookmarks:

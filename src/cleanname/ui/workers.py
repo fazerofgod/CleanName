@@ -9,9 +9,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, Signal, Slot
+from PySide6.QtCore import QFileSystemWatcher, QObject, QThread, QTimer, Signal, Slot
 
-from cleanname.core.availability import check_available
+from cleanname.core import volumes
 from cleanname.core.cleanup import CleanupReport, quarantine_roots, list_quarantine
 from cleanname.core.history import HistoryStore
 from cleanname.core.library_index import IndexResult, LibraryIndex
@@ -656,15 +656,19 @@ class IndexWorker(QObject):
 
 
 class _VolumeChecker(QObject):
-    """Runs the availability checks in its own thread (see :class:`VolumeMonitor`)."""
+    """Runs the availability checks and the remounts in its own thread (see :class:`VolumeMonitor`)."""
 
-    request = Signal(object)
+    request = Signal(object)  # list of paths to test
+    remount = Signal(object, bool)  # {path: url}, only the unreachable ones
     answered = Signal(object)
 
-    def __init__(self, checker: Callable[[list[str]], dict[str, bool]]) -> None:
+    def __init__(self, checker: Callable[[list[str]], dict[str, bool]],
+                 remounter: Callable[[dict[str, str], bool], dict[str, bool]]) -> None:
         super().__init__()
         self.checker = checker
+        self.remounter = remounter
         self.request.connect(self._run)
+        self.remount.connect(self._run_remount)
 
     def cancel(self) -> None:
         """A stat cannot be interrupted; present for :class:`WorkerThread`."""
@@ -676,6 +680,13 @@ class _VolumeChecker(QObject):
         except Exception:  # noqa: BLE001 - a failed check changes nothing
             log.exception("availability check failed")
 
+    @Slot(object, bool)
+    def _run_remount(self, targets: dict[str, str], only_offline: bool) -> None:
+        try:
+            self.answered.emit(self.remounter(targets, only_offline))
+        except Exception:  # noqa: BLE001
+            log.exception("remount failed")
+
 
 class VolumeMonitor(QObject):
     """Knows which shortcut folders are reachable, without touching the disk on the UI thread.
@@ -683,26 +694,71 @@ class VolumeMonitor(QObject):
     :meth:`check` asks a background thread to test the paths; ``availability_changed(path, ok)``
     is emitted (UI thread) when the answer for a path differs from the last known one.
     :meth:`recheck_unavailable` retests the unreachable ones (the window calls it every
-    :attr:`INTERVAL_MS`). With ``synchronous`` (tests) the check runs inline.
+    :attr:`INTERVAL_MS`) and so does a watcher on ``/Volumes`` (a mount or unmount retests everything).
+    :meth:`remount` silently mounts network volumes again (Keychain credentials) in that thread.
+    ``volume_info(path, url, dev)`` reports what a reachable shortcut is mounted from.
+    With ``synchronous`` (tests) everything runs inline.
     """
 
     INTERVAL_MS = 30_000
+    #: folder watched for mounts and unmounts (None: no watcher; tests disable it)
+    WATCH_DIR: str | None = "/Volumes"
     #: tests set it to True: the checks run inline, in the calling thread
     synchronous = False
 
     availability_changed = Signal(str, bool)
+    volume_info = Signal(str, object, object)  # path, mount URL or None, st_dev or None
 
     def __init__(self, parent: QObject | None = None, *,
-                 checker: Callable[[list[str]], dict[str, bool]] = check_available) -> None:
+                 checker: Callable[[list[str]], dict[str, bool]] | None = None) -> None:
         super().__init__(parent)
-        self.checker = checker
+        self.checker = checker or self._probe
         self.known: dict[str, bool] = {}  # last answer per path (UI thread only)
+        #: device each path was last seen on (recorded in the state file; read by the checking thread)
+        self.hints: dict[str, int | None] = {}
+        self._learned: dict[str, int | None] = {}
+        self._found: dict[str, tuple[str | None, int | None]] = {}
+        self._found_lock = threading.Lock()
         self._checker_obj: _VolumeChecker | None = None
         self._runner: WorkerThread | None = None
+        self._watcher = None
+        self._debounce: QTimer | None = None
 
+    # -- checks (the checking thread) --------------------------------------------------------
+    def _probe(self, paths: list[str]) -> dict[str, bool]:
+        out: dict[str, bool] = {}
+        for path in paths:
+            hint = self.hints.get(path)
+            ok = volumes.is_available(path, hint)
+            if not ok and hint is not None:  # remounted: the device number changes, the mount is what counts
+                ok = volumes.is_available(path)
+            out[path] = ok
+            if not ok:
+                self._learned.pop(path, None)
+                continue
+            dev = volumes.device_of(path)
+            if self._learned.get(path, -1) != dev:
+                self._learned[path] = dev
+                self.hints[path] = dev
+                url = volumes.mount_source(path) if volumes.volume_root(path) is not None else None
+                with self._found_lock:
+                    self._found[path] = (url, dev)
+        return out
+
+    def _remount(self, targets: dict[str, str], only_offline: bool) -> dict[str, bool]:
+        """Probe, mount again what is unreachable (all targets when not ``only_offline``), probe again."""
+        paths = list(targets)
+        first = self.checker(paths) if only_offline else {}
+        todo = [p for p in paths if not first.get(p, False)]
+        for path in todo:
+            volumes.try_remount(targets[path])
+        first.update(self.checker(todo) if todo else {})
+        return first
+
+    # -- UI-thread API -------------------------------------------------------------------------
     def _start(self) -> _VolumeChecker:
         if self._checker_obj is None:
-            self._checker_obj = _VolumeChecker(self.checker)
+            self._checker_obj = _VolumeChecker(self.checker, self._remount)
             self._checker_obj.answered.connect(self._apply)
             self._runner = WorkerThread(self._checker_obj, self, "cleanname-volumes")
         return self._checker_obj
@@ -711,6 +767,17 @@ class VolumeMonitor(QObject):
         if self._runner is not None:
             runner, self._runner = self._runner, None
             runner.stop()
+
+    def watch(self, on_change: Callable[[], None]) -> None:
+        """Retest when something is mounted or unmounted under :attr:`WATCH_DIR` (debounced)."""
+        if self.WATCH_DIR is None or self.synchronous or self._watcher is not None:
+            return
+        self._watcher = QFileSystemWatcher([self.WATCH_DIR], self)
+        self._debounce = QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.setInterval(1000)
+        self._debounce.timeout.connect(on_change)
+        self._watcher.directoryChanged.connect(lambda _p: self._debounce.start())
 
     def is_available(self, path: str) -> bool:
         """Last known answer; a path not checked yet counts as available (no disk call)."""
@@ -728,8 +795,28 @@ class VolumeMonitor(QObject):
     def recheck_unavailable(self) -> None:
         self.check([p for p, ok in self.known.items() if not ok])
 
+    def recheck_all(self) -> None:
+        self.check(list(self.known))
+
+    def remount(self, targets: dict[str, str], *, only_offline: bool = True) -> None:
+        """Mount the network volumes of ``targets`` ({shortcut: URL}) again, then retest them.
+
+        With ``only_offline`` (launch) the reachable ones are left alone; a manual Reconnect forces it.
+        """
+        targets = {str(p): u for p, u in targets.items() if u}
+        if not targets:
+            return
+        if self.synchronous:
+            self._apply(self._remount(targets, only_offline))
+        elif self._runner is not None or self._checker_obj is None:
+            self._start().remount.emit(targets, only_offline)
+
     @Slot(object)
     def _apply(self, result: dict[str, bool]) -> None:  # UI thread
+        with self._found_lock:
+            found, self._found = self._found, {}
+        for path, (url, dev) in found.items():
+            self.volume_info.emit(path, url, dev)
         for path, ok in result.items():
             previous = self.known.get(path)
             if previous != ok:

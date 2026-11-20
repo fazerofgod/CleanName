@@ -43,6 +43,8 @@ class ShortcutRecord:
     files_scanned: int = 0
     missing: bool = False  # the folder no longer existed
     pending: list[str] = field(default_factory=list)  # relative paths of the items to rename
+    mount_url: str | None = None  # network volumes: URL to mount it again (never a password)
+    dev: int | None = None  # st_dev of the shortcut when it was last reachable
 
     def verified_at(self) -> datetime | None:
         try:
@@ -63,11 +65,13 @@ def _record_from(data: object) -> ShortcutRecord | None:
         return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
     stamp = data.get("last_verified")
+    url, dev = data.get("mount_url"), data.get("dev")
     return ShortcutRecord(
         last_verified=stamp if isinstance(stamp, str) else "",
         to_rename=number("to_rename"), compliant=number("compliant"),
         files_scanned=number("files_scanned"), missing=data.get("missing") is True,
-        pending=list(pending))
+        pending=list(pending), mount_url=url if isinstance(url, str) and url else None,
+        dev=dev if isinstance(dev, int) and not isinstance(dev, bool) else None)
 
 
 class ShortcutState:

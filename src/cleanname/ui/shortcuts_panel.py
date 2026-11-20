@@ -53,7 +53,7 @@ class _ShortcutDelegate(QStyledItemDelegate):
     """Rounded row (accent gradient when selected), folder icon, name and the verification result.
 
     Result: a gradient pill with the count to rename, a green check when nothing is to be renamed,
-    an orange "missing" pill when the folder is gone; nothing for a shortcut never verified.
+    an orange "offline" pill when the folder is unreachable; nothing for a shortcut never verified.
     """
 
     @staticmethod
@@ -100,7 +100,7 @@ class _ShortcutDelegate(QStyledItemDelegate):
         metrics = painter.fontMetrics()
         if missing or count is not None:
             if missing:
-                text, top, bottom, ink = "missing", theme.orange.lighter(112), theme.orange, QColor("#ffffff")
+                text, top, bottom, ink = "offline", theme.orange.lighter(112), theme.orange, QColor("#ffffff")
             elif int(count) > 0:
                 text, ink = badge_text(int(count)), QColor("#ffffff")
                 top, bottom = (QColor("#ffffff"), QColor("#E8F0FF")) if selected else theme.apply
@@ -181,6 +181,7 @@ class ShortcutsPanel(QWidget):
     refresh_requested = Signal(str)  # click on the refresh icon of a shortcut
     reveal_requested = Signal(str)
     clean_requested = Signal(str)
+    reconnect_requested = Signal(str)  # mount the (offline) network volume again
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -270,7 +271,7 @@ class ShortcutsPanel(QWidget):
                 item.setData(BadgeRole, badges.get(path))
                 item.setData(MissingRole, path in missing)
                 item.setIcon(alert if path in missing else folder_icon)
-                item.setToolTip(tooltips.get(path) or (f"{path} (missing)" if path in missing else path))
+                item.setToolTip(tooltips.get(path) or (f"{path} (offline)" if path in missing else path))
                 self.list.addItem(item)
         finally:
             self.list.blockSignals(False)
@@ -351,7 +352,8 @@ class ShortcutsPanel(QWidget):
     def context_menu(self, path: str) -> QMenu:
         """The menu of a shortcut (actions are disabled while a task runs)."""
         menu = QMenu(self)
-        entries = [("Verify This Shortcut", lambda: self.verify_requested.emit([path])),
+        entries = [("Reconnect", lambda: self.reconnect_requested.emit(path))] if self.is_missing(path) else []
+        entries += [("Verify This Shortcut", lambda: self.verify_requested.emit([path])),
                    ("Reveal in Finder", lambda: self.reveal_requested.emit(path)),
                    ("Clean This Folder…", lambda: self.clean_requested.emit(path)),
                    None,
@@ -362,7 +364,7 @@ class ShortcutsPanel(QWidget):
                 continue
             action = menu.addAction(entry[0])
             action.triggered.connect(entry[1])
-            action.setEnabled(self._enabled or entry[0] == "Reveal in Finder")
+            action.setEnabled(self._enabled or entry[0] in ("Reveal in Finder", "Reconnect"))
         return menu
 
     def _show_context_menu(self, pos) -> None:

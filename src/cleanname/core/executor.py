@@ -54,6 +54,9 @@ class ExecutionReport:
     removed_dirs: list[Path] = field(default_factory=list)
     cancelled: bool = False
     warnings: list[str] = field(default_factory=list)
+    #: items left out before the run because their file changed on disk or their volume is offline
+    #: (source path -> message)
+    preflight_skipped: dict[str, str] = field(default_factory=dict)
 
     def summary(self) -> dict[str, int]:
         count = lambda s: sum(1 for r in self.results if r.state is s)  # noqa: E731

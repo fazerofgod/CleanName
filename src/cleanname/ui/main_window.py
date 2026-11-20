@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (
 )
 
 from cleanname import __version__
+from cleanname.core import volumes
 from cleanname.core.cleanup import CleanupReport
 from cleanname.core.config import Settings, load_settings, save_settings
 from cleanname.core.executor import ExecutionReport
@@ -196,6 +197,7 @@ class MainWindow(QMainWindow):
         self._queued_verify: list[str] = []  # new shortcuts to scan once the running task ends
         self._queued_deltas: list[tuple[str, object]] = []  # (shortcut, CacheDiff) to apply once idle
         self._launch_load = False  # the cache load of the launch is running
+        self._cached_at_launch: set[str] = set()  # shortcuts that had a cache when the window opened
         self._expanded: set[str] = set()
         self._auto_seen: set[str] = set()
         self._restoring = False
@@ -256,6 +258,7 @@ class MainWindow(QMainWindow):
         self._after_reset()
         self._on_model_changed()
         self._load_cache_at_launch()
+        self._launch_remount()
 
     # -- construction ------------------------------------------------------------------------
     def _initial_view(self) -> str:
@@ -317,6 +320,9 @@ class MainWindow(QMainWindow):
         self.load_bar.button.clicked.connect(self.load_all_shortcuts)
         self.load_all_button = self.load_bar.button
         center_box.addWidget(self.load_bar)
+        self.offline_bar = LoadBar("", "Reconnect")  # cached contents of an unreachable volume
+        self.offline_bar.button.clicked.connect(self.reconnect_current_source)
+        center_box.addWidget(self.offline_bar)
         center_box.addWidget(self.central, 1)
         self.splitter.addWidget(center)
         self.splitter.setCollapsible(0, True)
@@ -559,6 +565,13 @@ class MainWindow(QMainWindow):
         self.volumes = VolumeMonitor(self)
         self._in_refresh = False
         self.volumes.availability_changed.connect(self._on_availability_changed)
+        self.volumes.volume_info.connect(self._on_volume_info)
+        for path in self.session.bookmarks:
+            record = self.shortcut_state.get(path)
+            if record is not None:
+                self.volumes.hints[path] = record.dev
+        self.session.is_origin_available = self._is_available  # cached answer: no disk call from a worker
+        self.volumes.watch(lambda: self.volumes.recheck_all())
         self._volume_timer = QTimer(self)
         self._volume_timer.setInterval(VolumeMonitor.INTERVAL_MS)
         self._volume_timer.timeout.connect(self.volumes.recheck_unavailable)
@@ -568,10 +581,70 @@ class MainWindow(QMainWindow):
         """Last known reachability of a shortcut (never a disk call; unknown counts as available)."""
         return self.volumes.is_available(str(path))
 
+    def _has_cache(self, path: str) -> bool:
+        """Is the content of a shortcut cached? An offline one is answered from the launch's listing
+        (no disk call on the UI thread); a reachable one asks the cache."""
+        return path in self._cached_at_launch or (self._is_available(path) and self.session.has_cache(path))
+
+    def _launch_remount(self) -> None:
+        """Once per launch: mount again, silently, the network shortcuts that are not reachable."""
+        urls = {}
+        for path in self.session.bookmarks:
+            record = self.shortcut_state.get(path)
+            if record is not None and record.mount_url:
+                urls[path] = record.mount_url
+        self.volumes.remount(urls, only_offline=True)
+
+    def reconnect_shortcuts(self, paths: list[str]) -> None:
+        """Reconnect action: mount the volumes of these shortcuts again (in the background)."""
+        urls = {}
+        for path in paths:
+            record = self.shortcut_state.get(path)
+            if record is not None and record.mount_url:
+                urls[path] = record.mount_url
+        if not urls:
+            self.statusBar().showMessage("No network address is known for this shortcut yet.", 6000)
+            return
+        self.statusBar().showMessage("Reconnecting…", 4000)
+        self.volumes.remount(urls, only_offline=False)
+
+    def reconnect_current_source(self) -> None:
+        self.reconnect_shortcuts(self._offline_shortcuts())
+
+    def _offline_shortcuts(self) -> list[str]:
+        """Unreachable shortcuts of the source on screen."""
+        kind, path = self._source
+        if kind == SOURCE_SHORTCUT and path:
+            candidates = [path]
+        elif kind == SOURCE_ALL:
+            candidates = list(self.session.bookmarks)
+        else:
+            return []
+        return [p for p in candidates if not self._is_available(p)]
+
+    @Slot(str, object, object)
+    def _on_volume_info(self, path: str, url: object, dev: object) -> None:
+        """What a reachable shortcut is mounted from (found off the UI thread): remembered for remounts."""
+        if self._closed or path not in self.session.bookmarks:
+            return
+        record = self.shortcut_state.get(path)
+        if record is None:
+            record = ShortcutRecord()
+            self.shortcut_state.set(path, record)
+        new_url = url if isinstance(url, str) else record.mount_url  # a local answer keeps a known URL
+        new_dev = dev if isinstance(dev, int) else record.dev
+        if (record.mount_url, record.dev) != (new_url, new_dev):
+            record.mount_url, record.dev = new_url, new_dev
+            self._save_shortcut_state()
+
     @Slot(str, bool)
     def _on_availability_changed(self, path: str, available: bool) -> None:
         if self._in_refresh or self._closed or path not in self.session.bookmarks:
             return
+        record = self.shortcut_state.get(path)
+        if available and record is not None and record.missing:  # not sticky
+            record.missing = False
+            self._save_shortcut_state()
         self._refresh_shortcuts(check=False)
         self._on_model_changed()
 
@@ -673,6 +746,7 @@ class MainWindow(QMainWindow):
         self.shortcuts.shortcut_selected.connect(self._on_source_selected)
         self.shortcuts.refresh_requested.connect(lambda path: self.verify([path]))
         self.shortcuts.reveal_requested.connect(self.reveal_shortcut)
+        self.shortcuts.reconnect_requested.connect(lambda path: self.reconnect_shortcuts([path]))
         self.shortcuts.clean_requested.connect(lambda path: self.clean_directory([Path(path)]))
         self.shortcuts.list.itemSelectionChanged.connect(self._update_actions)
         self.sizes.rescan_requested.connect(lambda paths: self.reindex_shortcuts(paths))
@@ -971,6 +1045,20 @@ class MainWindow(QMainWindow):
         kind, path = self._source
         return lambda item: origin_matches(kind, path, item.origin)
 
+    def _online_filter(self):
+        """Like :meth:`_item_filter`, minus the items of unreachable volumes (Apply never touches them)."""
+        shown = self._item_filter()
+        offline = {b for b in self.session.bookmarks if not self._is_available(b)}
+        return (lambda item: shown(item) and item.origin not in offline) if offline else shown
+
+    def _offline_count(self) -> int:
+        """Operations of the checked items of the source on screen that sit on offline volumes."""
+        if not any(not self._is_available(b) for b in self.session.bookmarks) or self.session.plan is None:
+            return 0
+        everything = self.session.accepted_ids(self._item_filter())
+        online = self.session.accepted_ids(self._online_filter())
+        return self.session.count_pending(everything - online)
+
     def _apply_count(self) -> int | None:
         """Operations Apply would run now: the checked items of the source on screen (None: checking).
 
@@ -993,13 +1081,16 @@ class MainWindow(QMainWindow):
         cache = self._accepted_cache
         if cache is not None and cache[0] is plan and cache[1] == key:
             return cache[2]
-        accepted = self.session.accepted_ids(self._item_filter())
+        accepted = self.session.accepted_ids(self._online_filter())
         self._accepted_cache = (plan, key, accepted)
         return accepted
 
     def _apply_tooltip(self, count: int | None) -> str:
         """Tooltip of Apply: what the N operations are, e.g. « 2 files · 1 folder »."""
         base = "Rename the checked items now (⌘↩)"
+        offline = self._offline_count()
+        if offline:
+            base += f"\n{offline} item{'s' if offline != 1 else ''} on offline volumes {'are' if offline != 1 else 'is'} not included"
         if not count:
             return base
         key = (self.session.user_edits.version, self._source, len(self.session.items))
@@ -1011,7 +1102,7 @@ class MainWindow(QMainWindow):
 
     def _apply_filter(self):
         """Predicate selecting exactly what Apply runs: checked items of the source on screen."""
-        accepted = self.session.accepted_ids(self._item_filter())
+        accepted = self.session.accepted_ids(self._online_filter())
         return lambda item: item.id in accepted
 
     def _dropped_dirs(self) -> list[Path]:
@@ -1041,7 +1132,14 @@ class MainWindow(QMainWindow):
         kind, path = self._source
         counts = Counter(i.origin for i in self.session.items)
         loaded = self.session.loaded_origins
-        unloaded = [b for b in self.session.bookmarks if b not in loaded and self._is_available(b)]
+        unloaded = [b for b in self.session.bookmarks if b not in loaded
+                    and (self._is_available(b) or self._has_cache(b))]
+        offline = [p for p in self._offline_shortcuts() if counts.get(p)]
+        self.offline_bar.setVisible(bool(offline) and self._view != VIEW_SIZES)
+        if len(offline) == 1:
+            self.offline_bar.label.setText(f"{Path(offline[0]).name or offline[0]} offline — showing cached contents")
+        else:
+            self.offline_bar.label.setText(f"{len(offline)} shortcuts offline — showing cached contents")
         self.load_bar.setVisible(kind == SOURCE_ALL and bool(unloaded) and self._view != VIEW_SIZES)
         n = len(unloaded)
         self.load_bar.label.setText(f"{n} shortcut{'s' if n != 1 else ''} not loaded yet")
@@ -1069,7 +1167,7 @@ class MainWindow(QMainWindow):
     def _empty_shortcut_text(self, path: str) -> tuple[str, str]:
         record = self.shortcut_state.get(path)
         if not self._is_available(path) or (record is not None and record.missing):
-            return "Volume not available", path
+            return "Volume not available", path  # offline and never cached
         if path in self.session.loaded_origins:
             return "This folder has no media", path
         if path in self._loading or path in self._queued_verify:
@@ -1346,7 +1444,12 @@ class MainWindow(QMainWindow):
             finally:
                 self._in_refresh = False
         records = {p: self.shortcut_state.get(p) for p in paths}
-        missing = {p for p in paths if not self._is_available(p) or (records[p] is not None and records[p].missing)}
+        missing = {p for p in paths if not self._is_available(p)}
+        healed = [r for p, r in records.items() if r is not None and r.missing and p not in missing]
+        for record in healed:  # reachable again: the "missing" flag of a verification does not stick
+            record.missing = False
+        if healed:
+            self._save_shortcut_state()
         badges = {p: r.to_rename for p, r in records.items() if r is not None and not r.missing}
         tooltips = {p: shortcut_tooltip(p, r) for p, r in records.items() if r is not None}
         self.shortcuts.set_bookmarks(paths, badges, missing, tooltips)
@@ -1408,7 +1511,8 @@ class MainWindow(QMainWindow):
 
     def _load_cache_at_launch(self) -> None:
         """List the cached content of the shortcuts at once (no parsing); the index then updates it."""
-        todo = [b for b in self.session.bookmarks if self._is_available(b) and self.session.has_cache(b)]
+        todo = [b for b in self.session.bookmarks if self.session.has_cache(b)]  # offline ones too
+        self._cached_at_launch = set(todo)
         if todo:
             self._launch_load = True
             self._begin_task("Loading")
@@ -1416,9 +1520,9 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_cache_loaded(self, loaded: list[str]) -> None:
-        launch, self._launch_load = self._launch_load, False
-        if loaded and not (launch and self.settings.verify_shortcuts_on_startup):
-            QTimer.singleShot(0, lambda: self.reindex_shortcuts(loaded))  # compare with the disk
+        # The cache is trusted as is: only the startup check (if enabled), the refresh icon,
+        # Verify All and Apply compare with the disk.
+        self._launch_load = False
 
     @Slot(str, object)
     def _on_cache_diff(self, shortcut: str, diff: object) -> None:
@@ -1438,20 +1542,23 @@ class MainWindow(QMainWindow):
         """Verify a shortcut the first time it is selected (queued while a task runs); a cached
         shortcut is listed from its cache instead."""
         if (path in self.session.loaded_origins or path in self._loading or path in self._queued_verify
-                or path not in self.session.bookmarks or not self._is_available(path)):
+                or path not in self.session.bookmarks):
             return
+        cached = self._has_cache(path)
+        if not cached and not self._is_available(path):
+            return  # nothing to list, nothing to scan: the notice says the volume is offline
         if self._busy:
             self._queued_verify.append(path)
-        elif self.session.has_cache(path):
+        elif cached:  # cache only: the disk is compared with it at Apply (or by an explicit Verify)
             self._queued_verify.append(path)
             self._run_queued_verify()
-            QTimer.singleShot(0, lambda: self.reindex_shortcuts([path]))  # then compare with the disk
         else:
             self.verify([path], auto=True)
 
     def load_all_shortcuts(self) -> None:
         """Verify the shortcuts whose content is not in the session yet (the All view never does it alone)."""
-        todo = [b for b in self.session.bookmarks if b not in self.session.loaded_origins and self._is_available(b)]
+        todo = [b for b in self.session.bookmarks if b not in self.session.loaded_origins
+                and (self._is_available(b) or self._has_cache(b))]
         if todo:
             self.verify(todo)
 
@@ -1617,6 +1724,9 @@ class MainWindow(QMainWindow):
     def _on_verify_finished(self, result: VerifyResult) -> None:
         self._verify_result = result
         for path, record in result.records.items():
+            old = self.shortcut_state.get(path)
+            if old is not None:  # what the volume monitor learned is not a verification result
+                record.mount_url, record.dev = old.mount_url, old.dev
             self.shortcut_state.set(path, record)
         self._save_shortcut_state()
         self._pending_message = self._verify_summary(result)
@@ -1876,7 +1986,9 @@ class MainWindow(QMainWindow):
         done = summary["done"]
         auto, self._auto_cleanup = self._auto_cleanup, None
         if kind == "apply":
-            text = f"Renamed {_plural(done, 'item')} · Undo ⌘Z"
+            skipped = len(report.preflight_skipped)
+            text = (f"{done} applied, {skipped} skipped (changed on disk / offline) · Undo ⌘Z" if skipped
+                    else f"Renamed {_plural(done, 'item')} · Undo ⌘Z")
             if auto is not None:
                 text = f"{self._auto_cleanup_text(auto[0], self.settings.cleanup.action)} · {text}"
             if report.cancelled:
@@ -1884,13 +1996,16 @@ class MainWindow(QMainWindow):
         else:
             text = f"Undid {_plural(done, 'operation')}"
         self.statusBar().showMessage(text)
-        problems = self._problem_lines(report)
+        problems = [f"SKIPPED: {src}\n    {msg}" for src, msg in report.preflight_skipped.items()]
+        problems += self._problem_lines(report)
         if auto is not None:
             problems = [f"CLEANUP ERROR: {c.path}\n    {c.message}" for c in auto[0].all_entries()
                         if c.status == "error"] + problems
         if problems:
             title = "Apply finished with issues" if kind == "apply" else "Undo finished with issues"
-            head = (f"{done} done, {summary['failed']} failed, {summary['skipped']} skipped.")
+            head = (f"{done} applied, {summary['failed']} failed, "
+                    f"{summary['skipped'] + len(report.preflight_skipped)} skipped"
+                    + (" (changed on disk / offline)." if report.preflight_skipped else "."))
             if auto is not None:
                 head += f" ({self._auto_cleanup_text(auto[0], self.settings.cleanup.action)}.)"
             self._show_problems(title, head, "\n\n".join(problems))

@@ -67,3 +67,4 @@ def _synchronous_volume_checks(monkeypatch: pytest.MonkeyPatch) -> None:
     from cleanname.ui.workers import VolumeMonitor
 
     monkeypatch.setattr(VolumeMonitor, "synchronous", True)
+    monkeypatch.setattr(VolumeMonitor, "WATCH_DIR", None)  # tests never watch /Volumes

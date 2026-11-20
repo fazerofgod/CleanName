@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from cleanname.core import volumes
 from cleanname.core.config import app_support_dir
 
 log = logging.getLogger(__name__)
@@ -253,6 +254,8 @@ class LibraryIndex:
             os.stat(root)
             if not root.is_dir():
                 raise NotADirectoryError(key)
+            if not volumes.is_available(root):  # e.g. an empty mountpoint left by an unmounted NAS
+                raise FileNotFoundError(key)
         except (FileNotFoundError, NotADirectoryError):
             result.status = STATUS_MISSING
             return result
@@ -351,6 +354,12 @@ class LibraryIndex:
                     "INSERT OR IGNORE INTO temp.staging SELECT relpath, is_dir, size, mtime_ns, dev, ino "
                     f"FROM main.entries WHERE shortcut=?{clause}", (key, *args))
             previous = conn.execute("SELECT 1 FROM scans WHERE shortcut=?", (key,)).fetchone()
+            if previous is not None and not conn.execute("SELECT 1 FROM temp.staging LIMIT 1").fetchone() \
+                    and conn.execute("SELECT 1 FROM main.entries WHERE shortcut=? LIMIT 1", (key,)).fetchone():
+                # nothing found where there was content: a stale or empty mountpoint, not a wipe
+                conn.execute("ROLLBACK")
+                result.status = STATUS_MISSING
+                return result
             diff = IndexDiff(baseline=previous is None)
             if previous is not None and not stale:
                 for rel, is_dir in conn.execute(

@@ -222,6 +222,7 @@ def test_no_qt_thread_affinity_warning_during_add_verify_apply(window: MainWindo
         window.verify()
     _idle(window, qtbot)
     assert window.session.pending_count > 0
+    qtbot.waitUntil(window.apply_button.isEnabled)  # the source change settles on the next turn
     with wait_worker(qtbot, window.worker.apply_finished):
         window.apply_button.click()
     _idle(window, qtbot)
