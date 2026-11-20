@@ -87,7 +87,7 @@ def _verify(window: MainWindow, qtbot, paths: list[str] | None = None) -> None:
 
 def test_no_mode_actions_and_no_checkbox_column(window: MainWindow) -> None:
     assert not hasattr(window, "mode_actions") and not hasattr(window, "mode_group")
-    assert [b.text() for b in window.segmented.buttons] == ["Files", "Folders", "Sizes"]
+    assert [b.text() for b in window.segmented.buttons] == ["Files", "Folders", "Sizes", "Actions"]
     texts = {a.text() for menu in window.menuBar().findChildren(type(window.view_menu))
              for a in menu.actions()}
     assert not texts & {"Clean", "Rename", "Organize for Plex"}
@@ -513,12 +513,11 @@ def test_run_gui_importable_and_main_launches_ui(monkeypatch: pytest.MonkeyPatch
     assert "en cours de développement" not in capsys.readouterr().out
 
 
-def test_yellow_banner_lists_structural_changes(window: MainWindow, qtbot, dl: Path) -> None:
+def test_yellow_banner_counts_pending_actions(window: MainWindow, qtbot, dl: Path) -> None:
     _load(window, qtbot, dl)
     qtbot.waitUntil(lambda: not window._plan_stale, timeout=30000)
-    assert window.change_banners.visible_changes
-    media = {c.media for c in window.change_banners.visible_changes}
-    assert any("Breaking Bad" in m for m in media)
-    change = window.change_banners.visible_changes[0]
-    window._select_items(change.item_ids)
+    assert window.change_banners.count > 0
+    assert window.change_banners.isVisibleTo(window)
+    action = next(a for a in window._pending_actions if a.item_ids)
+    window._select_items(action.item_ids)
     assert window.tree.selectionModel().selectedRows()

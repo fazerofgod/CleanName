@@ -45,7 +45,12 @@ from cleanname.core.models import (
 from cleanname.core.normalize import sanitize_component
 from cleanname.core.plex import build_sidecar_target
 from cleanname.core.planner import build_plan, protected_dirs_for
-from cleanname.core.structural import StructuralChange, structural_by_origin
+from cleanname.core.structural import (
+    StructuralAction,
+    StructuralChange,
+    actions_by_origin,
+    structural_by_origin,
+)
 from cleanname.core.rename_rules import Rule
 from cleanname.core.shortcut_state import ShortcutRecord, now_iso
 from cleanname.core.scanner import ScanResult, is_filtered_name, scan
@@ -178,6 +183,7 @@ class Session:
         #: structural changes per source (see core.structural), computed with the plan (off the UI
         #: thread); None until a plan is built and whenever the items change
         self.structural_by_origin: dict[str | None, list[StructuralChange]] | None = None
+        self.actions_by_origin: dict[str | None, list[StructuralAction]] | None = None  # + alerts
         self.pending_count = 0
         self._conflicts: dict[str, tuple[ItemStatus, str]] = {}
         self._reported: set[str] = set()
@@ -507,6 +513,7 @@ class Session:
         """Forget the cached folder listings (the disk or the item list changed)."""
         self._siblings.clear()
         self.structural_by_origin = None
+        self.actions_by_origin = None
 
     def add_items(self, items: list[MediaItem], paths: Iterable[Path], *, apply_edits: bool = True) -> None:
         self.invalidate_caches()
@@ -1247,6 +1254,8 @@ class Session:
                 self.pending_by_origin[origin] = self.pending_by_origin.get(origin, 0) + 1
         self.plan = plan
         self.structural_by_origin = structural_by_origin(plan, {i.id: i.origin for i in self.items})
+        self.actions_by_origin = actions_by_origin(plan, self.items, self.apply_alerts,
+                                                   self.structural_by_origin)
         self.pending_check.clear()
         log.debug("refresh_plan: %d operations in %.1f ms", len(plan.operations),
                   (time.perf_counter() - started) * 1000)

@@ -78,9 +78,10 @@ from cleanname.ui.app_icon import load_app_icon
 from cleanname.ui.details_panel import DetailsPanel
 from cleanname.ui.history_dialog import HistoryDialog
 from cleanname.ui.new_items_dialog import NewItemsDialog
-from cleanname.core.structural import ALL_SHORTCUTS, structural_changes
+from cleanname.core.structural import ALL_SHORTCUTS, alert_actions, structural_changes
 from cleanname.ui.startup_banner import StartupBanner, banner_text
-from cleanname.ui.structural_banner import StructuralBanners
+from cleanname.ui.actions_view import ActionsView
+from cleanname.ui.structural_banner import PendingActionsBanner
 from cleanname.ui.preferences_dialog import PreferencesDialog
 from cleanname.ui.quarantine_dialog import EmptyQuarantineDialog
 from cleanname.ui.shortcuts_panel import SOURCE_ALL, SOURCE_DROPS, SOURCE_SHORTCUT, ShortcutsPanel, Source
@@ -116,8 +117,10 @@ log = logging.getLogger(__name__)
 VIEW_FILES = "files"
 VIEW_FOLDERS = "folders"
 VIEW_SIZES = "sizes"
-VIEWS = [VIEW_FILES, VIEW_FOLDERS, VIEW_SIZES]
-_VIEW_LABELS = {VIEW_FILES: "Files", VIEW_FOLDERS: "Folders", VIEW_SIZES: "Sizes"}
+VIEW_ACTIONS = "actions"
+VIEWS = [VIEW_FILES, VIEW_FOLDERS, VIEW_SIZES, VIEW_ACTIONS]
+_VIEW_LABELS = {VIEW_FILES: "Files", VIEW_FOLDERS: "Folders", VIEW_SIZES: "Sizes", VIEW_ACTIONS: "Actions"}
+_PAGE_VIEWS = (VIEW_SIZES, VIEW_ACTIONS)  # full pages: no list filters, no load / offline / pending bars
 _LIST_VIEWS = (VIEW_FILES, VIEW_FOLDERS)  # the views that are item lists (the others have no rows)
 _DEFAULT_WIDTHS = {COL_CONTENT: 150, COL_STATUS: 120, COL_CONFIDENCE: 90, COL_WARNINGS: 80}
 _STRETCHED = (COL_ORIGINAL, COL_TRANSFORMED)
@@ -202,7 +205,7 @@ class MainWindow(QMainWindow):
         self._auto_seen: set[str] = set()
         self._restoring = False
         self._preferred_view = self._initial_view()  # the user's choice (kept in ui_state)
-        self._view = VIEW_FILES if self._preferred_view == VIEW_SIZES else self._preferred_view  # opens on Drop
+        self._view = VIEW_FILES if self._preferred_view in _PAGE_VIEWS else self._preferred_view  # opens on Drop
         self._col_widths: dict[str, int] = {
             k: int(v) for k, v in (self._state.get("columns") or {}).items()
             if isinstance(v, int | float)}
@@ -297,6 +300,12 @@ class MainWindow(QMainWindow):
         self.central.addWidget(self.sizes)  # index 2: shown for the Sizes view, even with an empty list
         self.notice = NoticePane()
         self.central.addWidget(self.notice)  # index 3: a source with nothing to list
+        self.actions_view = ActionsView()  # index 4: pending actions of the source
+        self.actions_view.reveal_requested.connect(self._reveal_path)
+        self.actions_view.select_requested.connect(self._select_items)
+        self.actions_view.filter_changed.connect(self._on_actions_filter)
+        self.central.addWidget(self.actions_view)
+        self._pending_actions: list = []
 
         self.shortcuts = ShortcutsPanel()
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -311,9 +320,8 @@ class MainWindow(QMainWindow):
         center_box.setContentsMargins(0, 0, 0, 0)
         center_box.setSpacing(0)
         center_box.addWidget(self.banner)  # above the list/DropZone, which keeps all the room
-        self.change_banners = StructuralBanners()  # yellow: moves / folders to create, under the blue one
-        self.change_banners.reveal_requested.connect(self._reveal_path)
-        self.change_banners.select_requested.connect(self._select_items)
+        self.change_banners = PendingActionsBanner()  # yellow: "N actions pending", under the blue one
+        self.change_banners.review_requested.connect(lambda: self.set_view(VIEW_ACTIONS))
         center_box.addWidget(self.change_banners)
         self._structural_key: tuple | None = None
         self.load_bar = LoadBar()
@@ -973,28 +981,46 @@ class MainWindow(QMainWindow):
         self._update_structural()
 
     def _update_structural(self) -> None:
-        """Yellow banners: the non-rename operations of the source on screen (cached plan only)."""
+        """Pending actions of the source on screen (cached plan only): banner count and Actions page."""
         plan = self.session.plan
-        if plan is None or self._plan_stale or self._view == VIEW_SIZES:
-            if plan is None or self._view == VIEW_SIZES:
-                self.change_banners.set_changes([])
-                self._structural_key = None
-            return
-        key = (id(plan), len(plan.operations), self._source, self.session.user_edits.version,
-               sum(op.selected for op in plan.operations))
-        if key == self._structural_key:
-            return
-        self._structural_key = key
-        cached = self.session.structural_by_origin  # computed with the plan, off the UI thread
+        if plan is None:
+            self._pending_actions = []
+            self._structural_key = None
+        elif not self._plan_stale:
+            key = (id(plan), len(plan.operations), self._source, self.session.user_edits.version,
+                   sum(op.selected for op in plan.operations), id(self.session.actions_by_origin),
+                   len(self.session.items))
+            if key != self._structural_key:
+                self._structural_key = key
+                self._pending_actions = self._source_actions(plan)
+        self._refresh_pending_ui()
+
+    def _source_actions(self, plan) -> list:
+        cached = self.session.actions_by_origin  # computed with the plan, off the UI thread
+        kind, path = self._source
         if cached is not None:
-            kind, path = self._source
             slot = None if kind == SOURCE_DROPS else ALL_SHORTCUTS if kind == SOURCE_ALL else path or ALL_SHORTCUTS + "-"
-            self.change_banners.set_changes(cached.get(slot, []))
-            return
+            return list(cached.get(slot, []))
         accept = self._item_filter()  # no cache (plan built synchronously elsewhere): compute here
-        ids = {i.id for i in self.session.items if accept(i)}
+        items = [i for i in self.session.items if accept(i)]
+        ids = {i.id for i in items}
         shown = dataclasses.replace(plan, operations=[op for op in plan.operations if op.item_id in ids])
-        self.change_banners.set_changes(structural_changes(shown))
+        return [a for c in structural_changes(shown) for a in c.items] + alert_actions(
+            items, self.session.apply_alerts)
+
+    def _refresh_pending_ui(self) -> None:
+        """Banner (never on the Sizes / Actions pages) and the Actions page."""
+        self.change_banners.set_count(len(self._pending_actions), allowed=self._view not in _PAGE_VIEWS)
+        if self._view == VIEW_ACTIONS:
+            self.actions_view.set_actions(self._pending_actions)
+
+    def _sync_actions_filter(self) -> None:
+        kind, path = self._source
+        self.actions_view.set_filter(path if kind == SOURCE_SHORTCUT else None, drops=kind == SOURCE_DROPS)
+
+    def _on_actions_filter(self, path: object) -> None:
+        """The filter of the Actions page changed: select that shortcut in the sidebar."""
+        self.shortcuts.select_path(path if isinstance(path, str) else None)
 
     def _reveal_path(self, path: Path) -> None:
         target = path
@@ -1004,9 +1030,9 @@ class MainWindow(QMainWindow):
             QProcess.startDetached("open", ["-R", str(target)])
 
     def _select_items(self, ids: list[str]) -> None:
-        """Select the rows of ``ids`` in the list and open the folders that hold them."""
+        """Select the rows of ``ids`` in the Files list (switching to it) and open their folders."""
         if self._view != VIEW_FILES:
-            return
+            self.set_view(VIEW_FILES)
         selection = QItemSelection()
         last = self.model.columnCount() - 1
         first_index = None
@@ -1135,16 +1161,19 @@ class MainWindow(QMainWindow):
         unloaded = [b for b in self.session.bookmarks if b not in loaded
                     and (self._is_available(b) or self._has_cache(b))]
         offline = [p for p in self._offline_shortcuts() if counts.get(p)]
-        self.offline_bar.setVisible(bool(offline) and self._view != VIEW_SIZES)
+        self.offline_bar.setVisible(bool(offline) and self._view not in _PAGE_VIEWS)
         if len(offline) == 1:
             self.offline_bar.label.setText(f"{Path(offline[0]).name or offline[0]} offline — showing cached contents")
         else:
             self.offline_bar.label.setText(f"{len(offline)} shortcuts offline — showing cached contents")
-        self.load_bar.setVisible(kind == SOURCE_ALL and bool(unloaded) and self._view != VIEW_SIZES)
+        self.load_bar.setVisible(kind == SOURCE_ALL and bool(unloaded) and self._view not in _PAGE_VIEWS)
         n = len(unloaded)
         self.load_bar.label.setText(f"{n} shortcut{'s' if n != 1 else ''} not loaded yet")
         if self._view == VIEW_SIZES:
             self.central.setCurrentWidget(self.sizes)
+            return
+        if self._view == VIEW_ACTIONS:
+            self.central.setCurrentWidget(self.actions_view)
             return
         if kind == SOURCE_DROPS:
             self.central.setCurrentWidget(self.views if counts.get(None) else self.empty_state)
@@ -1412,14 +1441,17 @@ class MainWindow(QMainWindow):
         self.view_actions[VIEW_SIZES].setEnabled(sizes_ok)
         if self._view in _LIST_VIEWS:
             self.views.setCurrentIndex(index)
-        sizes = self._view == VIEW_SIZES
+        page = self._view in _PAGE_VIEWS
         for widget in (self.type_combo, self.status_combo, self.search):
-            widget.setEnabled(not sizes)  # they filter the lists, not the chart
-        self.act_find.setEnabled(not sizes)
-        self._filter_menu.setEnabled(not sizes)
+            widget.setEnabled(not page)  # they filter the lists, not the chart / the actions
+        self.act_find.setEnabled(not page)
+        self._filter_menu.setEnabled(not page)
+        if self._view == VIEW_ACTIONS:
+            self._sync_actions_filter()
         if sync_central:
             self._sync_central()
-        self.sizes.set_active(sizes)
+        self.sizes.set_active(self._view == VIEW_SIZES)
+        self._update_structural()  # banner hidden on the pages, shown again on the lists
 
     def set_view(self, view: str) -> None:
         """Switch between the files tree, the folders list and the sizes chart (not Sizes on Drop)."""
@@ -1453,6 +1485,7 @@ class MainWindow(QMainWindow):
         badges = {p: r.to_rename for p, r in records.items() if r is not None and not r.missing}
         tooltips = {p: shortcut_tooltip(p, r) for p, r in records.items() if r is not None}
         self.shortcuts.set_bookmarks(paths, badges, missing, tooltips)
+        self.actions_view.set_shortcuts(paths)
         self.sizes.refresh()  # no-op while another view is shown (reloaded when Sizes is opened)
         self._update_actions()
 

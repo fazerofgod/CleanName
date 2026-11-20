@@ -377,7 +377,7 @@ def win(qtbot, tmp_path: Path, lib) -> MainWindow:
 
 
 def test_sizes_segment_shortcut_and_menu(win: MainWindow) -> None:
-    assert VIEWS[-1] == "sizes" and win.segmented.buttons[2].text() == "Sizes"
+    assert VIEWS[2] == "sizes" and win.segmented.buttons[2].text() == "Sizes"
     assert win.view_actions["sizes"].shortcut().toString() == "Ctrl+3"
     assert win.view_actions["sizes"] in win.view_menu.actions()
     assert "Ctrl+3" in win.segmented.buttons[2].toolTip()
