@@ -61,7 +61,8 @@ def _index(window: MainWindow, name: str, column: int = 0):
             yield from walk(index)
 
     found = next(i for i in walk(window.proxy.index(-1, -1))
-                 if window.model.node_item(window.proxy.mapToSource(i)).source.name == name)
+                 if (window.model.node_item(window.proxy.mapToSource(i)) is not None  # virtual group rows
+                     and window.model.node_item(window.proxy.mapToSource(i)).source.name == name))
     return found.sibling(found.row(), column)
 
 
@@ -169,8 +170,11 @@ def test_folder_view_edit_changes_target(window: MainWindow, qtbot, dl: Path) ->
     model = window.folder_model
     row = next(r for r in range(model.rowCount()) if model.row_at(r).path.name == BB)
     assert model.setData(model.index(row, 1), "Breaking Bad (2008)/Season 02")
+    # the plan is refreshed by the worker after the debounce: wait for it
+    qtbot.waitUntil(lambda: any(i.target_path == dl / "Breaking Bad (2008)" / "Season 02"
+                                for i in window.session.items), timeout=10000)
+    qtbot.waitUntil(lambda: not window.is_busy, timeout=10000)
     assert window.session.pending_count > 0
-    assert any(i.target_path == dl / "Breaking Bad (2008)" / "Season 02" for i in window.session.items)
 
 
 # -- content type combo --------------------------------------------------------------------------
@@ -279,7 +283,7 @@ def test_verify_keeps_the_whole_content_of_the_shortcuts(window: MainWindow, qtb
     assert message.startswith("Verified 2 shortcuts · ") and "1 already compliant" in message
     assert window.shortcuts.badge_of(str(dl)) > 0 and window.shortcuts.badge_of(str(lib)) == 0  # verified, nothing to rename: green check
     assert window.shortcuts.selected_source() == ("all", None)  # Verify All from the drops opens All
-    assert window.apply_button.text() == f"Apply {window.session.pending_count} changes"
+    qtbot.waitUntil(lambda: window.apply_button.text() == f"Apply {window.session.pending_count} changes")
     assert window.session.pending_count > 0
 
 
@@ -320,7 +324,8 @@ def test_apply_end_to_end_then_undo(window: MainWindow, qtbot, tmp_path: Path, d
     monkeypatch.setattr(window, "_show_problems", lambda *a: dialogs.append(a[2]))
     _load(window, qtbot, dl)
     pending = window.session.pending_count
-    assert pending > 0 and window.apply_button.text() == f"Apply {pending} changes"
+    assert pending > 0
+    qtbot.waitUntil(lambda: window.apply_button.text() == f"Apply {pending} changes")
     assert window.apply_button.isEnabled() and window.act_apply.shortcut().toString() == "Ctrl+Return"
 
     with wait_worker(qtbot, window.worker.apply_finished):

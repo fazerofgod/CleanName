@@ -28,6 +28,7 @@ from PySide6.QtCore import (
     QThread,
     QTimer,
     Signal,
+    qVersion,
     Slot,
 )
 from PySide6.QtGui import QAction, QActionGroup, QGuiApplication
@@ -68,8 +69,8 @@ from cleanname.core.shortcut_state import (
     tooltip_text,
 )
 from cleanname.core.startup_findings import StartupFindings, collect_findings
-from cleanname.diagnostics import UiWatchdog, install_excepthook
-from cleanname.logging_setup import setup_logging
+from cleanname.diagnostics import UiWatchdog, install_crash_logging, install_excepthook
+from cleanname.logging_setup import error_log_path, log_session_start, setup_logging
 from cleanname.ui.cleanup_dialog import CleanupDialog
 from cleanname.ui.delegates import ContentTypeDelegate, RowDelegate
 from cleanname.ui.header import HeaderBar
@@ -170,6 +171,7 @@ class MainWindow(QMainWindow):
         self.session = Session(settings, settings_file=settings_file)
         self.history = history or HistoryStore()
         self._busy = False
+        self._collapsed_groups: set[str] = set()  # virtual show/season rows closed by the user
         self._plan_gen = 0  # generation of the last change that makes the plan obsolete
         self._plan_stale = False  # the plan is being (re)checked in the background: Apply says Checking…
         self._count_cache: tuple | None = None
@@ -242,6 +244,7 @@ class MainWindow(QMainWindow):
         self.proxy = ItemFilterProxy(self)
         self.proxy.setSourceModel(self.model)
         self.folder_model = FolderTableModel(self.session, self)
+        self.folder_model.set_deferred(True)  # names typed in the folders list are set by the worker too
         self.folder_proxy = FolderFilterProxy(self)
         self.folder_proxy.setSourceModel(self.folder_model)
         self.shortcut_state.prune(self.session.bookmarks)
@@ -363,6 +366,8 @@ class MainWindow(QMainWindow):
         self.act_settings = self._action("Settings…", self.open_preferences, "Ctrl+,",
                                          role=QAction.MenuRole.PreferencesRole)
         self.act_history = self._action("History…", self.show_history, "Ctrl+Shift+H")
+        self.act_open_error_log = self._action("Open Error Log", self.open_error_log)
+        self.act_show_logs = self._action("Show Logs in Finder", self.show_logs_in_finder)
         self.act_quit = self._action("Quit CleanName", self._quit, "Ctrl+Q", role=QAction.MenuRole.QuitRole)
 
         self.view_group = QActionGroup(self)
@@ -431,6 +436,7 @@ class MainWindow(QMainWindow):
         """Entries of the ☰ menu (None: separator). Add new ones here."""
         return [self.act_settings, self.act_history, self.act_undo, None,
                 self.act_clean, self.act_empty_quarantine, None,
+                self.act_open_error_log, self.act_show_logs, None,
                 self.act_toggle_sidebar, self.act_about]
 
     def _build_header_menu(self) -> QMenu:
@@ -735,6 +741,8 @@ class MainWindow(QMainWindow):
         self.tree.collapsed.connect(lambda idx: self._track_expansion(idx, False))
         self.model.edited.connect(self._on_files_edited)
         self.model.content_type_requested.connect(self._request_content_type)
+        self.model.name_requested.connect(self._request_name)
+        self.folder_model.name_requested.connect(self._request_name)
         self.folder_model.edited.connect(self._on_folders_edited)
         self.model.checks_changed.connect(self._on_checks_changed)
         self.folder_model.checks_changed.connect(self._on_checks_changed)
@@ -848,7 +856,13 @@ class MainWindow(QMainWindow):
         return out
 
     def _track_expansion(self, index: QModelIndex, expanded: bool) -> None:
-        if self._restoring or index.parent().isValid():
+        if self._restoring:
+            return
+        group = self.model.group_id(self.proxy.mapToSource(index))
+        if group is not None:  # virtual show/season rows are open unless the user closed them
+            (self._collapsed_groups.discard if expanded else self._collapsed_groups.add)(group)
+            return
+        if index.parent().isValid():
             return
         item = self.model.node_item(self.proxy.mapToSource(index))
         if item is not None:
@@ -870,8 +884,20 @@ class MainWindow(QMainWindow):
             for index, item in self._top_level_items():
                 if item.id in self._expanded and self.proxy.hasChildren(index):
                     self.tree.expand(index)
+            self._expand_groups(QModelIndex())
         finally:
             self._restoring = False
+
+    def _expand_groups(self, parent: QModelIndex) -> None:
+        """Open the virtual show/season rows (all levels) that the user did not close."""
+        for row in range(self.proxy.rowCount(parent)):
+            index = self.proxy.index(row, 0, parent)
+            group = self.model.group_id(self.proxy.mapToSource(index))
+            if group is None:
+                continue
+            if group not in self._collapsed_groups:
+                self.tree.expand(index)
+            self._expand_groups(index)
 
     # -- selection helpers -------------------------------------------------------------------
     @property
@@ -1238,6 +1264,24 @@ class MainWindow(QMainWindow):
         """
         self._invalidate_plan()
         self.worker.set_content_type(ids, key)
+
+    def open_error_log(self) -> None:
+        """Open error.log in Console.app (plain ``open`` when Console cannot be started)."""
+        path = error_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(exist_ok=True)
+        if not QProcess.startDetached("open", ["-a", "Console", str(path)]):
+            QProcess.startDetached("open", [str(path)])
+
+    def show_logs_in_finder(self) -> None:
+        folder = error_log_path().parent
+        folder.mkdir(parents=True, exist_ok=True)
+        QProcess.startDetached("open", [str(folder)])
+
+    def _request_name(self, item_id: str, name: str | None) -> None:
+        """Queue a manual-name edit: the row already shows it, the worker re-analyses then the plan is rebuilt."""
+        self._invalidate_plan()
+        self.worker.set_user_name(item_id, name)
 
     def _invalidate_plan(self) -> None:
         """The plan is obsolete: stop whatever checks it, mark Apply as checking, restart the debounce."""
@@ -2317,6 +2361,7 @@ def run_gui(argv: list[str], *, diagnostics: bool | None = None) -> int:
     exception hook; ``CLEANNAME_DEBUG=1`` turns on the DEBUG timings of the log.
     """
     setup_logging(logging.DEBUG if os.environ.get("CLEANNAME_DEBUG") else logging.INFO)
+    log_session_start(__version__, qVersion())
     if diagnostics is None:
         diagnostics = "PYTEST_CURRENT_TEST" not in os.environ
     app = QApplication.instance() or QApplication(["cleanname", *argv])
@@ -2332,6 +2377,7 @@ def run_gui(argv: list[str], *, diagnostics: bool | None = None) -> int:
     watchdog = None
     if diagnostics:
         install_excepthook()
+        install_crash_logging()
         watchdog = UiWatchdog(app)
         watchdog.start()
     try:

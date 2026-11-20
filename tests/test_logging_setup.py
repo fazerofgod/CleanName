@@ -21,5 +21,5 @@ def test_idempotent() -> None:
     setup_logging()
     first = list(logger.handlers)
     setup_logging()
-    assert len(first) - baseline == 2
+    assert len(first) - baseline == 3  # cleanname.log, stderr, error.log
     assert len(logger.handlers) == len(first)

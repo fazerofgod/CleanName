@@ -252,7 +252,11 @@ def test_tree_and_folder_rows(tmp_path: Path) -> None:
                          "the.matrix.1999.sample.mkv"}
     assert "the.matrix.1999.sample.mkv" not in roots  # a sample is a child of its movie
     assert "notes.txt" not in roots  # not part of the list (no group)
-    bb = [n for n in roots.values() if n.item.source.name.startswith("Breaking.Bad.S02E03")]
+    # episodes are listed under virtual show / season rows (by their target folder)
+    show = next(n for n in session.tree() if n.group is not None and n.item.source.name == "Breaking Bad (2008)")
+    season = next(c for c in show.children if c.item.source.name == "Season 02")
+    assert season.group is not None
+    bb = [n for n in season.children if n.item.source.name.startswith("Breaking.Bad.S02E03")]
     assert [c.item.source.suffix for c in bb[0].children] == [".srt"]
     session.refresh_plan()  # folder_rows never builds the plan on the caller's thread
     rows = session.folder_rows()

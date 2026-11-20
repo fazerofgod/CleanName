@@ -49,7 +49,9 @@ def _files(window: MainWindow) -> set[str]:
     def walk(parent):
         for row in range(window.proxy.rowCount(parent)):
             index = window.proxy.index(row, 0, parent)
-            names.add(window.model.node_item(window.proxy.mapToSource(index)).source.name)
+            item = window.model.node_item(window.proxy.mapToSource(index))
+            if item is not None:  # virtual show/season rows are not files
+                names.add(item.source.name)
             walk(index)
 
     walk(window.proxy.index(-1, -1))

@@ -59,7 +59,8 @@ def _index(window: MainWindow, name: str, column: int = 0):
             yield from walk(index)
 
     found = next(i for i in walk(window.proxy.index(-1, -1))
-                 if window.model.node_item(window.proxy.mapToSource(i)).source.name == name)
+                 if (window.model.node_item(window.proxy.mapToSource(i)) is not None  # virtual group rows
+                     and window.model.node_item(window.proxy.mapToSource(i)).source.name == name))
     return found.sibling(found.row(), column)
 
 
@@ -544,3 +545,65 @@ def test_source_click_is_instant_and_touches_no_disk_on_the_ui_thread(qtbot, mon
     assert calls == []
     assert elapsed < 0.25, f"clicking a shortcut took {elapsed * 1000:.0f} ms"
     assert win.model.counts(win._source)["total"] == 1250
+
+
+# -- episode name edit: never plans on the UI thread ----------------------------------------------------
+
+EPISODE = "Show.03.S01E02.1080p.WEB-DL-GRP.mkv"
+
+
+def test_episode_name_edit_is_instant_and_planned_by_the_worker(big_window: MainWindow, qtbot, monkeypatch) -> None:
+    win = big_window
+    meter = FsMeter(monkeypatch)
+    plans: list[str] = []
+    real = Session.refresh_plan
+
+    def spy(self, *args, **kwargs):
+        plans.append(threading.current_thread().name)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Session, "refresh_plan", spy)
+    index = _index(win, EPISODE, win.model.column_of("transformed"))
+    item = win.model.node_item(win.proxy.mapToSource(index))
+    source_index = win.proxy.mapToSource(index)
+
+    meter.active = True
+    started = time.perf_counter()
+    assert win.model.setData(source_index, "New name.mkv", Qt.ItemDataRole.EditRole)
+    seconds = time.perf_counter() - started
+    meter.active = False
+    assert seconds < 0.150, seconds
+    assert meter.main_calls == 0
+    assert plans == []  # nothing planned synchronously
+    assert win.model.data(source_index, Qt.ItemDataRole.DisplayRole) == "New name.mkv"
+    assert item.final_name == "New name.mkv"
+
+    qtbot.waitUntil(lambda: win.apply_button.text() != "Checking…", timeout=60000)
+    assert plans and threading.main_thread().name not in plans
+    assert win.session.plan is not None
+    assert any(op.target.name == "New name.mkv" for op in win.session.plan.operations)
+
+
+def test_concurrent_refresh_plan_calls_are_serialised(big_window: MainWindow, monkeypatch) -> None:
+    session = big_window.session
+    real = Session.build_plan
+    state = {"active": 0, "max": 0}
+    guard = threading.Lock()
+
+    def instrumented(self, *args, **kwargs):
+        with guard:
+            state["active"] += 1
+            state["max"] = max(state["max"], state["active"])
+        try:
+            time.sleep(0.05)
+            return real(self, *args, **kwargs)
+        finally:
+            with guard:
+                state["active"] -= 1
+
+    monkeypatch.setattr(Session, "build_plan", instrumented)
+    worker = threading.Thread(target=session.refresh_plan)
+    worker.start()
+    session.refresh_plan()  # "UI thread" call at the same time
+    worker.join(60)
+    assert state["max"] == 1

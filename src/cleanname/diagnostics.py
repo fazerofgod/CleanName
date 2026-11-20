@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from types import TracebackType
 
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QObject, QtMsgType, QTimer, qInstallMessageHandler
 
 from cleanname.core.config import logs_dir
 
@@ -30,6 +30,8 @@ class UiWatchdog:
     def __init__(self, parent: QObject | None = None, *, log_file: Path | None = None,
                  threshold: float = FREEZE_SECONDS, heartbeat_ms: int = HEARTBEAT_MS) -> None:
         self.log_file = log_file or logs_dir() / "cleanname.log"
+        # a freeze is also a failure: the same dump lands in error.log (unless a test pins log_file)
+        self.error_file: Path | None = logs_dir() / "error.log" if log_file is None else None
         self.threshold = threshold
         self.dumps = 0
         self._beat = time.monotonic()
@@ -64,16 +66,19 @@ class UiWatchdog:
                 self._dump(stalled)
 
     def _dump(self, stalled: float) -> None:
-        try:
-            self.log_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.log_file, "a", encoding="utf-8") as out:
-                out.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} WARNING cleanname.diagnostics: "
-                          f"UI thread blocked for {stalled:.1f} s, stacks of all threads:\n")
-                out.flush()
-                faulthandler.dump_traceback(file=out, all_threads=True)
-            self.dumps += 1
-        except Exception:  # noqa: BLE001 - diagnostics must never break the application
-            pass
+        for target in (self.log_file, self.error_file):
+            if target is None:
+                continue
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with open(target, "a", encoding="utf-8") as out:
+                    out.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} WARNING cleanname.diagnostics: "
+                              f"UI thread blocked for {stalled:.1f} s, stacks of all threads:\n")
+                    out.flush()
+                    faulthandler.dump_traceback(file=out, all_threads=True)
+            except Exception:  # noqa: BLE001 - diagnostics must never break the application
+                pass
+        self.dumps += 1
 
 
 def install_excepthook() -> None:
@@ -92,3 +97,36 @@ def install_excepthook() -> None:
             exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
 
     threading.excepthook = thread_hook
+
+
+_NOISE = ("Window move completed without beginning",)
+_QT_LEVELS = {
+    QtMsgType.QtWarningMsg: logging.WARNING,
+    QtMsgType.QtCriticalMsg: logging.ERROR,
+    QtMsgType.QtFatalMsg: logging.CRITICAL,
+}
+
+
+def qt_message_handler(mode: QtMsgType, context, message: str) -> None:
+    """Route Qt warnings, criticals and fatals to the log (debug/info messages are dropped)."""
+    level = _QT_LEVELS.get(mode)
+    if level is None or any(noise in message for noise in _NOISE):
+        return
+    where = f" ({context.file}:{context.line})" if getattr(context, "file", None) else ""
+    logging.getLogger("cleanname.qt").log(level, "%s%s", message, where)
+
+
+_fault_file = None  # kept open for the whole process: faulthandler writes to it on a hard crash
+
+
+def install_crash_logging(path: Path | None = None) -> None:
+    """Hard crashes (SIGSEGV, SIGABRT...) dump every stack into error.log; Qt messages are journaled."""
+    global _fault_file
+    target = path or logs_dir() / "error.log"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _fault_file = open(target, "a", encoding="utf-8")  # noqa: SIM115 - must outlive this call
+        faulthandler.enable(file=_fault_file, all_threads=True)
+    except Exception:  # noqa: BLE001 - diagnostics must never break the application
+        log.exception("faulthandler could not be enabled")
+    qInstallMessageHandler(qt_message_handler)

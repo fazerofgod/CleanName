@@ -33,4 +33,13 @@ if [ "$code" -ne 0 ]; then
   echo "Journal : $LOG_FILE"
   pause_and_exit "$code"
 fi
+
+# Normal quit: close this Terminal window (found by its tty). The closer is detached from the
+# terminal (setsid) so Terminal does not ask to terminate a running process.
+TTY_NAME=$(tty 2>/dev/null)
+if [ -n "$TTY_NAME" ] && [ "$TERM_PROGRAM" = "Apple_Terminal" ]; then
+  CLOSE_SCRIPT="tell application \"Terminal\" to close (every window whose tty of selected tab is \"$TTY_NAME\") saving no"
+  perl -MPOSIX -e 'POSIX::setsid(); select(undef, undef, undef, 0.4); exec "osascript", "-e", $ARGV[0]' \
+    "$CLOSE_SCRIPT" </dev/null >/dev/null 2>&1 &
+fi
 exit 0

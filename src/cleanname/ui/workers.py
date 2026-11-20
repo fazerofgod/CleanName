@@ -97,6 +97,7 @@ class AnalysisWorker(QObject):
     _request_undo_batch = Signal(object, str)
     _request_edit = Signal(str, object, object)
     _request_type = Signal(object, object)
+    _request_name = Signal(str, object)
     _request_plan = Signal(int)
     _request_cache = Signal(object)
     _request_delta = Signal(object)
@@ -119,6 +120,7 @@ class AnalysisWorker(QObject):
         self._request_undo_batch.connect(self._run_undo_batch)
         self._request_edit.connect(self._run_edit)
         self._request_type.connect(self._run_type)
+        self._request_name.connect(self._run_name)
         self._request_plan.connect(self._run_plan)
         self._request_cache.connect(self._run_cache)
         self._request_delta.connect(self._run_delta)
@@ -170,6 +172,10 @@ class AnalysisWorker(QObject):
     def set_content_type(self, ids: list[str], key: str | None) -> None:
         """Set the content type of ``ids`` and re-analyse their groups (no plan rebuild), queued."""
         self._request_type.emit(list(ids), key)
+
+    def set_user_name(self, item_id: str, name: str | None) -> None:
+        """Re-analyse the group of an item whose name the user typed (the row already shows it), queued."""
+        self._request_name.emit(item_id, name)
 
     def refresh_plan_later(self, generation: int) -> None:
         """Rebuild the whole plan unless a newer change arrives first; ``plan_ready`` reports it."""
@@ -340,6 +346,19 @@ class AnalysisWorker(QObject):
             self.type_applied.emit(EditResult(EDIT_CONTENT, touched, rows, elapsed))
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The content type change", exc)
+
+    @Slot(str, object)
+    def _run_name(self, item_id: str, name: str | None) -> None:
+        try:
+            started = time.perf_counter()
+            changed = self.session.set_user_name(item_id, name)
+            rows = self.session.tree()
+            touched = list(dict.fromkeys([item_id, *(i.id for i in changed)]))
+            elapsed = time.perf_counter() - started
+            log.debug("name edit on 1 item: %.1f ms", elapsed * 1000)
+            self.type_applied.emit(EditResult(EDIT_CONTENT, touched, rows, elapsed))
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            self._fail("The rename", exc)
 
     @Slot(int)
     def _run_plan(self, generation: int) -> None:

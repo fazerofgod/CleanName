@@ -45,7 +45,8 @@ def _index(win: MainWindow, name: str, column: int = 0):
             yield from walk(index)
 
     found = next(i for i in walk(win.proxy.index(-1, -1))
-                 if win.model.node_item(win.proxy.mapToSource(i)).source.name == name)
+                 if (win.model.node_item(win.proxy.mapToSource(i)) is not None  # virtual group rows
+                     and win.model.node_item(win.proxy.mapToSource(i)).source.name == name))
     return found.sibling(found.row(), column)
 
 

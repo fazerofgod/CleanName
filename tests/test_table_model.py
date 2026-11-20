@@ -46,7 +46,8 @@ def _find(model: FileTreeModel, name: str) -> QModelIndex:
             yield index
             yield from walk(index)
 
-    return next(i for i in walk(QModelIndex()) if model.node_item(i).source.name == name)
+    return next(i for i in walk(QModelIndex())
+                if model.node_item(i) is not None and model.node_item(i).source.name == name)
 
 
 def _col(model: FileTreeModel, index: QModelIndex, key: str) -> QModelIndex:
@@ -68,8 +69,9 @@ def test_columns_have_no_include_column_and_expose_content_type(session: Session
 
 def test_tree_parents_children_and_sample_is_a_child(session: Session) -> None:
     model = FileTreeModel(session)
+    # episodes sit under virtual show/season rows (node_item is None there): movies stay at the root
     roots = {model.node_item(model.index(r, 0)).source.name: model.index(r, 0)
-             for r in range(model.rowCount())}
+             for r in range(model.rowCount()) if model.node_item(model.index(r, 0)) is not None}
     assert f"{MATRIX}.mkv" in roots and "the.matrix.1999.sample.mkv" not in roots
     movie = roots[f"{MATRIX}.mkv"]
     kids = {model.node_item(model.index(r, 0, movie)).source.name for r in range(model.rowCount(movie))}
@@ -77,9 +79,10 @@ def test_tree_parents_children_and_sample_is_a_child(session: Session) -> None:
                     "the.matrix.1999.sample.mkv"}
     child = model.index(0, 0, movie)
     assert model.parent(child) == movie and model.rowCount(child) == 0
-    episode = roots["Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv"]
+    assert "Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv" not in roots
+    episode = _find(model, "Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv")
     assert model.rowCount(episode) == 1  # the .fr.srt
-    assert model.data(model.index(0, 0), ItemRole) is model.node_item(model.index(0, 0))
+    assert model.data(movie, ItemRole) is model.node_item(movie)
 
 
 def test_content_type_column_labels_and_editability(session: Session) -> None:
@@ -125,7 +128,8 @@ def test_ignore_removes_the_target_and_restructures_later(session: Session, qtbo
     assert item.status is ItemStatus.EXCLUDED and item.target_path is None
     with qtbot.waitSignal(model.modelReset, timeout=2000):  # structure change: deferred rebuild
         pass
-    roots = [model.node_item(model.index(r, 0)).source.name for r in range(model.rowCount())]
+    roots = [model.node_item(model.index(r, 0)).source.name for r in range(model.rowCount())
+             if model.node_item(model.index(r, 0)) is not None]  # virtual episode groups skipped
     assert "Gag Reel.mkv" in roots
 
 
@@ -184,8 +188,9 @@ def test_filter_proxy_text_type_status(session: Session) -> None:
     proxy.set_type_filter("episodes")
     assert proxy.rowCount() >= 1
     for r in range(proxy.rowCount()):
-        assert model.node_item(proxy.mapToSource(proxy.index(r, 0))).media_type.value == "episode" or \
-            proxy.rowCount(proxy.index(r, 0)) > 0
+        source = proxy.mapToSource(proxy.index(r, 0))
+        item = model.node_item(source)  # None: a virtual show group (kept for the episodes below it)
+        assert item is None or item.media_type.value == "episode" or proxy.rowCount(proxy.index(r, 0)) > 0
 
 
 def test_folder_rows_including_virtual(session: Session) -> None:

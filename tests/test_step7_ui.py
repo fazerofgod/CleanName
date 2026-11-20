@@ -47,7 +47,7 @@ def _walk(nodes):
 # -- status counter ------------------------------------------------------------------------------
 def test_counter_includes_children(window: MainWindow, qtbot, dl: Path) -> None:
     _load(window, qtbot, dl)
-    nodes = list(_walk(window.session.tree()))
+    nodes = [n for n in _walk(window.session.tree()) if n.group is None]  # virtual show rows are no items
     roots = {id(n) for n in window.session.tree()}
     children = [n for n in nodes if id(n) not in roots]
     assert children

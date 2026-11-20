@@ -110,12 +110,35 @@ class UserEdits:
         self.version += 1
 
 
+GROUP_PREFIX = "group:"
+_SEASON_DIR = re.compile(r"^(season\s*\d+|specials?)\b", re.IGNORECASE)
+
+
+def is_group_item(item: MediaItem) -> bool:
+    """Is ``item`` the stand-in of a virtual group row (never part of ``Session.items``)?"""
+    return item.id.startswith(GROUP_PREFIX)
+
+
+@dataclass(slots=True)
+class GroupInfo:
+    """What a virtual group row of the Files list shows: a target show or season folder."""
+
+    kind: str  # "show" or "season"
+    episodes: int = 0
+    will_create: bool = False  # the folder does not exist yet (the plan creates it)
+
+
 @dataclass(slots=True)
 class RowNode:
-    """A row of the list: a main video (or orphan file) with its extras and sidecars."""
+    """A row of the list: a main video (or orphan file) with its extras and sidecars.
+
+    A virtual group row (``group`` set) holds the episodes headed for one show or season folder;
+    its ``item`` is a stand-in, not a member of the session.
+    """
 
     item: MediaItem
     children: list[RowNode] = field(default_factory=list)
+    group: GroupInfo | None = None
 
 
 @dataclass(slots=True)
@@ -206,6 +229,8 @@ class Session:
         self.user_edits = UserEdits()
         #: items whose disk conflicts are not known yet (their group changed after the last plan)
         self.pending_check: set[str] = set()
+        #: serialises plan rebuilds: the worker and a stray caller never interleave
+        self._plan_lock = threading.RLock()
         #: is a shortcut folder reachable? The window plugs the volume monitor's cached answer in; the
         #: default asks the disk (a stale empty mountpoint of an unmounted NAS counts as unreachable)
         self.is_origin_available: Callable[[str], bool] = lambda origin: volumes.is_available(origin)
@@ -650,6 +675,34 @@ class Session:
             if extra not in changed:
                 changed.append(extra)
         return changed
+
+    def preview_user_name(self, item_id: str, name: str | None) -> list[MediaItem]:
+        """Show a manual name at once, without any disk access or plan work (UI thread).
+
+        Only the edited item (and its sidecars) is touched; the full re-analysis is
+        :meth:`set_user_name`, run later by the worker. The items are marked as pending a check.
+        """
+        item = next((i for i in self.items if i.id == item_id), None)
+        if item is None:
+            return []
+        raw = (name or "").strip()
+        opts = {"portable": self.settings.clean.portable_names,
+                "colon_replacement": self.settings.clean.colon_replacement}
+        if item.is_dir and self.mode is Mode.PLEX:
+            parts = [sanitize_component(p, **opts) for p in re.split(r"[\\/]+", raw)
+                     if p.strip() not in ("", ".", "..")]
+            clean = "/".join(parts)
+        else:
+            clean = sanitize_component(raw, **opts) if raw else ""
+        item.user_name = clean or None
+        affected = [item]
+        if clean and self.mode is Mode.PLEX:
+            self._apply_manual_names([item])
+            affected.extend(self.linked(item))
+        for member in affected:
+            self._conflicts.pop(member.id, None)
+            self.pending_check.add(member.id)
+        return affected
 
     def _fix_status_after_rename(self, item: MediaItem) -> None:
         if self.mode is Mode.ORGANIZE or item.status not in (ItemStatus.READY, ItemStatus.UNCHANGED):
@@ -1220,6 +1273,10 @@ class Session:
         ``cancel`` is polled between operations: :class:`PlanCancelled` is raised and the previous
         plan stays in place (the caller has a newer request to run).
         """
+        with self._plan_lock:
+            return self._refresh_plan_locked(cancel)
+
+    def _refresh_plan_locked(self, cancel: Callable[[], bool] | None) -> OperationPlan:
         started = time.perf_counter()
         saved = dict(self._conflicts)
         self._clear_conflicts()  # the old conflict messages must not leak into the new operations
@@ -1592,7 +1649,68 @@ class Session:
                 roots.append(node)
         for node in nodes.values():
             node.children.sort(key=lambda n: (n.item.parent_id is None, str(n.item.source).casefold()))
-        return roots
+        return self._group_episodes(roots)
+
+    def _group_episodes(self, roots: list[RowNode]) -> list[RowNode]:
+        """Episodes headed for the same show folder go under one virtual row (then one per season).
+
+        Only the target paths and the plan are read (no disk access): the rows are shown by where
+        the files will be, even when they are only moved there at Apply.
+        """
+        to_create = set(self.plan.dirs_to_create) if self.plan is not None else set()
+
+        def groupable(i: MediaItem) -> bool:
+            return (i.media_type is MediaType.EPISODE and i.target_path is not None
+                    and i.role.value == "video" and i.content_override != IGNORE
+                    and i.status is not ItemStatus.EXCLUDED and not i.ignored)
+
+        moved = {i.source: i.target_path for i in self.items if i.is_dir and _changes(i)}
+
+        def final_path(i: MediaItem) -> Path:
+            """Where the file ends up: its target, carried along by the folders renamed or moved above it."""
+            path = i.target_path  # type: ignore[assignment]
+            if moved:
+                for ancestor in i.target_path.parents:  # type: ignore[union-attr]
+                    new = moved.get(ancestor)
+                    if new is not None:
+                        path = new / path.relative_to(ancestor)
+            return path
+
+        shows: dict[Path, RowNode] = {}
+        seasons: dict[Path, RowNode] = {}
+        out: list[RowNode] = []
+        for node in roots:
+            item = node.item
+            if not groupable(item):
+                out.append(node)
+                continue
+            season_dir = final_path(item).parent
+            multi = bool(_SEASON_DIR.match(season_dir.name))
+            show_dir = season_dir.parent if multi else season_dir
+            show = shows.get(show_dir)
+            if show is None:
+                show = shows[show_dir] = self._group_row(show_dir, "show", item, show_dir in to_create)
+                out.append(show)
+            show.group.episodes += 1  # type: ignore[union-attr]
+            holder = show
+            if multi:
+                holder = seasons.get(season_dir)
+                if holder is None:
+                    holder = seasons[season_dir] = self._group_row(
+                        season_dir, "season", item, season_dir in to_create)
+                    show.children.append(holder)
+                holder.group.episodes += 1  # type: ignore[union-attr]
+            holder.children.append(node)
+        for holder in (*shows.values(), *seasons.values()):
+            holder.children.sort(key=lambda n: (n.group is None, str(
+                n.item.target_path or n.item.source).casefold() if n.group is None else n.item.source.name.casefold()))
+        return out
+
+    @staticmethod
+    def _group_row(folder: Path, kind: str, first: MediaItem, will_create: bool) -> RowNode:
+        stand_in = MediaItem(source=folder, id=f"{GROUP_PREFIX}{kind}:{folder}", is_dir=True,
+                             status=ItemStatus.UNCHANGED, origin=first.origin)
+        return RowNode(stand_in, [], GroupInfo(kind, 0, will_create))
 
     def folder_rows(self) -> list[FolderRow]:
         """Folders that change, then virtual rows for the folders the plan will create."""

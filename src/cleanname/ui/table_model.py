@@ -27,7 +27,7 @@ from PySide6.QtWidgets import QFileIconProvider
 
 from cleanname.core.inplace import CONTENT_TYPES
 from cleanname.core.models import ExtraCategory, FileRole, ItemStatus, MediaItem, MediaType
-from cleanname.core.session import FolderRow, RowNode, Session
+from cleanname.core.session import FolderRow, GroupInfo, RowNode, Session, is_group_item
 from cleanname.ui import style
 
 log = logging.getLogger(__name__)
@@ -135,6 +135,7 @@ _STATUS_FILTER_SETS = {
 
 
 IGNORED_LABEL = "Ignored"
+GROUP_NEW_NOTE = "will be created"  # virtual show/season row whose folder does not exist yet
 IGNORED_TOOLTIP = "Ignored by you"
 PENDING_CHECK_LABEL = "Checking…"  # disk conflicts of a group changed since the last plan: not known yet
 
@@ -323,10 +324,12 @@ def relative_label(path: Path, base: Path) -> str:
 # -- files tree ------------------------------------------------------------------------------
 
 class _Node:
-    __slots__ = ("item", "parent", "children", "row")
+    __slots__ = ("item", "parent", "children", "row", "group")
 
-    def __init__(self, item: MediaItem, parent: _Node | None, row: int) -> None:
+    def __init__(self, item: MediaItem, parent: _Node | None, row: int,
+                 group: GroupInfo | None = None) -> None:
         self.item = item
+        self.group = group  # set on a virtual show/season row (its item is a stand-in)
         self.parent = parent
         self.children: list[_Node] = []
         self.row = row
@@ -391,6 +394,8 @@ class FileTreeModel(QAbstractItemModel):
     edited = Signal()
     #: deferred mode: the content type of ``(item ids, key)`` is to be set by a background task
     content_type_requested = Signal(object, object)
+    #: deferred mode: (item id, name) typed by the user, re-analysed by the worker
+    name_requested = Signal(str, object)
     #: the selection (check boxes) changed: the Apply count must be recomputed
     checks_changed = Signal()
 
@@ -456,22 +461,32 @@ class FileTreeModel(QAbstractItemModel):
         self.reset(rows)
 
     def _build(self, row_node: RowNode, parent: _Node | None, row: int) -> _Node:
-        node = _Node(row_node.item, parent, row)
+        node = _Node(row_node.item, parent, row, row_node.group)
         self._by_id[row_node.item.id] = node
         node.children = [self._build(c, node, r) for r, c in enumerate(row_node.children)]
         return node
 
     @staticmethod
     def _compute_signature(rows: list[RowNode]) -> tuple:
-        return tuple((n.item.id, tuple(c.item.id for c in n.children)) for n in rows)
+        def sig(n: RowNode) -> tuple:
+            group = (n.group.episodes, n.group.will_create) if n.group is not None else None
+            return (n.item.id, group, tuple(sig(c) for c in n.children))
+
+        return tuple(sig(n) for n in rows)
 
     def set_editable(self, editable: bool) -> None:
         """Enable/disable editing (disabled while a task runs)."""
         self._editable = editable
 
     def node_item(self, index: QModelIndex | QPersistentModelIndex) -> MediaItem | None:
+        """The item of a row; None for a virtual group row (it is not an item of the session)."""
         node = index.internalPointer() if index.isValid() else None
-        return node.item if node is not None else None
+        return node.item if node is not None and node.group is None else None
+
+    def group_id(self, index: QModelIndex | QPersistentModelIndex) -> str | None:
+        """Id of a virtual group row, None for any other row."""
+        node = index.internalPointer() if index.isValid() else None
+        return node.item.id if node is not None and node.group is not None else None
 
     def index_of(self, item: MediaItem, column: int = 0) -> QModelIndex:
         node = self._by_id.get(item.id)
@@ -482,7 +497,7 @@ class FileTreeModel(QAbstractItemModel):
         return self.createIndex(node.row, column, node) if node is not None else QModelIndex()
 
     def top_level_items(self) -> list[MediaItem]:
-        return [n.item for n in self._roots]
+        return [n.item for n in self._roots if n.group is None]
 
     def problem_roots(self) -> list[MediaItem]:
         """Parent rows that must be shown expanded (a child or itself needs review or has a conflict)."""
@@ -493,8 +508,8 @@ class FileTreeModel(QAbstractItemModel):
 
     def counts(self, source: tuple[str | None, str | None] = (None, None)) -> dict[str, int]:
         """Rows per status; ``source`` (kind, path) restricts them to one source (see origin_matches)."""
-        items = [n.item for n in self._by_id.values()  # every row, children included
-                 if origin_matches(*source, n.item.origin)]
+        items = [n.item for n in self._by_id.values()  # every row, children included (not groups)
+                 if n.group is None and origin_matches(*source, n.item.origin)]
         count = lambda *s: sum(1 for i in items if i.status in s)  # noqa: E731
         return {"total": len(items), "ready": count(ItemStatus.READY),
                 "review": count(ItemStatus.REVIEW),
@@ -506,7 +521,8 @@ class FileTreeModel(QAbstractItemModel):
         out: dict[str, MediaItem] = {}
 
         def walk(node: _Node) -> None:
-            out[node.item.id] = node.item
+            if node.group is None:
+                out[node.item.id] = node.item
             for child in node.children:
                 walk(child)
 
@@ -530,16 +546,23 @@ class FileTreeModel(QAbstractItemModel):
             parent = self.createIndex(node.parent.row, 0, node.parent) if node.parent else QModelIndex()
             self.dataChanged.emit(self.index(node.row, 0, parent), self.index(node.row, last, parent))
 
-    def refresh_all(self) -> None:
-        """One dataChanged per sibling group (cheap, whatever the number of rows)."""
-        last = len(FILE_COLUMNS) - 1
+    def _emit_levels(self, last_column: int, roles: list | None = None) -> None:
+        """One dataChanged per sibling group, at every level (cheap, whatever the number of rows)."""
+        extra = [roles] if roles else []
         if self._roots:
-            self.dataChanged.emit(self.index(0, 0), self.index(len(self._roots) - 1, last))
-        for node in self._roots:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self._roots) - 1, last_column), *extra)
+        stack = list(self._roots)
+        while stack:
+            node = stack.pop()
             if node.children:
                 parent = self.createIndex(node.row, 0, node)
                 self.dataChanged.emit(self.index(0, 0, parent),
-                                      self.index(len(node.children) - 1, last, parent))
+                                      self.index(len(node.children) - 1, last_column, parent), *extra)
+                stack.extend(node.children)
+
+    def refresh_all(self) -> None:
+        """One dataChanged per sibling group (cheap, whatever the number of rows)."""
+        self._emit_levels(len(FILE_COLUMNS) - 1)
 
     # -- selection (check boxes) ---------------------------------------------------------------
     def _owners(self, nodes: list[_Node], include_children: bool = True) -> list[MediaItem]:
@@ -548,6 +571,9 @@ class FileTreeModel(QAbstractItemModel):
         stack = list(nodes)
         while stack:
             node = stack.pop()
+            if node.group is not None:  # a group row only carries its episodes' checks
+                stack.extend(node.children)
+                continue
             owner = self.session.check_owner(node.item, self._items)
             if owner.id not in found and self.session.is_checkable(owner, self._items):
                 found[owner.id] = owner
@@ -559,26 +585,25 @@ class FileTreeModel(QAbstractItemModel):
                              include_children: bool = True) -> Qt.CheckState | None:
         """Tri-state of the rows of ``items`` (and their children); None when nothing is checkable."""
         nodes = [n for n in (self._by_id.get(i.id) for i in items) if n is not None]
+        return self._check_state_of_nodes(nodes, include_children)
+
+    def _check_state_of_nodes(self, nodes: list[_Node], include_children: bool = True) -> Qt.CheckState | None:
         owners = self._owners(nodes, include_children)
         return to_check_state([self.session.is_checked(o, self._items) for o in owners])
 
     def set_items_checked(self, items: list[MediaItem], value: bool, *,
                           include_children: bool = True) -> None:
         """Check or uncheck the rows of ``items`` and their children (a parent acts on its children)."""
-        self.session.set_checked(self.subtree_items(items) if include_children else items, value)
+        grouped = [i for i in items if is_group_item(i)]
+        plain = [i for i in items if not is_group_item(i)]
+        chosen = self.subtree_items(items) if include_children else [*plain, *self.subtree_items(grouped)]
+        self.session.set_checked([i for i in chosen if not is_group_item(i)], value)
         self.refresh_checks()
         self.checks_changed.emit()
 
     def refresh_checks(self) -> None:
         """Repaint every check box (one dataChanged per sibling group)."""
-        roles = [Qt.ItemDataRole.CheckStateRole]
-        if self._roots:
-            self.dataChanged.emit(self.index(0, 0), self.index(len(self._roots) - 1, 0), roles)
-        for node in self._roots:
-            if node.children:
-                parent = self.createIndex(node.row, 0, node)
-                self.dataChanged.emit(self.index(0, 0, parent),
-                                      self.index(len(node.children) - 1, 0, parent), roles)
+        self._emit_levels(0, [Qt.ItemDataRole.CheckStateRole])
 
     def _after_edit(self, changed: list[MediaItem]) -> None:
         self.session.refresh_plan()
@@ -603,6 +628,11 @@ class FileTreeModel(QAbstractItemModel):
     def set_user_name(self, item: MediaItem, name: str | None) -> bool:
         if not self._editable:
             return False
+        if self._deferred:  # the row shows the name now; the group is re-analysed by the worker
+            self.refresh_items(self.session.preview_user_name(item.id, name))
+            self.name_requested.emit(item.id, name)
+            self.edited.emit()
+            return True
         self._after_edit(self.session.set_user_name(item.id, name))
         return True
 
@@ -661,6 +691,10 @@ class FileTreeModel(QAbstractItemModel):
             return Qt.ItemFlag.NoItemFlags
         flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
         key = FILE_COLUMNS[index.column()]
+        if index.internalPointer().group is not None:  # virtual show/season row: only its check box
+            if self._editable and key == COL_ORIGINAL and self._owners([index.internalPointer()]):
+                flags |= Qt.ItemFlag.ItemIsUserCheckable
+            return flags
         item = index.internalPointer().item
         if (self._editable and key == COL_TRANSFORMED) or (
                 (self._editable or self._pending) and key == COL_CONTENT and is_video(item)):
@@ -679,6 +713,8 @@ class FileTreeModel(QAbstractItemModel):
             self.set_items_checked([index.internalPointer().item], is_checked_value(value))
             return True
         if role != Qt.ItemDataRole.EditRole:
+            return False
+        if index.internalPointer().group is not None:
             return False
         item = index.internalPointer().item
         key = FILE_COLUMNS[index.column()]
@@ -702,6 +738,8 @@ class FileTreeModel(QAbstractItemModel):
             return None
         item: MediaItem = index.internalPointer().item
         key = FILE_COLUMNS[index.column()]
+        if index.internalPointer().group is not None:
+            return self._group_data(index.internalPointer(), key, role)
         if role == ItemRole:
             return item
         if role == SortRole:
@@ -754,6 +792,41 @@ class FileTreeModel(QAbstractItemModel):
             screen = QGuiApplication.primaryScreen()
             ratio = screen.devicePixelRatio() if screen else 2.0
             return style.status_pixmap(style.status_color(item.status, palette), ratio)
+        return None
+
+    def _group_data(self, node: _Node, key: str, role: int):
+        """Cells of a virtual show/season row: folder name, episode badge, « will be created » note."""
+        group = node.group
+        assert group is not None
+        name = node.item.source.name
+        if role == SortRole:
+            return name.casefold() if key in (COL_ORIGINAL, COL_TRANSFORMED) else ""
+        if role == Qt.ItemDataRole.DisplayRole:
+            if key == COL_ORIGINAL:
+                return name
+            if key == COL_TRANSFORMED:
+                return f"{name}  ·  {GROUP_NEW_NOTE}" if group.will_create else name
+            return None
+        if role == Qt.ItemDataRole.CheckStateRole:
+            return self._check_state_of_nodes([node]) if key == COL_ORIGINAL else None
+        if role == LinkedCountRole:
+            return group.episodes if key == COL_ORIGINAL else 0
+        if role == Qt.ItemDataRole.ToolTipRole:
+            lines = [f"{'Show' if group.kind == 'show' else 'Season'} folder: {node.item.source}",
+                     f"{group.episodes} episode{'s' if group.episodes != 1 else ''}"]
+            if group.will_create:
+                lines.append(GROUP_NEW_NOTE.capitalize())
+            return "\n".join(lines)
+        if role == Qt.ItemDataRole.BackgroundRole:
+            return style.parent_tint(style.current_theme())
+        if role == Qt.ItemDataRole.FontRole and key in (COL_ORIGINAL, COL_TRANSFORMED):
+            font = QFont()
+            font.setWeight(QFont.Weight.Bold)
+            return font
+        if role == Qt.ItemDataRole.DecorationRole and key == COL_ORIGINAL:
+            return file_icon(node.item.source, True)
+        if role == ItemRole:
+            return node.item
         return None
 
     @staticmethod
@@ -878,13 +951,16 @@ class ItemFilterProxy(QSortFilterProxyModel):
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex | QPersistentModelIndex) -> bool:
         model = self.sourceModel()
         index = model.index(source_row, 0, source_parent)
+        if isinstance(model, FileTreeModel) and model.group_id(index) is not None:
+            # a virtual show/season row stays while one of its rows is accepted
+            return any(self.filterAcceptsRow(r, index) for r in range(model.rowCount(index)))
         item = model.node_item(index) if isinstance(model, FileTreeModel) else None
         if item is None:
             return True
         if self._text:
             chain, probe = [item], source_parent
             while probe.isValid():
-                chain.append(model.node_item(probe))
+                chain.append(model.node_item(probe) or probe.data(ItemRole))  # a group row: its folder name
                 probe = probe.parent()
             if not any(self._text_matches(i) for i in chain):
                 return False
@@ -917,15 +993,22 @@ class FolderTableModel(QAbstractTableModel):
     edited = Signal()
     #: the selection (check boxes) changed: the Apply count must be recomputed
     checks_changed = Signal()
+    #: deferred mode: (item id, name) typed by the user, re-analysed by the worker
+    name_requested = Signal(str, object)
 
     def __init__(self, session: Session, parent=None) -> None:
         super().__init__(parent)
         self.session = session
+        self._deferred = False
         self._rows: list[FolderRow] = []
         self._editable = True
         self._checks: dict[str, bool] = {}  # folder item id -> checked (checkable folders only)
         self._bases: dict[Path, Path] = {}  # created folder -> nearest folder that already exists
         self.reset()
+
+    def set_deferred(self, deferred: bool) -> None:
+        """Deferred mode: name edits are requested through a signal; the plan is never run here."""
+        self._deferred = deferred
 
     @staticmethod
     def columns() -> list[str]:
@@ -1040,6 +1123,13 @@ class FolderTableModel(QAbstractTableModel):
     def set_user_name(self, item: MediaItem, name: str | None) -> bool:
         if not self._editable:
             return False
+        if self._deferred:  # shown now; the worker re-analyses, the list is rebuilt when it is done
+            self.session.preview_user_name(item.id, name)
+            if self._rows:
+                self.dataChanged.emit(self.index(0, 0), self.index(len(self._rows) - 1, len(FOLDER_COLUMNS) - 1))
+            self.name_requested.emit(item.id, name)
+            self.edited.emit()
+            return True
         self.session.set_user_name(item.id, name)
         self.session.refresh_plan()
         QTimer.singleShot(0, self.reset)  # the list of folders may have changed
