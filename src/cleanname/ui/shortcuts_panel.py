@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QModelIndex, QPersistentModelIndex, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QModelIndex, QPersistentModelIndex, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -36,6 +37,9 @@ SOURCE_ALL = "all"
 SOURCE_SHORTCUT = "shortcut"
 Source = tuple[str, str | None]  # ("drops", None), ("all", None) or ("shortcut", path)
 _ROW_HEIGHT = 32
+_REFRESH_SIZE = 16
+_REFRESH_SLOT = 22  # width reserved at the right of a shortcut row
+REFRESH_TOOLTIP = "Refresh this shortcut"
 
 
 CHECK_TEXT = "✓"
@@ -51,6 +55,13 @@ class _ShortcutDelegate(QStyledItemDelegate):
     Result: a gradient pill with the count to rename, a green check when nothing is to be renamed,
     an orange "missing" pill when the folder is gone; nothing for a shortcut never verified.
     """
+
+    @staticmethod
+    def refresh_rect(row: QRect) -> QRect:
+        """Click zone of the refresh icon of a shortcut row (right edge of the row)."""
+        r = QRectF(row).adjusted(2, 2, -2, -2)
+        return QRect(int(r.right() - 8 - _REFRESH_SIZE), int(r.center().y() - _REFRESH_SIZE / 2),
+                     _REFRESH_SIZE, _REFRESH_SIZE)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem,
               index: QModelIndex | QPersistentModelIndex) -> None:
@@ -74,6 +85,14 @@ class _ShortcutDelegate(QStyledItemDelegate):
             icon.paint(painter, QRect(int(left), int(row.center().y()) - 9, 18, 18), mode=mode)
         left += 26
         right = row.right() - 8
+        if index.data(PathRole) and not missing:  # shortcut row: refresh icon, hover or selected
+            if selected or bool(option.state & QStyle.StateFlag.State_MouseOver):
+                tint = QColor("#ffffff") if selected else theme.dim
+                if not getattr(self.parent(), "refresh_enabled", True):
+                    tint = QColor(tint)
+                    tint.setAlphaF(0.4)
+                style.paint_refresh_icon(painter, QRectF(self.refresh_rect(option.rect)), tint)
+            right -= _REFRESH_SLOT
         small = QFont(option.font)
         small.setPointSizeF(max(option.font.pointSizeF() - 1.5, 8))
         small.setWeight(QFont.Weight.DemiBold)
@@ -108,6 +127,48 @@ class _ShortcutDelegate(QStyledItemDelegate):
         return QSize(option.rect.width(), _ROW_HEIGHT)
 
 
+class _ShortcutList(QListWidget):
+    """Shortcut list: the refresh icon of a row is its own click zone (the selection is untouched)."""
+
+    refresh_clicked = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.refresh_enabled = True
+        self._armed: str | None = None
+        self.setMouseTracking(True)  # hover shows the icon
+
+    def _refresh_hit(self, pos: QPoint) -> str | None:
+        item = self.itemAt(pos)
+        if item is None or not item.data(PathRole) or item.data(MissingRole):
+            return None
+        rect = _ShortcutDelegate.refresh_rect(self.visualItemRect(item))
+        return item.data(PathRole) if rect.adjusted(-3, -3, 3, 3).contains(pos) else None
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._refresh_hit(event.position().toPoint()):
+            self._armed = self._refresh_hit(event.position().toPoint())
+            event.accept()
+            return
+        self._armed = None
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        armed, self._armed = self._armed, None
+        if armed is not None:
+            event.accept()
+            if self._refresh_hit(event.position().toPoint()) == armed and self.refresh_enabled:
+                self.refresh_clicked.emit(armed)
+            return
+        super().mouseReleaseEvent(event)
+
+    def viewportEvent(self, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.ToolTip and self._refresh_hit(event.pos()):
+            QToolTip.showText(event.globalPos(), REFRESH_TOOLTIP, self.viewport())
+            return True
+        return super().viewportEvent(event)
+
+
 class ShortcutsPanel(QWidget):
     """Source list: Drop Files or Folders, then the bookmarked folders ("Shortcuts", with All) with
     add/remove buttons and Verify All; accepts dropped folders. One source is selected at a time."""
@@ -117,6 +178,7 @@ class ShortcutsPanel(QWidget):
     verify_requested = Signal(list)  # paths to verify (empty: all)
     folders_dropped = Signal(list)  # list[Path]
     shortcut_selected = Signal(object)  # the selected source: ("drops", None), ("all", None), ("shortcut", path)
+    refresh_requested = Signal(str)  # click on the refresh icon of a shortcut
     reveal_requested = Signal(str)
     clean_requested = Signal(str)
 
@@ -157,7 +219,7 @@ class ShortcutsPanel(QWidget):
         for button in (self.add_button, self.remove_button):
             header.addWidget(button)
         layout.addLayout(header)
-        self.list = QListWidget()
+        self.list = _ShortcutList()
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.list.setItemDelegate(_ShortcutDelegate(self.list))
         self.list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
@@ -171,6 +233,7 @@ class ShortcutsPanel(QWidget):
         self.add_button.clicked.connect(self.add_requested)
         self.remove_button.clicked.connect(lambda: self.remove_requested.emit(self.selected_paths()))
         self.verify_button.clicked.connect(lambda: self.verify_requested.emit([]))
+        self.list.refresh_clicked.connect(self.refresh_requested)
         self.list.currentItemChanged.connect(self._on_current_changed)
         self.drop_list.currentItemChanged.connect(self._on_drop_current_changed)
         self.list.itemSelectionChanged.connect(self._update_buttons)
@@ -323,6 +386,8 @@ class ShortcutsPanel(QWidget):
     def set_enabled_actions(self, enabled: bool) -> None:
         """Buttons follow the busy state of the window (Verify needs at least one shortcut)."""
         self._enabled = enabled
+        self.list.refresh_enabled = enabled
+        self.list.viewport().update()
         self._update_buttons()
 
     def paintEvent(self, _event) -> None:  # noqa: N802

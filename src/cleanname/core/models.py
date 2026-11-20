@@ -232,6 +232,8 @@ class MediaItem:
     #: where the item comes from: None for a dropped or added file/folder, else the path of the
     #: shortcut whose verification listed it
     origin: str | None = None
+    #: set by the session: the user ignores this item (or a folder above it): never proposed
+    ignored: bool = False
 
     @property
     def final_name(self) -> str:

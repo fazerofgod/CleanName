@@ -82,6 +82,8 @@ class AnalysisWorker(QObject):
     undo_finished = Signal(object)  # ExecutionReport | None
     edit_finished = Signal(object)  # EditResult (reset names, remove)
     type_applied = Signal(object)  # EditResult of a content-type change (plan not rebuilt yet)
+    cache_loaded = Signal(object)  # list[str]: shortcuts listed from the cache
+    delta_applied = Signal(object)  # list[str]: shortcuts updated from a diff
     plan_ready = Signal(int)  # generation of a finished full plan (stale ones are never reported)
     finished = Signal(bool)  # cancelled
     failed = Signal(str)
@@ -95,6 +97,8 @@ class AnalysisWorker(QObject):
     _request_edit = Signal(str, object, object)
     _request_type = Signal(object, object)
     _request_plan = Signal(int)
+    _request_cache = Signal(object)
+    _request_delta = Signal(object)
 
     def __init__(self, session: Session, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -114,6 +118,8 @@ class AnalysisWorker(QObject):
         self._request_edit.connect(self._run_edit)
         self._request_type.connect(self._run_type)
         self._request_plan.connect(self._run_plan)
+        self._request_cache.connect(self._run_cache)
+        self._request_delta.connect(self._run_delta)
 
     # -- UI-thread API -----------------------------------------------------------------------
     def add_paths(self, paths: list[Path], allow_exceed_limit: bool = False,
@@ -130,6 +136,16 @@ class AnalysisWorker(QObject):
         """Verify ``bookmarks`` (None: all of them)."""
         self._cancel.clear()
         self._request_verify.emit(None if bookmarks is None else list(bookmarks))
+
+    def load_cache(self, shortcuts: list[str]) -> None:
+        """List the cached content of shortcuts (no parsing)."""
+        self._cancel.clear()
+        self._request_cache.emit(list(shortcuts))
+
+    def apply_deltas(self, deltas: list) -> None:
+        """Update shortcuts from (shortcut, CacheDiff) pairs: only additions and changes are analysed."""
+        self._cancel.clear()
+        self._request_delta.emit(list(deltas))
 
     def apply(self, history: HistoryStore, item_filter: Callable[[MediaItem], bool] | None = None,
               cleanup_roots: list[Path] | None = None) -> None:
@@ -324,6 +340,34 @@ class AnalysisWorker(QObject):
             log.debug("plan refresh %d abandoned (a newer change arrived)", generation)
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The plan check", exc)
+
+    @Slot(object)
+    def _run_cache(self, shortcuts: list[str]) -> None:
+        try:
+            loaded = self.session.load_cached(shortcuts)
+            if loaded:
+                self.session.refresh_plan()
+            self.cache_loaded.emit(loaded)
+            self.finished.emit(False)
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            self._fail("Loading the cache", exc)
+
+    @Slot(object)
+    def _run_delta(self, deltas: list) -> None:
+        try:
+            done: list[str] = []
+            for shortcut, diff in deltas:
+                if self._cancel.is_set():
+                    break
+                if self.session.apply_cache_diff(shortcut, diff, cancel=self._cancel):
+                    done.append(shortcut)
+            if done:
+                self.session.refresh_plan()  # the plan is recalculated once, in the background
+                self.session.save_analysis_cache(done)
+            self.delta_applied.emit(done)
+            self.finished.emit(self._cancel.is_set())
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            self._fail("The update", exc)
 
     @Slot(object)
     def _run_verify(self, bookmarks: list[str] | None) -> None:
@@ -540,14 +584,17 @@ class IndexWorker(QObject):
 
     progress = Signal(str, int, str)  # shortcut, entries so far, current path (at most every 0.1 s)
     shortcut_indexed = Signal(object)  # IndexResult
+    cache_diff = Signal(str, object)  # shortcut, CacheDiff: what changed since its analysis was cached
     finished = Signal(bool)  # cancelled
     failed = Signal(str)
 
     _request_index = Signal(object)
 
-    def __init__(self, index: LibraryIndex, parent: QObject | None = None) -> None:
+    def __init__(self, index: LibraryIndex, parent: QObject | None = None, *,
+                 diff_of: Callable[[str, LibraryIndex], object] | None = None) -> None:
         super().__init__(parent)
         self.index_store = index
+        self._diff_of = diff_of  # compares the fresh index with the analysis cache (read-only)
         self._cancel = threading.Event()
         self._last_emit = 0.0
         self._request_index.connect(self._run_index)
@@ -576,6 +623,10 @@ class IndexWorker(QObject):
                     cancelled = True
                     break
                 self.shortcut_indexed.emit(result)
+                if result.complete and self._diff_of is not None:
+                    diff = self._diff_of(shortcut, self.index_store)
+                    if diff is not None and not diff.empty:
+                        self.cache_diff.emit(shortcut, diff)
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             log.exception("indexing failed")
             self.failed.emit(f"Indexing failed ({type(exc).__name__}): {exc}")

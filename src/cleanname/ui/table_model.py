@@ -121,6 +121,7 @@ TYPE_FILTERS = [
 STATUS_FILTERS = [
     ("All statuses", "all"), ("To rename", "to_rename"), ("Ready", "ready"), ("Needs review", "review"),
     ("Conflicts & errors", "problems"), ("Unchanged", "unchanged"), ("Excluded", "excluded"),
+    ("Ignored", "ignored"),
 ]
 _STATUS_FILTER_SETS = {
     "to_rename": {ItemStatus.READY, ItemStatus.REVIEW, ItemStatus.CONFLICT},
@@ -132,6 +133,8 @@ _STATUS_FILTER_SETS = {
 }
 
 
+IGNORED_LABEL = "Ignored"
+IGNORED_TOOLTIP = "Ignored by you"
 PENDING_CHECK_LABEL = "Checking…"  # disk conflicts of a group changed since the last plan: not known yet
 
 
@@ -632,7 +635,7 @@ class FileTreeModel(QAbstractItemModel):
     # -- data --------------------------------------------------------------------------------
     @staticmethod
     def _dimmed(item: MediaItem) -> bool:
-        return item.status in (ItemStatus.UNCHANGED, ItemStatus.EXCLUDED)
+        return item.ignored or item.status in (ItemStatus.UNCHANGED, ItemStatus.EXCLUDED)
 
     def data(self, index: QModelIndex | QPersistentModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
@@ -671,6 +674,7 @@ class FileTreeModel(QAbstractItemModel):
             if self._dimmed(item):
                 font = QFont()
                 font.setItalic(True)
+                font.setStrikeOut(item.ignored and key in (COL_ORIGINAL, COL_TRANSFORMED))
                 return font
             return None
         if role == Qt.ItemDataRole.DecorationRole and key == COL_ORIGINAL:
@@ -692,7 +696,7 @@ class FileTreeModel(QAbstractItemModel):
         if key == COL_CONTENT:
             return content_label(item)
         if key == COL_STATUS:
-            return status_label(item.status)
+            return IGNORED_LABEL if item.ignored else status_label(item.status)
         if key == COL_CONFIDENCE:
             return confidence_label(item.confidence)
         if key == COL_WARNINGS:
@@ -702,6 +706,8 @@ class FileTreeModel(QAbstractItemModel):
 
     @staticmethod
     def _tooltip(item: MediaItem, key: str) -> str | None:
+        if item.ignored and key in (COL_ORIGINAL, COL_TRANSFORMED, COL_STATUS):
+            return IGNORED_TOOLTIP
         if key == COL_CONFIDENCE:
             return f"{round(item.confidence * 100)}%"
         if key == COL_WARNINGS:
@@ -820,6 +826,10 @@ class ItemFilterProxy(QSortFilterProxyModel):
         if self._path is not None and not path_is_under(item.source, self._path):
             return False
         if self._type != "all" and type_filter_key(item) != self._type:
+            return False
+        if self._status == "ignored":
+            return item.ignored
+        if self._status == "excluded" and item.ignored:
             return False
         return not (self._status != "all"
                     and item.status not in _STATUS_FILTER_SETS.get(self._status, set()))

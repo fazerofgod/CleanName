@@ -259,3 +259,10 @@ def find_content_duplicates(
                 by_hash.setdefault(digest, []).append(item)
         groups.extend(g for g in by_hash.values() if len(g) > 1)
     return groups
+
+
+def is_filtered_name(name: str, settings: Settings) -> bool:
+    """True when the scanner skips an entry of that name (hidden, excluded pattern)."""
+    if name.startswith(".") and not settings.scan.include_hidden:
+        return True
+    return any(fnmatch.fnmatchcase(name, p) for p in settings.scan.exclude_patterns)

@@ -26,7 +26,10 @@ from cleanname.core.cleanup import (
 from cleanname.core.cleanup import detect as cleanup_detect
 from cleanname.core.history import KIND_APPLY, KIND_CLEANUP, KIND_UNDO, BatchSummary, HistoryStore
 from cleanname.core.inplace import IGNORE, analyze_plex, is_valid_override, split_override
+from cleanname.core.analysis_cache import (
+    ROOT_REL, AnalysisCache, CacheDiff, CacheRow, compute_diff, config_fingerprint, item_from_data, item_to_data)
 from cleanname.core.library_index import LibraryIndex
+from cleanname.core.user_edits import SavedEdit, UserEditsStore
 from cleanname.core.models import (
     ExtraCategory,
     FileRole,
@@ -43,7 +46,7 @@ from cleanname.core.plex import build_sidecar_target
 from cleanname.core.planner import build_plan, protected_dirs_for
 from cleanname.core.rename_rules import Rule
 from cleanname.core.shortcut_state import ShortcutRecord, now_iso
-from cleanname.core.scanner import ScanResult, scan
+from cleanname.core.scanner import ScanResult, is_filtered_name, scan
 
 log = logging.getLogger(__name__)
 
@@ -135,6 +138,9 @@ class Session:
                  library_index: LibraryIndex | None = None) -> None:
         self.settings = settings
         self._library_index = library_index  # injected, or created on first use
+        self._cache: AnalysisCache | None = None  # analysed content of the shortcuts (created on first use)
+        self._cache_blanks: dict[str, dict[str, CacheRow]] = {}  # scanned entries that gave no item
+        self._edits_store: UserEditsStore | None = None  # persisted user edits, created on first use
         self.settings_file = settings_file  # None: default settings path
         self.plan: OperationPlan | None = None
         self.pending_count = 0
@@ -166,6 +172,252 @@ class Session:
         if self._library_index is None:
             self._library_index = LibraryIndex()
         return self._library_index
+
+    @property
+    def analysis_cache(self) -> AnalysisCache:
+        if self._cache is None:
+            self._cache = AnalysisCache()
+        return self._cache
+
+    def cache_fingerprint(self) -> str:
+        return config_fingerprint(self.settings)
+
+    def has_cache(self, origin: str) -> bool:
+        try:
+            return self.analysis_cache.has(origin, self.cache_fingerprint())
+        except (sqlite3.Error, OSError):
+            return False
+
+    def save_analysis_cache(self, origins: Iterable[str]) -> None:
+        """Write the items of the shortcuts to the cache (a failure never breaks the session)."""
+        fingerprint = self.cache_fingerprint()
+        for origin in origins:
+            base = Path(origin)
+            rows: dict[str, CacheRow] = dict(self._cache_blanks.get(origin, {}))
+            for item in self.items:
+                if item.origin != origin or (item.source != base and base not in item.source.parents):
+                    continue
+                try:
+                    st = os.lstat(item.source)
+                except OSError:
+                    continue
+                rel = ROOT_REL if item.source == base else str(item.source.relative_to(base))
+                rows[rel] = CacheRow(rel, item.is_dir, 0 if item.is_dir else st.st_size,
+                                     0 if item.is_dir else st.st_mtime_ns, item_to_data(item, base))
+            try:
+                self.analysis_cache.save(origin, fingerprint, rows.values())
+            except (sqlite3.Error, OSError) as exc:
+                log.warning("Analysis cache: could not save %s: %s", origin, exc)
+
+    def load_cached(self, origins: Iterable[str]) -> list[str]:
+        """List the cached content of shortcuts without parsing anything; returns those loaded."""
+        loaded: list[str] = []
+        fingerprint = self.cache_fingerprint()
+        for origin in origins:
+            base = Path(origin)
+            if origin in self.loaded_origins or not base.is_dir():
+                continue
+            try:
+                rows = self.analysis_cache.load(origin, fingerprint)
+            except (sqlite3.Error, OSError, ValueError) as exc:
+                log.warning("Analysis cache: could not read %s: %s", origin, exc)
+                continue
+            if rows is None:
+                continue
+            try:
+                items = [item_from_data(r.data, base) for r in rows if r.data]
+            except (ValueError, KeyError, TypeError) as exc:
+                log.warning("Analysis cache: unusable for %s: %s", origin, exc)
+                continue
+            known = {os.path.realpath(i.source) for i in self.items}
+            items = [i for i in items if os.path.realpath(i.source) not in known]
+            for item in items:
+                item.origin = origin
+            self._cache_blanks[origin] = {r.relpath: r for r in rows if r.data is None}
+            self.add_items(items, [], apply_edits=False)
+            self._restore_edits(items)
+            self.loaded_origins.add(origin)
+            loaded.append(origin)
+        return loaded
+
+    def _restore_edits(self, items: list[MediaItem]) -> None:
+        """Re-apply the saved user edits to cached items; groups whose edits differ are re-analysed."""
+        edits = self.user_edits
+        dirty: list[MediaItem] = []
+        for item in items:
+            saved = self.edits_store.get(item.source)
+            want = (saved.content, saved.name) if saved else (None, None)
+            if (item.content_override, item.user_name) != want:
+                item.content_override, item.user_name = want
+                dirty.append(item)
+            if saved and saved.unchecked:
+                edits.unchecked.add(item.id)
+            if saved and saved.checked_dir:
+                edits.checked_dirs.add(item.id)
+        edits.version += 1
+        done: set[str] = set()
+        for item in dirty:
+            key = item.group_id or item.id
+            if key not in done:
+                done.add(key)
+                self._reanalyze_group(item)
+        if dirty:
+            self._apply_ignores(self.items)
+
+    def cache_diff(self, origin: str, index: LibraryIndex) -> CacheDiff | None:
+        """Changes of a shortcut since its cache was written (read-only; None: no valid cache)."""
+        try:
+            keys = self.analysis_cache.keys(origin, self.cache_fingerprint())
+            if keys is None:
+                return None
+            return compute_diff(keys, index.entries(origin), self.scan_accepts)
+        except (sqlite3.Error, OSError):
+            return None
+
+    def scan_accepts(self, rel: str) -> bool:
+        """Would a scan of the shortcut list this relative path (depth, hidden, excluded names)?"""
+        parts = Path(rel).parts
+        return len(parts) <= self.settings.scan.max_depth and not any(
+            is_filtered_name(part, self.settings) for part in parts)
+
+    def _scope_root_for(self, folder: Path) -> Path:
+        container = folder in self._container_dirs() or is_generic_folder(folder.name)
+        return folder if container else folder.parent
+
+    def apply_cache_diff(self, origin: str, diff: CacheDiff, *,
+                         cancel: threading.Event | None = None) -> bool:
+        """Update a loaded shortcut from a diff: additions and modified files are analysed, removals
+        leave the list, the touched groups are re-analysed. False when nothing was done."""
+        if origin not in self.loaded_origins or diff.empty:
+            return False
+        base = Path(origin)
+        self.invalidate_caches()
+        blanks = self._cache_blanks.setdefault(origin, {})
+        for rel in (*diff.removed, *diff.changed):
+            blanks.pop(rel, None)
+        by_rel = {str(i.source.relative_to(base)): i for i in self.items
+                  if i.origin == origin and base in i.source.parents}
+        gone = [by_rel[r].id for r in (*diff.removed, *diff.changed) if r in by_rel]
+        self.remove(gone, with_linked=False)
+        wanted = [r for r in (*diff.added, *diff.changed) if self.scan_accepts(r)]
+        new: list[MediaItem] = []
+        if wanted:
+            result = scan([base / r for r in wanted], self.settings, Mode.PLEX, cancel=cancel,
+                          allow_exceed_limit=True, folder_behavior="itself",
+                          existing={i.source for i in self.items})
+            new = result.items
+        if cancel is not None and cancel.is_set():
+            return False
+        have = {str(i.source.relative_to(base)) for i in new}
+        for rel in (*diff.added, *diff.changed):  # entries that gave no item are not scanned again
+            if rel not in have:
+                try:
+                    st = os.lstat(base / rel)
+                except OSError:
+                    continue
+                is_dir = (base / rel).is_dir()
+                blanks[rel] = CacheRow(rel, is_dir, 0 if is_dir else st.st_size, 0 if is_dir else st.st_mtime_ns)
+        scope = self._scope_root_for(base)
+        for item in new:
+            item.scope_root = scope
+            item.origin = origin
+        self.add_items(new, [])
+        touched: set[Path] = set()
+        for rel in (*diff.added, *diff.changed, *diff.removed):
+            parent = (base / rel).parent
+            touched.add(parent)
+            while parent != base and base in parent.parents:
+                parent = parent.parent
+                if parent != base:
+                    touched.add(parent)
+        fresh = {i.id for i in new}
+        near = [i for i in self.items if i.origin == origin and i.id not in fresh and i.source.parent in touched]
+        groups = {i.group_id for i in near if i.group_id}
+        batch = list({i.id: i for i in (*near, *(i for i in self.items if i.id not in fresh
+                                                  and i.group_id in groups), *new)}.values())
+        if batch and not analyze_plex(batch, self.settings, self._context().parser, reuse_release=True,
+                                      siblings_cache=self._siblings, cancel=cancel):
+            return False
+        self._apply_manual_names(batch)
+        self._apply_ignores(batch)
+        return True
+
+    @property
+    def edits_store(self) -> UserEditsStore:
+        """Persistent user edits (names, content types, unchecked, Ignore), saved automatically."""
+        if self._edits_store is None:
+            self._edits_store = UserEditsStore()
+        return self._edits_store
+
+    def _remember(self, items: Iterable[MediaItem]) -> None:
+        """Save the user's choices on ``items`` (autosave, debounced; nothing is applied)."""
+        edits = self.user_edits
+        for item in items:
+            self.edits_store.update(item.source, SavedEdit(
+                name=item.user_name, content=item.content_override,
+                unchecked=item.id in edits.unchecked, checked_dir=item.id in edits.checked_dirs))
+
+    def _load_edits(self, items: Iterable[MediaItem]) -> None:
+        """Give new items the choices saved for their path."""
+        edits = self.user_edits
+        for item in items:
+            saved = self.edits_store.get(item.source)
+            if saved is None:
+                continue
+            item.user_name = saved.name
+            item.content_override = saved.content
+            if saved.unchecked:
+                edits.unchecked.add(item.id)
+            if saved.checked_dir:
+                edits.checked_dirs.add(item.id)
+        edits.version += 1
+
+    def _apply_ignores(self, items: Iterable[MediaItem]) -> None:
+        """Ignore = content type "ignore": the item, its sidecars and everything below a folder
+        ignored are left out of the plan (target dropped, status Excluded)."""
+        items = list(items)
+        ignored_dirs = {i.source for i in (*self.items, *items) if i.is_dir and i.content_override == IGNORE}
+        by_id = None
+        for item in items:
+            hit = item.content_override == IGNORE or any(p in ignored_dirs for p in item.source.parents)
+            if not hit and item.parent_id is not None:
+                by_id = by_id or self.item_map()
+                owner = by_id.get(item.parent_id)
+                hit = owner is not None and owner.content_override == IGNORE
+            item.ignored = hit
+            if hit:
+                item.target_path = None
+                item.proposed_name = None
+                item.included = False
+                item.status = ItemStatus.EXCLUDED
+
+    def set_ignored(self, item_ids: Iterable[str], value: bool) -> list[MediaItem]:
+        """Ignore (or stop ignoring) items; remembered. Returns the items whose proposal changed."""
+        wanted = set(item_ids)
+        chosen = [i for i in self.items if i.id in wanted]
+        if not chosen:
+            return []
+        groups: dict[str, list[MediaItem]] = {}
+        for item in chosen:
+            for member in self._group_of(item):
+                groups.setdefault(member.id, member)  # type: ignore[arg-type]
+        scope = list(groups.values())
+        before = {i.id: self._fingerprint(i) for i in scope}
+        for item in chosen:
+            item.content_override = IGNORE if value else None
+            item.user_name = None
+            self._conflicts.pop(item.id, None)
+        if self.mode is Mode.PLEX:
+            done: set[str] = set()
+            for item in chosen:
+                key = item.group_id or item.id
+                if key in done:
+                    continue
+                done.add(key)
+                self._reanalyze_group(item)
+            self._apply_ignores(self.items if value else scope)
+        self._remember(chosen)
+        return [i for i in scope if self._fingerprint(i) != before[i.id]]
 
     def _index_call(self, what: str, call: Callable[[LibraryIndex], None]) -> None:
         """Run an index update; the index is only a cache, so a failure never breaks a rename."""
@@ -205,8 +457,10 @@ class Session:
         """Forget the cached folder listings (the disk or the item list changed)."""
         self._siblings.clear()
 
-    def add_items(self, items: list[MediaItem], paths: Iterable[Path]) -> None:
+    def add_items(self, items: list[MediaItem], paths: Iterable[Path], *, apply_edits: bool = True) -> None:
         self.invalidate_caches()
+        if apply_edits:
+            self._load_edits(items)
         self.items.extend(items)
         for path in paths:
             if path not in self.input_paths:
@@ -227,6 +481,7 @@ class Session:
                                 cancel=cancel, progress=progress, on_item=on_item):
                 return False
             self._apply_manual_names(self.items)
+            self._apply_ignores(self.items)
             return True
         if not analyze_items(self.items, self._context(), cancel=cancel, progress=progress,
                              on_item=on_item):
@@ -234,14 +489,14 @@ class Session:
         self._reapply_overrides(self.items)
         return True
 
-    def remove(self, ids: Iterable[str]) -> None:
+    def remove(self, ids: Iterable[str], *, with_linked: bool = True) -> None:
         """Drop items and their linked sidecars from the session (disk untouched)."""
         self.invalidate_caches()
         doomed = set(ids)
         by_id = {i.id: i for i in self.items}
         for item_id in list(doomed):
             item = by_id.get(item_id)
-            if item is not None:
+            if item is not None and with_linked:
                 doomed.update(item.linked_ids)
         self.items = [i for i in self.items if i.id not in doomed]
         for item_id in doomed:
@@ -271,6 +526,7 @@ class Session:
             by_id[item_id].user_name = None
             by_id[item_id].content_override = None
             self.inclusion_overrides.pop(item_id, None)
+        self._remember(by_id[i] for i in targets)
 
     def clear(self) -> None:
         self.invalidate_caches()
@@ -326,6 +582,7 @@ class Session:
                                        colon_replacement=self.settings.clean.colon_replacement)
         before = {i.id: self._fingerprint(i) for i in self.items}
         item.user_name = clean or None
+        self._remember([item])
         refresh_item_proposal(item, self.items, self._context())
         self._fix_status_after_rename(item)
         affected = [item, *self.linked(item)]
@@ -447,6 +704,7 @@ class Session:
         """Check or uncheck items (a sidecar acts on its video); items with nothing to do are ignored."""
         by_id = self.item_map()
         edits = self.user_edits
+        touched: list[MediaItem] = []
         for item in items:
             owner = self.check_owner(item, by_id)
             if not self.is_checkable(owner, by_id):
@@ -458,7 +716,9 @@ class Session:
             else:
                 edits.unchecked.add(owner.id)
                 edits.checked_dirs.discard(owner.id)
+            touched.append(owner)
         edits.version += 1
+        self._remember(touched)
 
     def check_all(self, value: bool, origin_ok: Callable[[MediaItem], bool] | None = None) -> None:
         """Check (back to the default) or uncheck every item of a source."""
@@ -468,6 +728,7 @@ class Session:
                 self.user_edits.unchecked.discard(item.id)
                 self.user_edits.checked_dirs.discard(item.id)
             self.user_edits.version += 1
+            self._remember(scope)
         else:
             self.set_checked(scope, False)
 
@@ -650,6 +911,10 @@ class Session:
                 out.skipped.append(f"{folder}: not a folder")
                 continue
             container = folder in containers or is_generic_folder(folder.name)
+            if str(folder) in self.loaded_origins:  # refresh: what left the disk leaves the list
+                self.remove([i.id for i in self.items
+                             if i.origin == str(folder) and not os.path.lexists(i.source)])
+                known = {os.path.realpath(i.source): i for i in self.items}
             current_files = 0
             result = scan([folder], self.settings, Mode.PLEX, cancel=cancel, allow_exceed_limit=True,
                           folder_behavior="contents" if container else "both", on_path=seen)
@@ -660,11 +925,15 @@ class Session:
             out.warnings.extend(result.warnings)
             out.skipped.extend(f"{s.path} ({s.reason})" for s in result.skipped)
             origin = str(folder)
+            self.edits_store.purge_under(folder)
             for item in result.items:
                 item.scope_root = folder if container else folder.parent
+            self._load_edits(result.items)
             if not analyze_plex(result.items, self.settings, parser, cancel=cancel,
                                 progress=progress, on_item=on_item):
                 break
+            self._apply_manual_names(result.items)
+            self._apply_ignores(result.items)
             groups: dict[str, list[MediaItem]] = {}
             for item in result.items:
                 if item.group_id is not None:
@@ -694,6 +963,24 @@ class Session:
                         fresh = True
                 if fresh and needs_rename:
                     out.to_rename[origin] = out.to_rename.get(origin, 0) + 1
+            for m in result.items:  # ignored items stay listed (greyed), whatever their group
+                real = os.path.realpath(m.source)
+                if m.ignored and real not in known:
+                    m.origin = origin
+                    known[real] = m
+                    out.added.append(m)
+            listed = {id(m) for m in out.added}
+            blanks: dict[str, CacheRow] = {}  # scanned, not listed (e.g. loose files): no item to cache
+            for m in result.items:
+                if id(m) not in listed:
+                    try:
+                        st = os.lstat(m.source)
+                    except OSError:
+                        continue
+                    rel = _relative(m.source, folder)
+                    blanks[rel] = CacheRow(rel, m.is_dir, 0 if m.is_dir else st.st_size,
+                                           0 if m.is_dir else st.st_mtime_ns)
+            self._cache_blanks[origin] = blanks
             self.loaded_origins.add(origin)
             record.files_scanned = current_files
             record.pending = sorted(set(record.pending))
@@ -702,7 +989,24 @@ class Session:
             self.add_items(out.added, [])
             if self.mode is Mode.PLEX:
                 self.analyze()
+        if self.mode is Mode.PLEX and out.records:
+            self.save_analysis_cache([o for o, r in out.records.items() if not r.missing])
         return out
+
+    def origin_counts(self, origin: str) -> tuple[int, list[str]]:
+        """(groups to rename, relative paths to rename) among the loaded items of a shortcut."""
+        folder = Path(origin)
+        groups: dict[str, list[MediaItem]] = {}
+        for item in self.items:
+            if item.origin == origin and item.group_id is not None:
+                groups.setdefault(item.group_id, []).append(item)
+        count, pending = 0, []
+        for members in groups.values():
+            todo = [m for m in members if _changes(m) or m.status is ItemStatus.ERROR]
+            if todo:
+                count += 1
+                pending.extend(_relative(m.source, folder) for m in todo)
+        return count, sorted(set(pending))
 
     def set_content_type(self, item_id: str, value: str | None) -> list[MediaItem]:
         """Set (or clear with None) the content type of a video and re-analyse its group."""
@@ -733,6 +1037,7 @@ class Session:
         if self.mode is not Mode.PLEX:
             for item in chosen:
                 item.content_override = wanted_values[item.id]
+            self._remember(chosen)
             return []
         by_group: dict[str, list[MediaItem]] = {}
         needed = {i.group_id for i in chosen if i.group_id is not None}
@@ -751,11 +1056,14 @@ class Session:
         for item in chosen:
             item.content_override = wanted_values[item.id]
             item.user_name = None  # the name follows the new type
+        self._remember(chosen)
         for group in groups:
             for member in group:  # the conflicts of the old name are void; the new ones are unknown yet
                 self._conflicts.pop(member.id, None)
                 self.pending_check.add(member.id)
             self._reanalyze_group(group=group)
+        if value == IGNORE:
+            self._apply_ignores(self.items)
         return [i for g in groups for i in g if self._fingerprint(i) != before[i.id]]
 
     @staticmethod
@@ -778,6 +1086,7 @@ class Session:
         analyze_plex(group, self.settings, self._context().parser, reuse_release=True,
                      siblings_cache=self._siblings)
         self._apply_manual_names(group)
+        self._apply_ignores(group)
 
     def _set_user_name_plex(self, item: MediaItem, name: str | None) -> list[MediaItem]:
         """PLEX mode: a manual name replaces the target name (a folder takes a path below its parent)."""
@@ -793,6 +1102,7 @@ class Session:
         group = self._group_of(item)
         before = {i.id: self._fingerprint(i) for i in group}
         item.user_name = clean or None
+        self._remember([item])
         self._reanalyze_group(group=group)
         changed = [i for i in group if self._fingerprint(i) != before[i.id]]
         for extra in (item, *self.linked(item)):
@@ -1005,6 +1315,7 @@ class Session:
         done = [(r.source, r.target) for r in report.results if r.state is OpState.DONE]
         for source, target in done:
             self._remap(source, target)
+        self.edits_store.remap(done)
         if done and self.settings.bookmarks:
             self._index_call("remap", lambda idx: idx.remap_many(done))
         self._remap_bookmarks(report)
@@ -1012,6 +1323,10 @@ class Session:
         self._conflicts.clear()
         self.analyze()
         self.refresh_plan()
+        if done and self.mode is Mode.PLEX:
+            touched = {o for o in self.loaded_origins
+                       if any(str(p).startswith(o + os.sep) for pair in done for p in pair)}
+            self.save_analysis_cache(touched)
 
     def _remap_bookmarks(self, report: ExecutionReport) -> None:
         """Follow renamed or moved bookmark folders (or their ancestors) and persist the change."""
@@ -1037,6 +1352,11 @@ class Session:
                     self.loaded_origins.add(new)
             self.set_bookmarks(current)
             for old, new in moves:
+                try:
+                    self.analysis_cache.forget(old)
+                except (sqlite3.Error, OSError):
+                    pass
+                self._cache_blanks[new] = self._cache_blanks.pop(old, {})
                 self._index_call("remap_shortcut", lambda idx, o=old, n=new: idx.remap_shortcut(o, n))
 
     def take_bookmark_moves(self) -> list[tuple[str, str]]:

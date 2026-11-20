@@ -417,6 +417,11 @@ class LibraryIndex:
         return {r[0] for r in self._connect().execute(
             "SELECT relpath FROM entries WHERE shortcut=?", (str(shortcut),))}
 
+    def entries(self, shortcut: str | Path) -> dict[str, tuple[bool, int, int]]:
+        """relpath -> (is_dir, size, mtime_ns) of the last complete snapshot."""
+        return {r[0]: (bool(r[1]), r[2], r[3]) for r in self._connect().execute(
+            "SELECT relpath, is_dir, size, mtime_ns FROM entries WHERE shortcut=?", (str(shortcut),))}
+
     def tree_sizes(self, shortcut: str | Path, rel: str = "", depth: int = 4) -> SizeNode:
         """Aggregated sizes under ``rel`` down to ``depth`` levels (deeper sizes fold into their
         ancestor at that depth); children are sorted by decreasing size, then name."""

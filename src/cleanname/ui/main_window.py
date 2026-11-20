@@ -186,6 +186,8 @@ class MainWindow(QMainWindow):
         self._goto_all_after_verify = False
         self._current_origins: dict[Path, str] | None = None
         self._queued_verify: list[str] = []  # new shortcuts to scan once the running task ends
+        self._queued_deltas: list[tuple[str, object]] = []  # (shortcut, CacheDiff) to apply once idle
+        self._launch_load = False  # the cache load of the launch is running
         self._expanded: set[str] = set()
         self._auto_seen: set[str] = set()
         self._restoring = False
@@ -244,6 +246,7 @@ class MainWindow(QMainWindow):
         self._refresh_shortcuts()  # selects Drop Files or Folders: the saved selection is kept but not restored
         self._after_reset()
         self._on_model_changed()
+        self._load_cache_at_launch()
 
     # -- construction ------------------------------------------------------------------------
     def _initial_view(self) -> str:
@@ -345,6 +348,8 @@ class MainWindow(QMainWindow):
         self.act_undo = self._action("Undo Last Apply", self.undo_last, "Ctrl+Z")
         self.act_edit = self._action("Edit Name", self.edit_name, "F2")
         self.act_reset = self._action("Reset Name", self.reset_names)
+        self.act_ignore = self._action("Ignore", lambda: self.set_selected_ignored(True))
+        self.act_unignore = self._action("Stop Ignoring", lambda: self.set_selected_ignored(False))
         self.act_remove = self._action("Remove from List", self.remove_selected,
                                        ["Backspace", "Delete"])
         for action in (self.act_undo, self.act_edit, self.act_remove):
@@ -457,7 +462,7 @@ class MainWindow(QMainWindow):
         self._add_filter_submenu(filter_menu, "Status", STATUS_FILTERS, self.status_combo)
 
     def _edit_actions(self) -> list[QAction | None]:
-        return [self.act_edit, self.act_reset, self.act_remove, None,
+        return [self.act_edit, self.act_reset, self.act_ignore, self.act_unignore, self.act_remove, None,
                 self.act_check_all, self.act_uncheck_all, None,
                 self.act_copy_original, self.act_copy_new, self.act_copy_source,
                 self.act_copy_dest, None, self.act_reveal, self.act_reanalyze_selected]
@@ -518,6 +523,8 @@ class MainWindow(QMainWindow):
         self.worker.scan_activity.connect(self._on_scan_activity)
         self.worker.scan_finished.connect(self._on_scan_finished)
         self.worker.verify_finished.connect(self._on_verify_finished)
+        self.worker.cache_loaded.connect(self._on_cache_loaded)
+        self.worker.delta_applied.connect(self._on_delta_applied)
         self.worker.apply_finished.connect(self._on_apply_finished)
         self.worker.auto_cleanup_finished.connect(self._on_auto_cleanup_finished)
         self.worker.undo_finished.connect(self._on_undo_finished)
@@ -530,13 +537,14 @@ class MainWindow(QMainWindow):
 
     # -- library index (own thread, never sets _busy) ------------------------------------------
     def _start_index_worker(self) -> None:
-        self._index_worker = IndexWorker(self.session.library_index)
+        self._index_worker = IndexWorker(self.session.library_index, diff_of=self.session.cache_diff)
         self._index_runner = WorkerThread(self._index_worker, self, "cleanname-index")
         self._index_running = False
         self._index_queue: list[str] = []
         self._index_results: list[IndexResult] = []
         self._index_worker.shortcut_indexed.connect(self._on_shortcut_indexed)
         self._index_worker.progress.connect(self._on_index_progress)
+        self._index_worker.cache_diff.connect(self._on_cache_diff)
         self.reindex_finished.connect(self._on_startup_index_done)
         self._index_worker.finished.connect(self._on_index_finished)
         self._index_worker.failed.connect(self._on_index_failed)
@@ -623,6 +631,7 @@ class MainWindow(QMainWindow):
         self.shortcuts.verify_requested.connect(lambda paths: self.verify(paths or None))
         self.shortcuts.folders_dropped.connect(self.add_and_scan_shortcuts)
         self.shortcuts.shortcut_selected.connect(self._on_source_selected)
+        self.shortcuts.refresh_requested.connect(lambda path: self.verify([path]))
         self.shortcuts.reveal_requested.connect(self.reveal_shortcut)
         self.shortcuts.clean_requested.connect(lambda path: self.clean_directory([Path(path)]))
         self.shortcuts.list.itemSelectionChanged.connect(self._update_actions)
@@ -833,6 +842,9 @@ class MainWindow(QMainWindow):
         self.act_check_all.setEnabled(checks_ok)
         self.act_uncheck_all.setEnabled(checks_ok)
         self.act_remove.setEnabled(not busy and selected and self._view == VIEW_FILES)
+        chosen = self.selected_items() if selected else []
+        self.act_ignore.setEnabled(any(i.content_override != "ignore" for i in chosen))
+        self.act_unignore.setEnabled(any(i.content_override == "ignore" for i in chosen))
         if hasattr(self, "sizes"):
             self.sizes.set_clean_enabled(not busy)
         for action in (self.act_copy_original, self.act_copy_new, self.act_copy_source,
@@ -1028,6 +1040,21 @@ class MainWindow(QMainWindow):
         else:
             self._refresh_counts()
 
+    def _sync_badges(self) -> None:
+        """Recount the groups to rename of the loaded shortcuts (an ignored item no longer counts)."""
+        changed = False
+        for origin in self.session.loaded_origins:
+            record = self.shortcut_state.get(origin)
+            if record is None or record.missing:
+                continue
+            count, pending = self.session.origin_counts(origin)
+            if (record.to_rename, record.pending) != (count, pending):
+                record.to_rename, record.pending = count, pending
+                changed = True
+        if changed:
+            self._save_shortcut_state()
+            self._refresh_shortcuts()
+
     @Slot(int)
     def _on_plan_ready(self, generation: int) -> None:
         """The full plan of ``generation`` is known: conflicts and the Apply count are exact again."""
@@ -1037,6 +1064,7 @@ class MainWindow(QMainWindow):
         self.model.refresh_all()
         self._reset_folders(coalesce=True)
         self._refresh_counts()
+        self._sync_badges()
 
     @Slot(object)
     def _on_edit_finished(self, result: EditResult) -> None:
@@ -1052,6 +1080,7 @@ class MainWindow(QMainWindow):
             self._coalescer.request(self, self._finish_edit_view)  # after the model reset
         else:
             self._on_model_changed()
+        self._sync_badges()
 
     def _finish_edit_view(self) -> None:
         keep, self._keep_selection = self._keep_selection, None
@@ -1245,13 +1274,46 @@ class MainWindow(QMainWindow):
             self._autoload(path)
         self._on_model_changed()
 
+    def _load_cache_at_launch(self) -> None:
+        """List the cached content of the shortcuts at once (no parsing); the index then updates it."""
+        todo = [b for b in self.session.bookmarks if Path(b).is_dir() and self.session.has_cache(b)]
+        if todo:
+            self._launch_load = True
+            self._begin_task("Loading")
+            self.worker.load_cache(todo)
+
+    @Slot(object)
+    def _on_cache_loaded(self, loaded: list[str]) -> None:
+        launch, self._launch_load = self._launch_load, False
+        if loaded and not (launch and self.settings.verify_shortcuts_on_startup):
+            QTimer.singleShot(0, lambda: self.reindex_shortcuts(loaded))  # compare with the disk
+
+    @Slot(str, object)
+    def _on_cache_diff(self, shortcut: str, diff: object) -> None:
+        """The index found changes since the cache: analyse only those (queued while a task runs)."""
+        if self._closed or shortcut not in self.session.bookmarks:
+            return
+        self._queued_deltas = [d for d in self._queued_deltas if d[0] != shortcut]
+        self._queued_deltas.append((shortcut, diff))
+        QTimer.singleShot(0, self._run_queued_verify)
+
+    @Slot(object)
+    def _on_delta_applied(self, done: list[str]) -> None:
+        if done:
+            self._sync_badges()
+
     def _autoload(self, path: str) -> None:
-        """Verify a shortcut the first time it is selected (queued while a task runs)."""
+        """Verify a shortcut the first time it is selected (queued while a task runs); a cached
+        shortcut is listed from its cache instead."""
         if (path in self.session.loaded_origins or path in self._loading or path in self._queued_verify
                 or path not in self.session.bookmarks or not Path(path).is_dir()):
             return
         if self._busy:
             self._queued_verify.append(path)
+        elif self.session.has_cache(path):
+            self._queued_verify.append(path)
+            self._run_queued_verify()
+            QTimer.singleShot(0, lambda: self.reindex_shortcuts([path]))  # then compare with the disk
         else:
             self.verify([path], auto=True)
 
@@ -1297,10 +1359,23 @@ class MainWindow(QMainWindow):
 
     def _run_queued_verify(self) -> None:
         """Start the verification of the shortcuts added during a task (retried at each task end)."""
-        if self._busy or self._closed or not self._queued_verify:
+        if self._busy or self._closed:
+            return
+        if not self._queued_verify:
+            if self._queued_deltas:
+                deltas, self._queued_deltas = self._queued_deltas, []
+                self._begin_task("Updating")
+                self.worker.apply_deltas(deltas)
             return
         paths, self._queued_verify = self._queued_verify, []
-        self.verify([p for p in paths if p in self.session.bookmarks])
+        paths = [p for p in paths if p in self.session.bookmarks and p not in self.session.loaded_origins]
+        cached = [p for p in paths if self.session.has_cache(p)]
+        if cached:
+            self._queued_verify = [p for p in paths if p not in cached]
+            self._begin_task("Loading")
+            self.worker.load_cache(cached)
+        elif paths:
+            self.verify(paths)
 
     def reveal_shortcut(self, path: str) -> None:
         if Path(path).exists():
@@ -1740,6 +1815,13 @@ class MainWindow(QMainWindow):
         if target.isValid():
             view.setCurrentIndex(target)
             view.edit(target)
+
+    def set_selected_ignored(self, value: bool) -> None:
+        """Ignore (or stop ignoring) the selected rows: remembered, never proposed for renaming."""
+        ids = [i.id for i in self.selected_items()
+               if (i.content_override == "ignore") != value]
+        if ids:
+            self._request_content_type(ids, "ignore" if value else None)
 
     def reset_names(self) -> None:
         if self._busy:

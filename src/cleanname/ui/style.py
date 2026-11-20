@@ -450,6 +450,44 @@ def paint_drop_icon(p: QPainter, rect: QRectF, color: QColor) -> None:
     p.restore()
 
 
+_REFRESH_ICON: list = []  # [QIcon | None], looked up once
+
+
+def _system_refresh_icon():
+    """The macOS SF Symbol "arrow.clockwise" when the platform provides it, else None."""
+    if not _REFRESH_ICON:
+        icon = QIcon.fromTheme("arrow.clockwise")
+        _REFRESH_ICON.append(None if icon.isNull() else icon)
+    return _REFRESH_ICON[0]
+
+
+def paint_refresh_icon(p: QPainter, rect: QRectF, color: QColor) -> None:
+    """Circular arrow: the system symbol tinted with ``color``, else a vector drawing."""
+    icon = _system_refresh_icon()
+    if icon is not None:
+        ratio = p.device().devicePixelRatioF() if p.device() is not None else 2.0
+        size = int(rect.width() * ratio)
+        pix = icon.pixmap(size, size)
+        if not pix.isNull():
+            tint = QPainter(pix)
+            tint.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+            tint.fillRect(pix.rect(), color)
+            tint.end()
+            pix.setDevicePixelRatio(ratio)
+            p.drawPixmap(rect.topLeft(), pix)
+            return
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(_glyph_pen(color, 1.6))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    box = rect.adjusted(2, 2, -2, -2)
+    p.drawArc(box, 60 * 16, 290 * 16)  # open circle, gap at the top right
+    cx, cy, r = box.center().x(), box.center().y(), box.width() / 2
+    tip = QPointF(cx + r * 0.5, cy - r * 0.87)  # end of the arc (60 degrees)
+    p.drawPolyline([QPointF(tip.x() + 3.2, tip.y() - 0.4), tip, QPointF(tip.x() + 0.6, tip.y() + 3.4)])
+    p.restore()
+
+
 _INDICATOR = 16  # logical size of a check indicator, in px
 
 
