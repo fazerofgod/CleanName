@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QModelIndex, QPersistentModelIndex, QRect, Qt, QTimer, Signal
 from PySide6.QtCore import QPointF, QRectF, QSize
-from PySide6.QtGui import QColor, QPainter, QPalette
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -23,6 +23,7 @@ from cleanname.ui.table_model import (
     ContentKeyRole,
     EditableTypeRole,
     ExtraScopeRole,
+    LinkedCountRole,
 )
 
 
@@ -41,6 +42,7 @@ class RowDelegate(QStyledItemDelegate):
 
     def initStyleOption(self, option: QStyleOptionViewItem, index) -> None:  # noqa: N802
         super().initStyleOption(option, index)
+        option.backgroundBrush = Qt.BrushStyle.NoBrush  # the view paints the (rounded) row tint
         if option.state & QStyle.StateFlag.State_Selected:
             option.palette.setColor(QPalette.ColorRole.Text, QColor("#ffffff"))
             option.palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
@@ -48,6 +50,39 @@ class RowDelegate(QStyledItemDelegate):
     def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:  # noqa: N802
         size = super().sizeHint(option, index)
         return QSize(size.width(), style.ROW_HEIGHT)
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
+        """Cell text, plus a discreet pill with the number of linked files on parent rows."""
+        count = index.data(LinkedCountRole)
+        if not count:
+            super().paint(painter, option, index)
+            return
+        font = QFont(option.font)
+        font.setPointSizeF(max(8.0, font.pointSizeF() - 2))
+        font.setWeight(QFont.Weight.DemiBold)
+        metrics = QFontMetrics(font)
+        label = str(count)
+        pill_w = max(18, metrics.horizontalAdvance(label) + 12)
+        pill_h = 16
+        shrunk = QStyleOptionViewItem(option)
+        shrunk.rect = option.rect.adjusted(0, 0, -(pill_w + 10), 0)
+        super().paint(painter, shrunk, index)
+        t = style.current_theme()
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        pill = QRectF(option.rect.right() - pill_w - 6, option.rect.center().y() - pill_h / 2 + 0.5,
+                      pill_w, pill_h)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        fill = QColor(255, 255, 255, 60) if selected else QColor(t.accent)
+        if not selected:
+            fill.setAlphaF(0.22 if t.dark else 0.16)
+        painter.setBrush(fill)
+        painter.drawRoundedRect(pill, pill_h / 2, pill_h / 2)
+        painter.setFont(font)
+        painter.setPen(QColor("#ffffff") if selected else t.accent)
+        painter.drawText(pill, int(Qt.AlignmentFlag.AlignCenter), label)
+        painter.restore()
 
 
 class ContentTypeDelegate(RowDelegate):

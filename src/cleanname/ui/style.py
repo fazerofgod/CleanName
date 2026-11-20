@@ -383,6 +383,9 @@ def paint_chevron(p: QPainter, center: QPointF, color: QColor, half_width: float
 def paint_glyph(p: QPainter, kind: str, center: QPointF, color: QColor) -> None:
     """Small vector glyphs: ``menu`` (three bars), ``plus``, ``minus``, ``search`` (magnifier),
     ``broom`` (clean) and ``refresh`` (two circular arrows, verify)."""
+    if kind in GLYPH_SYMBOLS and paint_system_icon(
+            p, QRectF(center.x() - 9, center.y() - 9, 18, 18), color, GLYPH_SYMBOLS[kind]):
+        return
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setPen(_glyph_pen(color))
@@ -450,32 +453,71 @@ def paint_drop_icon(p: QPainter, rect: QRectF, color: QColor) -> None:
     p.restore()
 
 
-_REFRESH_ICON: list = []  # [QIcon | None], looked up once
+_SYSTEM_ICONS: dict[str, QIcon | None] = {}  # SF Symbol name -> icon (None: unavailable)
+
+#: glyph kind -> SF Symbol names tried in order (vector drawing when none loads)
+GLYPH_SYMBOLS = {"refresh": ("arrow.clockwise",), "broom": ("sparkles", "wand.and.stars", "trash"),
+                 "menu": ("line.3.horizontal", "ellipsis.circle")}
 
 
-def _system_refresh_icon():
-    """The macOS SF Symbol "arrow.clockwise" when the platform provides it, else None."""
-    if not _REFRESH_ICON:
-        icon = QIcon.fromTheme("arrow.clockwise")
-        _REFRESH_ICON.append(None if icon.isNull() else icon)
-    return _REFRESH_ICON[0]
+def system_icon(*names: str) -> QIcon | None:
+    """The first macOS SF Symbol of ``names`` that the platform provides, else None."""
+    for name in names:
+        if name not in _SYSTEM_ICONS:
+            icon = QIcon.fromTheme(name)
+            _SYSTEM_ICONS[name] = None if icon.isNull() else icon
+        if _SYSTEM_ICONS[name] is not None:
+            return _SYSTEM_ICONS[name]
+    return None
+
+
+def paint_system_icon(p: QPainter, rect: QRectF, color: QColor, names: tuple[str, ...]) -> bool:
+    """Draw the SF Symbol tinted with ``color`` inside ``rect``; False when unavailable."""
+    icon = system_icon(*names)
+    if icon is None:
+        return False
+    ratio = p.device().devicePixelRatioF() if p.device() is not None else 2.0
+    size = int(rect.width() * ratio)
+    pix = icon.pixmap(size, size)
+    if pix.isNull():
+        return False
+    tint = QPainter(pix)
+    tint.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    tint.fillRect(pix.rect(), color)
+    tint.end()
+    pix.setDevicePixelRatio(ratio)
+    p.drawPixmap(rect.topLeft(), pix)
+    return True
+
+
+def parent_tint(t: Theme) -> QColor:
+    """Very light accent wash behind rows that have linked files (distinct from the alternate row)."""
+    return _rgba(t.accent.red(), t.accent.green(), t.accent.blue(), 0.16 if t.dark else 0.10)
+
+
+def chevron_color(t: Theme) -> QColor:
+    return QColor("#f5f5f7") if t.dark else QColor("#111111")
+
+
+def paint_disclosure(p: QPainter, cell: QRectF, expanded: bool, color: QColor) -> None:
+    """Crisp 2 px disclosure chevron centred in ``cell`` (right when collapsed, down when expanded)."""
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(color, 2.0)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    cx, cy = cell.center().x(), cell.center().y()
+    pts = ([QPointF(cx - 3.5, cy - 2.2), QPointF(cx, cy + 2.2), QPointF(cx + 3.5, cy - 2.2)] if expanded
+           else [QPointF(cx - 2.2, cy - 3.5), QPointF(cx + 2.2, cy), QPointF(cx - 2.2, cy + 3.5)])
+    p.drawPolyline(pts)
+    p.restore()
 
 
 def paint_refresh_icon(p: QPainter, rect: QRectF, color: QColor) -> None:
     """Circular arrow: the system symbol tinted with ``color``, else a vector drawing."""
-    icon = _system_refresh_icon()
-    if icon is not None:
-        ratio = p.device().devicePixelRatioF() if p.device() is not None else 2.0
-        size = int(rect.width() * ratio)
-        pix = icon.pixmap(size, size)
-        if not pix.isNull():
-            tint = QPainter(pix)
-            tint.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
-            tint.fillRect(pix.rect(), color)
-            tint.end()
-            pix.setDevicePixelRatio(ratio)
-            p.drawPixmap(rect.topLeft(), pix)
-            return
+    if paint_system_icon(p, rect, color, GLYPH_SYMBOLS["refresh"]):
+        return
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setPen(_glyph_pen(color, 1.6))

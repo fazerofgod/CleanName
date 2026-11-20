@@ -605,7 +605,8 @@ class ItemTreeView(QTreeView):
         """Rounded alternating background (inset by 2 px) and rounded accent-gradient selection."""
         t = style.current_theme()
         selected = self.selectionModel() is not None and self.selectionModel().isSelected(index)
-        if selected or index.row() % 2 == 1:
+        tint = index.data(Qt.ItemDataRole.BackgroundRole)
+        if selected or tint is not None or index.row() % 2 == 1:
             width = max(self.viewport().width(), self.header().length() - self.horizontalOffset())
             rect = QRectF(0, option.rect.top(), width, option.rect.height()).adjusted(2, 2, -2, -2)
             if selected:
@@ -614,10 +615,20 @@ class ItemTreeView(QTreeView):
                 painter.save()
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(t.row_alt)
+                painter.setBrush(tint if tint is not None else t.row_alt)
                 painter.drawRoundedRect(rect, 7, 7)
                 painter.restore()
         super().drawRow(painter, option, index)
+
+    def drawBranches(self, painter, rect, index) -> None:  # noqa: N802
+        """Bold, high-contrast chevron in the last indentation cell of rows that have children."""
+        if not self.rootIsDecorated() or not self.model() or not self.model().hasChildren(index):
+            return
+        width = self.indentation()
+        cell = QRectF(rect.right() - width + 1, rect.top(), width, rect.height())
+        selected = self.selectionModel() is not None and self.selectionModel().isSelected(index)
+        color = QColor("#ffffff") if selected else style.chevron_color(style.current_theme())
+        style.paint_disclosure(painter, cell, self.isExpanded(index), color)
 
     def is_editing(self) -> bool:
         return self.state() == QAbstractItemView.State.EditingState

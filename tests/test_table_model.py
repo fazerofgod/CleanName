@@ -217,3 +217,39 @@ def test_folder_rename_through_setdata(session: Session, qtbot) -> None:
 
 def test_confidence_label() -> None:
     assert [confidence_label(v) for v in (0.9, 0.7, 0.1)] == ["High", "Medium", "Low"]
+
+
+def test_parent_rows_are_highlighted_and_tooltip_lists_problems(session: Session) -> None:
+    from PySide6.QtGui import QFont
+
+    from cleanname.ui.table_model import LinkedCountRole, linked_summary, problem_lines
+
+    model = FileTreeModel(session)
+    movie = _find(model, f"{MATRIX}.mkv")
+    name = _col(model, movie, "original")
+    assert model.data(name, Qt.ItemDataRole.BackgroundRole) is not None
+    assert model.data(name, Qt.ItemDataRole.FontRole).weight() == QFont.Weight.DemiBold
+    assert model.data(name, LinkedCountRole) == 5
+    assert "extra" in linked_summary(movie.internalPointer())
+    child = _find(model, "English.srt")
+    assert model.data(_col(model, child, "original"), Qt.ItemDataRole.BackgroundRole) is None
+    item = model.node_item(child)
+    item.errors, item.warnings = ["bad thing"], ["odd thing"]
+    item.status = ItemStatus.CONFLICT
+    assert problem_lines(item) == ["Conflict", "• bad thing", "• odd thing"]
+    for key in ("original", "status", "warnings"):
+        tip = model.data(_col(model, child, key), Qt.ItemDataRole.ToolTipRole)
+        assert tip.startswith("Conflict\n• bad thing") and "Source:" in tip and "Target:" in tip
+
+
+def test_filter_with_linked_files_keeps_parents_and_children(session: Session) -> None:
+    model = FileTreeModel(session)
+    proxy = ItemFilterProxy()
+    proxy.setSourceModel(model)
+    total = proxy.rowCount()
+    proxy.set_type_filter("linked")
+    assert 0 < proxy.rowCount() < total
+    for r in range(proxy.rowCount()):
+        top = proxy.index(r, 0)
+        assert proxy.rowCount(top) > 0
+    assert any(proxy.rowCount(proxy.index(r, 0)) == 5 for r in range(proxy.rowCount()))

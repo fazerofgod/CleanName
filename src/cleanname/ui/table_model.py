@@ -34,6 +34,7 @@ log = logging.getLogger(__name__)
 
 ItemRole = Qt.ItemDataRole.UserRole + 1
 SortRole = Qt.ItemDataRole.UserRole + 2
+LinkedCountRole = Qt.ItemDataRole.UserRole + 20  # files linked under a parent row (Original column)
 ContentKeyRole = Qt.ItemDataRole.UserRole + 3  # content-type key of a video (None otherwise)
 EditableTypeRole = Qt.ItemDataRole.UserRole + 4  # True when the content type can be chosen
 ExtraScopeRole = Qt.ItemDataRole.UserRole + 5  # True for an extra of a series (scope can be chosen)
@@ -116,7 +117,7 @@ _ROLE_LABELS = {
 TYPE_FILTERS = [
     ("All types", "all"), ("Movies", "movies"), ("Episodes", "episodes"),
     ("Season packs", "season_packs"), ("Extras", "extras"), ("Subtitles", "subtitles"),
-    ("Other", "other"),
+    ("Other", "other"), ("With extras / linked files", "linked"),
 ]
 STATUS_FILTERS = [
     ("All statuses", "all"), ("To rename", "to_rename"), ("Ready", "ready"), ("Needs review", "review"),
@@ -205,6 +206,49 @@ def type_filter_key(item: MediaItem) -> str:
     if item.media_type in mapping:
         return mapping[item.media_type]
     return "subtitles" if item.role is FileRole.SUBTITLE else "other"
+
+
+_BUCKET_NAMES = {"extras": ("extra", "extras"), "subtitles": ("subtitle", "subtitles"),
+                 "episodes": ("episode", "episodes"), "movies": ("movie", "movies"),
+                 "season_packs": ("season pack", "season packs"), "other": ("other file", "other files")}
+
+
+def linked_summary(node: _Node) -> str:
+    """Breakdown of the files linked to a parent row, e.g. ``2 extras · 1 subtitle``."""
+    counts: dict[str, int] = {}
+
+    def walk(n: _Node) -> None:
+        for child in n.children:
+            key = type_filter_key(child.item)
+            counts[key] = counts.get(key, 0) + 1
+            walk(child)
+
+    walk(node)
+    return " · ".join(f"{c} {_BUCKET_NAMES[k][c != 1]}" for k, c in counts.items())
+
+
+def linked_count(node: _Node) -> int:
+    """Number of files linked (all levels) under a row."""
+    return sum(1 + linked_count(c) for c in node.children)
+
+
+def problem_lines(item: MediaItem) -> list[str]:
+    """Human-readable problems of an item: title, then one bullet per error / conflict / warning."""
+    if item.status is ItemStatus.CONFLICT:
+        title = "Conflict"
+    elif item.errors or item.status in (ItemStatus.ERROR, ItemStatus.FAILED):
+        title = "Error"
+    elif item.warnings or item.status is ItemStatus.REVIEW:
+        title = "Needs review"
+    else:
+        return []
+    lines = [title]
+    seen = []
+    for message in [*item.errors, *item.warnings]:
+        if message not in seen:
+            seen.append(message)
+    lines += [f"• {m}" for m in seen]
+    return lines
 
 
 def confidence_label(value: float) -> str:
@@ -664,17 +708,26 @@ class FileTreeModel(QAbstractItemModel):
         if role == Qt.ItemDataRole.EditRole:
             return item.final_name if key == COL_TRANSFORMED else None
         if role == Qt.ItemDataRole.ToolTipRole:
-            return self._tooltip(item, key)
+            return self._tooltip(item, key, index.internalPointer())
+        node: _Node = index.internalPointer()
+        if role == LinkedCountRole:
+            return len(node.children) and linked_count(node) if key == COL_ORIGINAL else 0
+        if role == Qt.ItemDataRole.BackgroundRole:
+            return style.parent_tint(style.current_theme()) if node.children else None
         palette = QGuiApplication.palette()
         if role == Qt.ItemDataRole.ForegroundRole:
             if key == COL_STATUS and item.status in _PROBLEMS:
                 return style.status_color(item.status, palette)
             return style.dim_color(palette) if self._dimmed(item) else None
         if role == Qt.ItemDataRole.FontRole:
-            if self._dimmed(item):
+            parent_name = bool(node.children) and key in (COL_ORIGINAL, COL_TRANSFORMED)
+            if self._dimmed(item) or parent_name:
                 font = QFont()
-                font.setItalic(True)
-                font.setStrikeOut(item.ignored and key in (COL_ORIGINAL, COL_TRANSFORMED))
+                if parent_name:
+                    font.setWeight(QFont.Weight.DemiBold)
+                if self._dimmed(item):
+                    font.setItalic(True)
+                    font.setStrikeOut(item.ignored and key in (COL_ORIGINAL, COL_TRANSFORMED))
                 return font
             return None
         if role == Qt.ItemDataRole.DecorationRole and key == COL_ORIGINAL:
@@ -705,23 +758,19 @@ class FileTreeModel(QAbstractItemModel):
         return None
 
     @staticmethod
-    def _tooltip(item: MediaItem, key: str) -> str | None:
+    def _tooltip(item: MediaItem, key: str, node: _Node | None = None) -> str | None:
+        """Same tooltip on the whole row: problems first, then full source and target names."""
         if item.ignored and key in (COL_ORIGINAL, COL_TRANSFORMED, COL_STATUS):
             return IGNORED_TOOLTIP
         if key == COL_CONFIDENCE:
             return f"{round(item.confidence * 100)}%"
-        if key == COL_WARNINGS:
-            lines = [f"Error: {e}" for e in item.errors] + [f"Warning: {w}" for w in item.warnings]
-            return "\n".join(lines) or None
-        if key == COL_TRANSFORMED:
-            lines = [f"Source: {item.source}", f"Target: {target_path_of(item)}",
-                     f"Status: {status_label(item.status)}",
-                     f"Confidence: {confidence_label(item.confidence)} ({round(item.confidence * 100)}%)"]
-            lines += [f"Error: {e}" for e in item.errors] + [f"Warning: {w}" for w in item.warnings]
-            return "\n".join(lines)
-        if key == COL_ORIGINAL:
-            return f"Source: {item.source}\nTarget: {target_path_of(item)}"
-        return None
+        lines = problem_lines(item)
+        if lines:
+            lines.append("")
+        lines += [f"Source: {item.source}", f"Target: {target_path_of(item)}"]
+        if node is not None and node.children:
+            lines.append(f"Linked: {linked_summary(node)}")
+        return "\n".join(lines)
 
     @staticmethod
     def _sort_value(item: MediaItem, key: str):
@@ -825,7 +874,10 @@ class ItemFilterProxy(QSortFilterProxyModel):
             return False
         if self._path is not None and not path_is_under(item.source, self._path):
             return False
-        if self._type != "all" and type_filter_key(item) != self._type:
+        if self._type == "linked":
+            if not (model.rowCount(index) or source_parent.isValid()):
+                return False
+        elif self._type != "all" and type_filter_key(item) != self._type:
             return False
         if self._status == "ignored":
             return item.ignored
