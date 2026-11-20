@@ -76,7 +76,9 @@ from cleanname.ui.app_icon import load_app_icon
 from cleanname.ui.details_panel import DetailsPanel
 from cleanname.ui.history_dialog import HistoryDialog
 from cleanname.ui.new_items_dialog import NewItemsDialog
+from cleanname.core.structural import structural_changes
 from cleanname.ui.startup_banner import StartupBanner, banner_text
+from cleanname.ui.structural_banner import StructuralBanners
 from cleanname.ui.preferences_dialog import PreferencesDialog
 from cleanname.ui.quarantine_dialog import EmptyQuarantineDialog
 from cleanname.ui.shortcuts_panel import SOURCE_ALL, SOURCE_DROPS, SOURCE_SHORTCUT, ShortcutsPanel, Source
@@ -294,6 +296,11 @@ class MainWindow(QMainWindow):
         center_box.setContentsMargins(0, 0, 0, 0)
         center_box.setSpacing(0)
         center_box.addWidget(self.banner)  # above the list/DropZone, which keeps all the room
+        self.change_banners = StructuralBanners()  # yellow: moves / folders to create, under the blue one
+        self.change_banners.reveal_requested.connect(self._reveal_path)
+        self.change_banners.select_requested.connect(self._select_items)
+        center_box.addWidget(self.change_banners)
+        self._structural_key: tuple | None = None
         self.load_bar = LoadBar()
         self.load_bar.button.clicked.connect(self.load_all_shortcuts)
         self.load_all_button = self.load_bar.button
@@ -858,6 +865,53 @@ class MainWindow(QMainWindow):
     def _on_model_changed(self) -> None:
         self._sync_central()
         self._refresh_counts()
+        self._update_structural()
+
+    def _update_structural(self) -> None:
+        """Yellow banners: the non-rename operations of the source on screen (cached plan only)."""
+        plan = self.session.plan
+        if plan is None or self._plan_stale or self._view == VIEW_SIZES:
+            if plan is None or self._view == VIEW_SIZES:
+                self.change_banners.set_changes([])
+                self._structural_key = None
+            return
+        key = (id(plan), len(plan.operations), self._source, self.session.user_edits.version,
+               sum(op.selected for op in plan.operations))
+        if key == self._structural_key:
+            return
+        self._structural_key = key
+        accept = self._item_filter()
+        ids = {i.id for i in self.session.items if accept(i)}
+        shown = dataclasses.replace(plan, operations=[op for op in plan.operations if op.item_id in ids])
+        self.change_banners.set_changes(structural_changes(shown))
+
+    def _reveal_path(self, path: Path) -> None:
+        target = path if path.exists() else path.parent
+        if target.exists():
+            subprocess.run(["open", "-R", str(target)], check=False)
+
+    def _select_items(self, ids: list[str]) -> None:
+        """Select the rows of ``ids`` in the list and open the folders that hold them."""
+        if self._view != VIEW_FILES:
+            return
+        selection = QItemSelection()
+        last = self.model.columnCount() - 1
+        first_index = None
+        for item_id in ids:
+            index = self.proxy.mapFromSource(self.model.index_of_id(item_id))
+            if not index.isValid():
+                continue
+            parent = index.parent()
+            while parent.isValid():
+                self.tree.expand(parent)
+                parent = parent.parent()
+            selection.select(index, index.siblingAtColumn(last))
+            first_index = first_index or index
+        if first_index is None:
+            return
+        self.tree.selectionModel().select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect
+                                          | QItemSelectionModel.SelectionFlag.Rows)
+        self.tree.scrollTo(first_index)
 
     def _refresh_counts(self) -> None:
         """Title, counters, actions and details (no disk access: safe for a quick repaint of rows)."""
@@ -1065,6 +1119,7 @@ class MainWindow(QMainWindow):
         self._reset_folders(coalesce=True)
         self._refresh_counts()
         self._sync_badges()
+        self._update_structural()
 
     @Slot(object)
     def _on_edit_finished(self, result: EditResult) -> None:

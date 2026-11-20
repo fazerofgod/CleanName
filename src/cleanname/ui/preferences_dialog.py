@@ -40,6 +40,7 @@ from cleanname.ui import style
 _EXT_RE = re.compile(r"^[a-z0-9]{1,10}$")
 _FORBIDDEN = set('/\\:*?"<>|')
 _TITLE_CASE = [("Auto", "auto"), ("Preserve", "preserve"), ("Title Case", "title")]
+_SEPARATORS = [("Spaces", "space"), ("Dots", "dot")]
 _VERIFY = [("Hash (safest)", "hash"), ("Size (faster)", "size")]
 _CLEANUP_MODES = [("Dry run", "dry_run"), ("Confirm", "confirm"), ("Automatic", "auto")]
 _CLEANUP_ACTIONS = [("Quarantine", "quarantine"), ("Delete permanently", "delete")]
@@ -139,11 +140,13 @@ class PreferencesDialog(QDialog):
         page = QWidget()
         form = QFormLayout(page)
         self.case_combo = _combo(_TITLE_CASE)
+        self.separator_combo = _combo(_SEPARATORS)
         self.portable_check = QCheckBox("Portable names (safe for Windows and NAS)")
         self.colon_edit = QLineEdit()
         self.colon_edit.setMaximumWidth(120)
         self.edition_check = QCheckBox("Keep edition tags (Director's Cut, Extended…)")
         form.addRow("Title case", self.case_combo)
+        form.addRow("Word separator", self.separator_combo)
         form.addRow("", self.portable_check)
         form.addRow("Replace “:” with", self.colon_edit)
         form.addRow("", self.edition_check)
@@ -287,6 +290,8 @@ class PreferencesDialog(QDialog):
     def _load(self, s: Settings) -> None:
         self.startup_verify_check.setChecked(s.verify_shortcuts_on_startup)
         self.case_combo.setCurrentIndex(max(0, self.case_combo.findData(s.clean.title_case)))
+        self.separator_combo.setCurrentIndex(
+            max(0, self.separator_combo.findData(s.clean.word_separator)))
         self.portable_check.setChecked(s.clean.portable_names)
         self.colon_edit.setText(s.clean.colon_replacement)
         self.edition_check.setChecked(s.clean.keep_edition_tags)
@@ -323,6 +328,7 @@ class PreferencesDialog(QDialog):
         s = copy.deepcopy(self._original)
         s.verify_shortcuts_on_startup = self.startup_verify_check.isChecked()
         s.clean.title_case = self.case_combo.currentData()
+        s.clean.word_separator = self.separator_combo.currentData()
         s.clean.portable_names = self.portable_check.isChecked()
         s.clean.colon_replacement = self.colon_edit.text()
         s.clean.keep_edition_tags = self.edition_check.isChecked()

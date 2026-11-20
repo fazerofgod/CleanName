@@ -18,6 +18,28 @@ MAX_EDITION_LENGTH = 32
 _ID_ORDER = ("imdb", "tmdb", "tvdb")
 
 
+WORD_SEPARATORS = ("space", "dot")
+_DASH_JOIN = re.compile(r"\s+[-–]\s+")
+_DOT_SPACE = re.compile(r"\s*\.\s*")
+_SPACES = re.compile(r"\s+")
+
+
+def apply_word_separator(name: str, separator: str) -> str:
+    """Re-join the words of a GENERATED name with dots when ``separator`` is ``"dot"``.
+
+    ``" - "`` becomes a single dot and every other run of spaces too, so
+    ``Show (2008) - S02E03 - Title`` is ``Show.(2008).S02E03.Title``. Hyphens inside words and
+    glued suffixes (``Making.Of-behindthescenes``) stay. Any other separator returns ``name``
+    unchanged. This is the single place where the setting ``clean.word_separator`` is applied;
+    call it on a stem (without extension), after sanitising.
+    """
+    if separator != "dot":
+        return name
+    out = _DASH_JOIN.sub(".", name.strip())
+    out = _DOT_SPACE.sub(".", out)
+    return _SPACES.sub(".", out)
+
+
 def format_edition_tag(edition: str) -> tuple[str, bool]:
     """Return ``({edition-X}, truncated)``; braces removed, name limited to 32 characters."""
     name = " ".join(edition.replace("{", "").replace("}", "").split())

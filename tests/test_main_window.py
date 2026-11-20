@@ -510,3 +510,14 @@ def test_run_gui_importable_and_main_launches_ui(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(QApplication, "exec", lambda *a, **k: 0)
     assert main([]) == 0
     assert "en cours de développement" not in capsys.readouterr().out
+
+
+def test_yellow_banner_lists_structural_changes(window: MainWindow, qtbot, dl: Path) -> None:
+    _load(window, qtbot, dl)
+    qtbot.waitUntil(lambda: not window._plan_stale, timeout=30000)
+    assert window.change_banners.visible_changes
+    media = {c.media for c in window.change_banners.visible_changes}
+    assert any("Breaking Bad" in m for m in media)
+    change = window.change_banners.visible_changes[0]
+    window._select_items(change.item_ids)
+    assert window.tree.selectionModel().selectedRows()

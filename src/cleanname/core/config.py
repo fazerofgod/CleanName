@@ -89,6 +89,7 @@ class CleanSettings:
     title_case: str = "auto"  # auto | preserve | title
     portable_names: bool = True
     colon_replacement: str = " - "
+    word_separator: str = "space"  # space | dot
     keep_edition_tags: bool = True
     keep_quality_suffix: bool = False
     clean_unknown_files: bool = False

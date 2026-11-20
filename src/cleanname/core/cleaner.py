@@ -15,6 +15,7 @@ from cleanname.core.formatting import (
     format_movie_stem,
     format_season_pack_stem,
     format_show_folder,
+    apply_word_separator,
     format_sidecar_name,
 )
 from cleanname.core.models import (
@@ -126,6 +127,10 @@ def _finish(core: str, mid: str, ext: str, settings: Settings,
                               colon_replacement=clean.colon_replacement)
     if safe != core:
         traces.append(RuleTrace("sanitize", core, safe, "unsafe characters removed or replaced"))
+    dotted = apply_word_separator(safe, clean.word_separator)
+    if dotted != safe:
+        traces.append(RuleTrace("separator", safe, dotted, "words joined with dots"))
+        safe = dotted
     safe, truncated = truncate_name(safe, mid + ext)
     return safe + mid + ext, truncated
 

@@ -10,6 +10,7 @@ from pathlib import Path
 from cleanname.core.cleaner import display_title
 from cleanname.core.config import LibraryRoots, Settings
 from cleanname.core.formatting import (
+    apply_word_separator,
     format_episode_stem,
     format_movie_folder,
     format_movie_stem,
@@ -103,8 +104,9 @@ def _fail(root: Path, message: str, review: bool = False) -> PlexTarget:
 
 def _safe(name: str, settings: Settings) -> str:
     clean = settings.clean
-    return sanitize_component(name, portable=clean.portable_names,
+    safe = sanitize_component(name, portable=clean.portable_names,
                               colon_replacement=clean.colon_replacement)
+    return apply_word_separator(safe, clean.word_separator)
 
 
 def _file_name(stem: str, ext: str, settings: Settings, target: PlexTarget) -> str:

@@ -21,8 +21,13 @@ from cleanname.core.associations import SUBS_FOLDERS, associate, language_from_n
 from cleanname.core.classify import WARN_PLEXIGNORE, classify_item, detect_extra, known_extensions
 from cleanname.core.cleaner import looks_like_release
 from cleanname.core.config import LibraryRoots, Settings
-from cleanname.core.formatting import SEASON_DIR_RE, format_season_folder, season_dir_number
-from cleanname.core.library import LibraryIndex, title_key
+from cleanname.core.formatting import (
+    SEASON_DIR_RE,
+    apply_word_separator,
+    format_season_folder,
+    season_dir_number,
+)
+from cleanname.core.library import LibraryIndex, parse_library_folder_name, title_key
 from cleanname.core.models import (
     ExtraCategory,
     ExtraInfo,
@@ -185,6 +190,8 @@ class _Run:
         self._siblings: dict[tuple[Path, Path | None], list[str]] = (
             siblings_cache if siblings_cache is not None else {})
         self.exts = known_extensions(settings)
+        #: (parent folder, title key) -> the single year known for that show among its folders
+        self.year_hints: dict[tuple[Path, str], int] = {}
 
     # -- small helpers ---------------------------------------------------------------------
     def parse_dir(self, path: Path) -> ReleaseInfo:
@@ -211,6 +218,28 @@ class _Run:
                 pass
             self._siblings[key] = sorted(names)
         return self._siblings[key]
+
+    def show_names(self, parent: Path, root: Path | None) -> list[str]:
+        """Existing show folders of ``parent`` that new episodes may join, one per show.
+
+        Several folders of the same show (``Show`` and ``Show (2008)``) are merged into the one
+        that has the year; when they carry different years they are different shows and all stay
+        candidates (the match is then ambiguous and flagged for review). ``root`` (the group's
+        own folder) only counts when another folder of the same show exists.
+        """
+        by_key: dict[str, list[str]] = {}
+        for name in self.siblings(parent, None):
+            by_key.setdefault(title_key(parse_library_folder_name(name).title), []).append(name)
+        out: list[str] = []
+        for names in by_key.values():
+            several = len(names) > 1
+            years = {parse_library_folder_name(n).year for n in names} - {None}
+            if several and len(years) == 1:
+                names = [next(n for n in names if parse_library_folder_name(n).year is not None)]
+            elif several and not years:
+                names = names[:1]
+            out.extend(n for n in names if several or root is None or n != root.name)
+        return sorted(out)
 
     def scope_of(self, item: MediaItem) -> Path:
         return item.scope_root or item.source.parent
@@ -341,6 +370,7 @@ def _apply_override(item: MediaItem) -> None:
 def _file_name(stem: str, ext: str, settings: Settings) -> str:
     safe = sanitize_component(stem, portable=settings.clean.portable_names,
                               colon_replacement=settings.clean.colon_replacement)
+    safe = apply_word_separator(safe, settings.clean.word_separator)
     safe, _ = truncate_name(safe, ext)
     return safe + ext
 
@@ -683,7 +713,7 @@ def _series(run: _Run, g: _Group) -> None:
     for v in eps:
         v.media_type, v.extra = MediaType.EPISODE, None
     parent = g.parent
-    shows = [g.root.name] if g.fixed and g.root is not None else run.siblings(parent, g.root)
+    shows = [g.root.name] if g.fixed and g.root is not None else run.show_names(parent, g.root)
     library = LibraryIndex.from_folder_names([], shows)
     roots = LibraryRoots(tv=str(parent))
 
@@ -704,6 +734,8 @@ def _series(run: _Run, g: _Group) -> None:
         elif (rel.is_special and rel.episodes and v.release is not None
               and v.release.season in (None, 0)):
             rel.season = 0  # detected special: Season 00
+        if rel.year is None and rel.title and not g.fixed:
+            rel.year = run.year_hints.get((parent, title_key(rel.title)))
         built = build_episode_target(rel, v.source.suffix, roots=roots, library=library,
                                      settings=settings)
         if built.error is not None or built.filename is None:
@@ -873,6 +905,42 @@ def _split_films(run: _Run, root: Path, vids: list[MediaItem]) -> list[_Group] |
     return groups
 
 
+def _folder_is_movie(run: _Run, root: Path) -> bool:
+    rel = run.parse_dir(root)
+    return rel.season is None and rel.media_type not in (MediaType.EPISODE, MediaType.SEASON_PACK)
+
+
+def _stray_episodes(run: _Run, root: Path, vids: list[MediaItem]) -> list[MediaItem]:
+    """Episodes lying in a movie folder next to a real film: they belong to their series."""
+    if not _folder_is_movie(run, root):
+        return []
+    folder_key = title_key(run.parse_dir(root).title or "")
+    live = [v for v in vids if v.content_override != IGNORE
+            and not (v.media_type is MediaType.SAMPLE and v.content_override is None)]
+    if not folder_key or not any(
+            v.media_type is MediaType.MOVIE and v.release is not None and v.release.title
+            and title_key(v.release.title) == folder_key for v in live):
+        return []
+    return [v for v in live if v.media_type is MediaType.EPISODE and v.content_override is None
+            and v.release is not None and v.release.title
+            and title_key(v.release.title) != folder_key]
+
+
+def _generic_parent(run: _Run, v: MediaItem) -> Path:
+    """Folder an isolated episode is attached to: the show folder of its generic folder's parent
+    when it exists there (``Videos/Show - S01E01.mkv`` joins ``Show (Year)`` next to ``Videos``)."""
+    folder = v.source.parent
+    scope = run.scope_of(v)
+    if (folder != scope and is_generic_folder(folder.name) and folder.parent != folder
+            and (folder.parent == scope or scope in folder.parent.parents)
+            and v.release is not None and v.release.title):
+        key = title_key(v.release.title)
+        if any(title_key(parse_library_folder_name(n).title) == key
+               for n in run.siblings(folder.parent, None)):
+            return folder.parent
+    return folder
+
+
 def _build_groups(run: _Run) -> list[_Group]:
     by_root: dict[tuple[Path, bool], list[MediaItem]] = {}
     isolated: list[MediaItem] = []
@@ -887,7 +955,13 @@ def _build_groups(run: _Run) -> list[_Group]:
             isolated.append(v)
         else:
             by_root.setdefault((root, fixed), []).append(v)
+    stray: list[tuple[Path, MediaItem]] = []
     for (root, fixed), vids in sorted(by_root.items(), key=lambda kv: str(kv[0][0])):
+        if not fixed:
+            moved = _stray_episodes(run, root, vids)
+            if moved:
+                stray.extend((root.parent, v) for v in moved)
+                vids = [v for v in vids if v not in moved]
         series = _is_series(run, vids, root)
         if not series and not fixed:
             split = _split_films(run, root, vids)
@@ -906,7 +980,7 @@ def _build_groups(run: _Run) -> list[_Group]:
             continue
         if v.media_type is MediaType.EPISODE:
             title = title_key(v.release.title) if v.release is not None and v.release.title else ""
-            iso_shows.setdefault((v.source.parent, title), []).append(v)
+            iso_shows.setdefault((_generic_parent(run, v), title), []).append(v)
         elif v.media_type is MediaType.EXTRA:
             run.leave(v, "extra without a main video: left in place")
         else:
@@ -919,10 +993,27 @@ def _build_groups(run: _Run) -> list[_Group]:
             groups.append(g)
             if key is not None:
                 iso_films[(v.source.parent, key)] = g
+    for parent, v in stray:
+        title = title_key(v.release.title) if v.release is not None and v.release.title else ""
+        iso_shows.setdefault((parent, title), []).append(v)
     for (parent, title), vids in iso_shows.items():
         groups.append(_Group(f"show:{parent}:{title}", None, False, run.scope_of(vids[0]),
                              parent, vids, True))
     return groups
+
+
+def _collect_year_hints(run: _Run, groups: list[_Group]) -> None:
+    """When all folders of one show (same title key, same parent) agree on a single year, the
+    folders without a year take it, so they end up in the same ``Show (Year)`` folder."""
+    years: dict[tuple[Path, str], set[int]] = {}
+    for g in groups:
+        if not g.series or g.fixed:
+            continue
+        for v in g.videos:
+            rel = _context_release(run, v, g) if v.media_type is MediaType.EPISODE else None
+            if rel is not None and rel.title and rel.year:
+                years.setdefault((g.parent, title_key(rel.title)), set()).add(rel.year)
+    run.year_hints = {key: next(iter(ys)) for key, ys in years.items() if len(ys) == 1}
 
 
 def _register(run: _Run, g: _Group) -> None:
@@ -1004,6 +1095,7 @@ def analyze_plex(
     _plexignore_warnings(items)
     run = _Run(items, settings, parser, siblings_cache=siblings_cache, reuse_release=reuse_release)
     groups = _build_groups(run)
+    _collect_year_hints(run, groups)
     done = 0
     for g in groups:
         if _cancelled(cancel):
