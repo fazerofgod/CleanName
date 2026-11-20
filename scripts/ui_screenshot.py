@@ -333,6 +333,11 @@ def _nav_shots(app, work: Path, out: Path) -> None:
     window.tree.expandAll()
     _grab(window, app, out / "nav_shortcut_dark.png")
     _grab(window.header, app, out / "header_icons_dark.png")
+    window.set_view("actions")
+    _wait_idle(window, app)
+    _grab(window, app, out / "actions_dark.png")
+    window.set_view("files")
+    _wait_idle(window, app)
     # check boxes: a few rows unchecked, Apply shows the remaining count
     from PySide6.QtCore import QModelIndex, Qt
 
