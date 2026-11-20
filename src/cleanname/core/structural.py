@@ -20,7 +20,7 @@ class StructuralChange:
 
     media: str  # "Breaking Bad (2008)"
     actions: list[str]  # ['move season pack "Breaking.Bad.S02…" into Breaking Bad (2008)/Season 02', ...]
-    folder: Path  # source folder to show in Finder
+    reveal: Path  # what to show in Finder: the file itself, or the season pack folder
     item_ids: list[str] = field(default_factory=list)  # rows concerned (for the Select link)
 
     @property
@@ -129,7 +129,7 @@ def structural_changes(plan: OperationPlan) -> list[StructuralChange]:
             actions.append(f'merge into existing "{e["name"]}"')
         if e["created"]:
             actions.append(f"create {_plural(e['created'], 'folder')}")
-        reveal: Path = e["pack_dir"] or e["source"].parent
+        reveal: Path = e["pack_dir"] or e["source"]
         out.append(StructuralChange(e["name"], actions, reveal, e["ids"]))
     return out
 

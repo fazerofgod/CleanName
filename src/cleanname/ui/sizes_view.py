@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, Signal, Slot
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QSlider, QStackedWidget, QVBoxLayout, QWidget
 
 from cleanname.core.cleanup_view import human_size
 from cleanname.core.library_index import IndexSummary, LibraryIndex, SizeNode
@@ -127,9 +127,18 @@ class SizesView(QWidget):
     rescan_requested = Signal(list)  # shortcut paths to walk again
     reveal_requested = Signal(str)
     clean_requested = Signal(str)
+    scale_changed = Signal(float)  # ring size 0.4 - 1.0 (saved by the window)
 
     PAGE_CONTENT = 0
     PAGE_MESSAGE = 1
+
+    def set_scale(self, scale: float) -> None:
+        """Ring size (0.4 - 1.0), rounded to steps of 5 %; moves the slider and the chart."""
+        self.size_slider.setValue(int(round(min(1.0, max(0.4, float(scale))) * 20)) * 5)
+
+    def _on_size_slider(self, value: int) -> None:
+        self.chart.scale = value / 100
+        self.scale_changed.emit(self.chart.scale)
 
     def __init__(self, index_provider: Callable[[], LibraryIndex],
                  bookmarks_provider: Callable[[], list[str]], parent: QWidget | None = None) -> None:
@@ -160,10 +169,20 @@ class SizesView(QWidget):
         header.addWidget(self.info_label)
         header.addWidget(self.indexing_label)
         header.addStretch(1)
+        self.size_slider = QSlider(Qt.Orientation.Horizontal)
+        self.size_slider.setRange(40, 100)
+        self.size_slider.setSingleStep(5)
+        self.size_slider.setPageStep(5)
+        self.size_slider.setValue(100)
+        self.size_slider.setFixedWidth(90)
+        self.size_slider.setToolTip("Size of the rings")
+        header.addWidget(QLabel("Size"))
+        header.addWidget(self.size_slider)
         header.addWidget(self.rescan_button)
 
         self.breadcrumb = BreadcrumbBar()
         self.chart = SunburstChart()
+        self.size_slider.valueChanged.connect(self._on_size_slider)
         self.list = SizeList()
         left = QVBoxLayout()
         left.setSpacing(4)

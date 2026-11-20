@@ -253,3 +253,21 @@ def test_filter_with_linked_files_keeps_parents_and_children(session: Session) -
         top = proxy.index(r, 0)
         assert proxy.rowCount(top) > 0
     assert any(proxy.rowCount(proxy.index(r, 0)) == 5 for r in range(proxy.rowCount()))
+
+
+def test_review_and_conflict_tooltips_start_with_a_reason(tmp_path: Path) -> None:
+    from cleanname.core.models import ItemStatus, MediaItem
+    from cleanname.ui.table_model import COL_TRANSFORMED, FileTreeModel
+
+    def item(status, **kw) -> MediaItem:
+        src = tmp_path / "a.mkv"
+        return MediaItem(source=src, status=status, proposed_name="B.mkv", target_path=tmp_path / "B.mkv", **kw)
+
+    for it, expected in [
+        (item(ItemStatus.REVIEW, confidence=0.42), "• Low confidence: 42 %"),
+        (item(ItemStatus.REVIEW, confidence=0.9), "• "),
+        (item(ItemStatus.REVIEW, confidence=0.9, warnings=["Year missing"]), "• Year missing"),
+        (item(ItemStatus.CONFLICT), "• Conflict"),
+    ]:
+        tip = FileTreeModel._tooltip(it, COL_TRANSFORMED)
+        assert tip and tip.startswith(expected), tip

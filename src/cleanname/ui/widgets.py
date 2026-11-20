@@ -54,7 +54,7 @@ class ControlButton(QPushButton):
                                    focused=self.hasFocus())
         color = t.text if self.isEnabled() else t.dim
         if self._glyph:
-            style.paint_glyph(p, self._glyph, body.center(), color)
+            style.paint_glyph(p, self._glyph, body.center(), color, box=round(body.height() * 0.55))
         else:
             p.setPen(color)
             text = p.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight,

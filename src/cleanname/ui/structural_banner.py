@@ -110,7 +110,7 @@ class StructuralBanners(QWidget):
         label.setWordWrap(True)
         label.setToolTip("\n".join(change.actions))
         finder, select, dismiss = _link(FINDER_TEXT), _link(SELECT_TEXT), _link(DISMISS_TEXT)
-        finder.clicked.connect(lambda: self.reveal_requested.emit(Path(change.folder)))
+        finder.clicked.connect(lambda: self.reveal_requested.emit(Path(change.reveal)))
         select.clicked.connect(lambda: self.select_requested.emit(list(change.item_ids)))
         dismiss.clicked.connect(lambda: self.dismiss(change))
         row.addWidget(icon)

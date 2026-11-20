@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QFileDialog, Q
 from cleanname.app import main
 from cleanname.core.config import Settings, app_support_dir, load_settings
 from cleanname.core.models import ItemStatus
+from cleanname.ui import folder_picker
 from cleanname.ui.main_window import MainWindow, run_gui
 from cleanname.ui.shortcuts_panel import ShortcutsPanel
 from cleanname.ui.table_model import COL_CONTENT, COL_TRANSFORMED, FILE_COLUMNS
@@ -237,7 +238,7 @@ def test_rename_via_transformed_column(window: MainWindow, qtbot, dl: Path) -> N
 # -- shortcuts (bookmarks) and Verify ------------------------------------------------------------
 
 def test_add_remove_and_persist_shortcuts(window: MainWindow, qtbot, dl: Path, monkeypatch) -> None:
-    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: str(dl))
+    monkeypatch.setattr(folder_picker, "pick_folders", lambda parent, start, cb: cb([dl]))
     with wait_worker(qtbot, window.worker.verify_finished):
         window.shortcuts.add_button.click()
     _idle(window, qtbot)

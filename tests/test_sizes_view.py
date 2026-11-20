@@ -493,3 +493,26 @@ def test_context_actions_reuse_the_window_actions(qtbot, win: MainWindow, lib, m
     win.sizes.clean_requested.emit(str(a))
     assert ran == [["open", "-R", str(a)]] and cleaned == [[a]]
 
+
+
+def test_scale_changes_outer_radius_and_hit_testing(chart: SunburstChart) -> None:
+    full = chart._geometry()[4]
+    chart.scale = 0.5
+    assert chart._geometry()[4] == pytest.approx(full * 0.5, rel=0.01)
+    arc = chart.top_arcs()[0]
+    assert chart.hit(pos_of(chart, arc))[1] is not None
+    far = QPoint(round(chart.width() / 2 + full * 0.9), chart.height() // 2)
+    assert chart.hit(far)[1] is None  # outside the shrunken rings
+    chart.scale = 5
+    assert chart.scale == 1.0
+
+
+def test_size_slider_drives_chart_and_is_restored(qtbot, tmp_path: Path) -> None:
+    window = MainWindow(Settings(), state_path=tmp_path / "ui.json")
+    qtbot.addWidget(window)
+    window.sizes.size_slider.setValue(60)
+    assert window.sizes.chart.scale == pytest.approx(0.6)
+    window._save_state()
+    again = MainWindow(Settings(), state_path=tmp_path / "ui.json")
+    qtbot.addWidget(again)
+    assert again.sizes.size_slider.value() == 60 and again.sizes.chart.scale == pytest.approx(0.6)

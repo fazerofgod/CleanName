@@ -6,7 +6,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, QSize, QSizeF, Qt, QTimer
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -380,11 +380,11 @@ def paint_chevron(p: QPainter, center: QPointF, color: QColor, half_width: float
     p.restore()
 
 
-def paint_glyph(p: QPainter, kind: str, center: QPointF, color: QColor) -> None:
+def paint_glyph(p: QPainter, kind: str, center: QPointF, color: QColor, box: float = 16) -> None:
     """Small vector glyphs: ``menu`` (three bars), ``plus``, ``minus``, ``search`` (magnifier),
     ``broom`` (clean) and ``refresh`` (two circular arrows, verify)."""
     if kind in GLYPH_SYMBOLS and paint_system_icon(
-            p, QRectF(center.x() - 9, center.y() - 9, 18, 18), color, GLYPH_SYMBOLS[kind]):
+            p, QRectF(center.x() - box / 2, center.y() - box / 2, box, box), color, GLYPH_SYMBOLS[kind]):
         return
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -471,22 +471,34 @@ def system_icon(*names: str) -> QIcon | None:
     return None
 
 
+def fit_icon_rect(rect: QRectF, size: QSizeF | QSize) -> QRect:
+    """Logical rect of an icon of ``size`` scaled to fit ``rect`` (aspect kept) and centred in it."""
+    w, h = float(size.width()), float(size.height())
+    if w <= 0 or h <= 0:
+        return QRect()
+    scale = min(rect.width() / w, rect.height() / h)
+    fw, fh = round(w * scale), round(h * scale)
+    return QRect(round(rect.center().x() - fw / 2), round(rect.center().y() - fh / 2), fw, fh)
+
+
 def paint_system_icon(p: QPainter, rect: QRectF, color: QColor, names: tuple[str, ...]) -> bool:
-    """Draw the SF Symbol tinted with ``color`` inside ``rect``; False when unavailable."""
+    """Draw the SF Symbol tinted with ``color``, fitted and centred in ``rect`` (the box the
+    icon may fill: callers pass about 55 % of the control height); False when unavailable."""
     icon = system_icon(*names)
     if icon is None:
         return False
     ratio = p.device().devicePixelRatioF() if p.device() is not None else 2.0
-    size = int(rect.width() * ratio)
-    pix = icon.pixmap(size, size)
+    side = max(1, int(round(min(rect.width(), rect.height()))))
+    pix = icon.pixmap(QSize(side, side), ratio)  # logical size: Qt applies the ratio itself
     if pix.isNull():
         return False
     tint = QPainter(pix)
     tint.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
     tint.fillRect(pix.rect(), color)
     tint.end()
-    pix.setDevicePixelRatio(ratio)
-    p.drawPixmap(rect.topLeft(), pix)
+    target = fit_icon_rect(rect, QSizeF(pix.width() / pix.devicePixelRatio(),
+                                        pix.height() / pix.devicePixelRatio()))
+    p.drawPixmap(target, pix)
     return True
 
 

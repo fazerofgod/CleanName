@@ -23,6 +23,7 @@ from PySide6.QtCore import (
     QMimeData,
     QModelIndex,
     QPoint,
+    QProcess,
     Qt,
     QThread,
     QTimer,
@@ -102,6 +103,7 @@ from cleanname.ui.table_model import (
     origin_matches,
     target_path_of,
 )
+from cleanname.ui import folder_picker
 from cleanname.ui.ui_state import load_ui_state, save_ui_state, ui_state_path
 from cleanname.ui.sizes_view import SizesView
 from cleanname.ui.widgets import CentralArea, DropZone, FooterBar, ItemTreeView, LoadBar, NoticePane
@@ -284,6 +286,11 @@ class MainWindow(QMainWindow):
         self.central.addWidget(self.empty_state)
         self.central.addWidget(self.views)
         self.sizes = SizesView(lambda: self.session.library_index, lambda: self.session.bookmarks)
+        try:
+            self.sizes.set_scale(float(self._state.get("sunburst_scale", 1.0)))
+        except (TypeError, ValueError):
+            pass
+        self.sizes.scale_changed.connect(lambda v: self._state.__setitem__("sunburst_scale", v))
         self.central.addWidget(self.sizes)  # index 2: shown for the Sizes view, even with an empty list
         self.notice = NoticePane()
         self.central.addWidget(self.notice)  # index 3: a source with nothing to list
@@ -916,9 +923,11 @@ class MainWindow(QMainWindow):
         self.change_banners.set_changes(structural_changes(shown))
 
     def _reveal_path(self, path: Path) -> None:
-        target = path if path.exists() else path.parent
-        if target.exists():
-            subprocess.run(["open", "-R", str(target)], check=False)
+        target = path
+        if not os.path.lexists(target):  # one cheap check: the file may already have moved
+            target = next((p for p in path.parents if os.path.lexists(p)), None)
+        if target is not None:
+            QProcess.startDetached("open", ["-R", str(target)])
 
     def _select_items(self, ids: list[str]) -> None:
         """Select the rows of ``ids`` in the list and open the folders that hold them."""
@@ -1451,10 +1460,12 @@ class MainWindow(QMainWindow):
         return self.clean_directory(self._source_roots() or None)
 
     def add_shortcut_dialog(self) -> None:
-        name = QFileDialog.getExistingDirectory(self, "Add Shortcut", self._last_dir())
-        if name:
-            self._remember_dir(Path(name))
-            self.add_and_scan_shortcuts([Path(name)])
+        def chosen(folders: list[Path]) -> None:
+            if folders:
+                self._remember_dir(folders[0])
+                self.add_and_scan_shortcuts(folders)
+
+        folder_picker.pick_folders(self, self._last_dir(), chosen)
 
     def add_shortcuts(self, folders: list[Path]) -> list[str]:
         """Save folders as shortcuts (persisted in the settings); returns the ones that are new."""
@@ -1627,10 +1638,12 @@ class MainWindow(QMainWindow):
             self.add_paths([Path(n) for n in names])
 
     def add_folder_dialog(self) -> None:
-        name = QFileDialog.getExistingDirectory(self, "Add Folder", self._last_dir())
-        if name:
-            self._remember_dir(Path(name))
-            self.add_paths([Path(name)])
+        def chosen(folders: list[Path]) -> None:
+            if folders:
+                self._remember_dir(folders[0])
+                self.add_paths(folders)
+
+        folder_picker.pick_folders(self, self._last_dir(), chosen)
 
     def add_paths(self, paths: list[Path], *, allow_exceed: bool = False,
                   origins: dict[Path, str] | None = None) -> None:

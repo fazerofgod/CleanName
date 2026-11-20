@@ -247,8 +247,24 @@ def problem_lines(item: MediaItem) -> list[str]:
     for message in [*item.errors, *item.warnings]:
         if message not in seen:
             seen.append(message)
+    if not seen:
+        seen.append(derived_reason(item))
     lines += [f"• {m}" for m in seen]
     return lines
+
+
+def derived_reason(item: MediaItem) -> str:
+    """Why an item is in review / conflict when no warning or error says so."""
+    if item.status is ItemStatus.CONFLICT:
+        return "Conflict: the target name is already taken or clashes with another file"
+    if item.status in (ItemStatus.ERROR, ItemStatus.FAILED):
+        return "Error: the operation cannot be done"
+    pct = round(item.confidence * 100)
+    if item.confidence < 0.6:
+        return f"Low confidence: {pct} %"
+    if is_video(item) and content_key(item) is None:
+        return "Ambiguous content type: unknown, please choose Movie or Episode"
+    return f"Please check the proposed name (confidence {pct} %)"
 
 
 def confidence_label(value: float) -> str:
@@ -765,6 +781,8 @@ class FileTreeModel(QAbstractItemModel):
         if key == COL_CONFIDENCE:
             return f"{round(item.confidence * 100)}%"
         lines = problem_lines(item)
+        if lines and key == COL_TRANSFORMED:
+            lines = lines[1:]  # the reasons come first under the warning icon
         if lines:
             lines.append("")
         lines += [f"Source: {item.source}", f"Target: {target_path_of(item)}"]

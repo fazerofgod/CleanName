@@ -100,6 +100,7 @@ class SunburstChart(QWidget):
         self.setMouseTracking(True)
         self.setMinimumSize(280, 280)
         self.animated = True
+        self._scale = 1.0
         self.last_tooltip = ""
         self._stack: list[SizeNode] = []
         self._arcs: list[Arc] = []
@@ -201,9 +202,24 @@ class SunburstChart(QWidget):
         self.update()
 
     # -- geometry (paths are rebuilt on resize only) -------------------------------------------
+    @property
+    def scale(self) -> float:
+        return self._scale
+
+    @scale.setter
+    def scale(self, value: float) -> None:
+        value = min(1.0, max(0.4, float(value)))
+        if abs(value - self._scale) < 1e-9:
+            return
+        self._scale = value
+        self._paths = []  # rebuilt with the new radius (hit-testing uses the same geometry)
+        self._paths_size = QSize()
+        self._invalidate_pixmap()
+        self.update()
+
     def _geometry(self) -> tuple[float, float, float, float, float]:
         """centre x, centre y, centre radius, ring thickness, outer radius."""
-        outer = max(min(self.width(), self.height()) / 2 - MARGIN, 20.0)
+        outer = max((min(self.width(), self.height()) / 2 - MARGIN) * self._scale, 20.0)
         center = outer * CENTER_RATIO
         return self.width() / 2, self.height() / 2, center, (outer - center) / RINGS, outer
 

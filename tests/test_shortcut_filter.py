@@ -10,6 +10,7 @@ from PySide6.QtGui import QDropEvent
 from PySide6.QtWidgets import QFileDialog
 
 from cleanname.core.config import Settings
+from cleanname.ui import folder_picker
 from cleanname.ui.main_window import MainWindow
 from cleanname.ui.shortcuts_panel import ShortcutsPanel
 from helpers import wait_worker
@@ -162,7 +163,7 @@ def test_plus_scans_indexes_and_selects(qtbot, tmp_path: Path, two, monkeypatch)
     a, _b = two
     indexed: list = []
     monkeypatch.setattr(window, "reindex_shortcuts", lambda paths=None: indexed.append(paths))
-    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a_, **k: str(a))
+    monkeypatch.setattr(folder_picker, "pick_folders", lambda parent, start, cb: cb([a]))
     with wait_worker(qtbot, window.worker.verify_finished):
         window.shortcuts.add_button.click()
     qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)

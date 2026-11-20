@@ -32,7 +32,7 @@ def test_season_pack_with_created_folder() -> None:
     assert change.media == "Breaking Bad (2008)"
     assert change.actions == ['move season pack "Breaking.Bad.S02.1080p-GRP" into '
                               "Breaking Bad (2008)/Season 02", "create 1 folder"]
-    assert change.folder == R / "Breaking.Bad.S02.1080p-GRP"
+    assert change.reveal == R / "Breaking.Bad.S02.1080p-GRP"
     assert change.item_ids == ["Breaking.Bad.S02.1080p-GRP"]
 
 
@@ -59,7 +59,7 @@ def test_changes_from_a_real_plan(tmp_path: Path) -> None:
         "The.Matrix.1999.1080p-GRP/The.Matrix.1999.1080p-GRP.mkv": 5})
     changes = {c.media: c for c in structural_changes(plan)}
     assert list(changes) == ["Breaking Bad"]  # the film folder is only renamed
-    assert changes["Breaking Bad"].folder == dl / "Breaking.Bad.S02.1080p-GRP"
+    assert changes["Breaking Bad"].reveal == dl / "Breaking.Bad.S02.1080p-GRP"
 
 
 def _change(n: int, tag: str = "") -> StructuralChange:
@@ -96,3 +96,9 @@ def test_banner_signals(qtbot) -> None:
     with qtbot.waitSignal(banners.select_requested) as select:
         buttons["Select"].click()
     assert reveal.args == [Path("/x")] and select.args == [["id1"]]
+
+
+def test_reveal_is_the_file_itself_without_a_season_pack() -> None:
+    plan = OperationPlan(Mode.PLEX, operations=[op("Dune.mkv", "Dune (2024)/Dune (2024).mkv")])
+    (change,) = structural_changes(plan)
+    assert change.reveal == R / "Dune.mkv"
