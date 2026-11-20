@@ -254,6 +254,7 @@ def test_tree_and_folder_rows(tmp_path: Path) -> None:
     assert "notes.txt" not in roots  # not part of the list (no group)
     bb = [n for n in roots.values() if n.item.source.name.startswith("Breaking.Bad.S02E03")]
     assert [c.item.source.suffix for c in bb[0].children] == [".srt"]
+    session.refresh_plan()  # folder_rows never builds the plan on the caller's thread
     rows = session.folder_rows()
     real = {r.path.name: r for r in rows if not r.virtual}
     assert real[MATRIX].target == dl / "The Matrix (1999)"

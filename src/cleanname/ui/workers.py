@@ -11,6 +11,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
+from cleanname.core.availability import check_available
 from cleanname.core.cleanup import CleanupReport, quarantine_roots, list_quarantine
 from cleanname.core.history import HistoryStore
 from cleanname.core.library_index import IndexResult, LibraryIndex
@@ -108,6 +109,7 @@ class AnalysisWorker(QObject):
         self._buffer = ScanActivity()
         self._last_flush = 0.0
         self._phase = ""
+        self.prebuilt_rows: list[RowNode] | None = None  # set by a task before ``finished``
         self._latest_gen = 0  # newest plan generation wanted (written by the UI thread, read here)
         self._request_add.connect(self._run_add)
         self._request_reanalyze.connect(self._run_reanalyze)
@@ -249,11 +251,11 @@ class AnalysisWorker(QObject):
             self._flush_activity(force=True)
             self.scan_finished.emit(result)
             if result.limit_exceeded and not allow_exceed_limit:
-                self.finished.emit(False)  # nothing was added: the UI may ask and retry
+                self._finish(False)  # nothing was added: the UI may ask and retry
                 return
             if self._cancel.is_set() or not result.items:
                 self._rollback(before, previous_paths)
-                self.finished.emit(self._cancel.is_set())
+                self._finish(self._cancel.is_set())
                 return
             self._emit_progress(0, len(session.items), PHASE_ANALYZE, force=True)
             self._buffer.media = 0
@@ -265,9 +267,23 @@ class AnalysisWorker(QObject):
                 self._rollback(before, previous_paths)
             else:
                 session.refresh_plan()
-            self.finished.emit(not ok)
+            self._finish(not ok)
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The analysis", exc)
+
+    def _finish(self, cancelled: bool) -> None:
+        """End a task: the rows of the list are built here, off the UI thread, for ``model.reset``."""
+        try:
+            self.prebuilt_rows = self.session.tree()
+        except Exception:  # noqa: BLE001 - the UI rebuilds them itself
+            log.exception("tree build failed")
+            self.prebuilt_rows = None
+        self.finished.emit(cancelled)
+
+    def take_prebuilt_rows(self) -> list[RowNode] | None:
+        """Rows built by the last task (UI thread, after ``finished``); None when there are none."""
+        rows, self.prebuilt_rows = self.prebuilt_rows, None
+        return rows
 
     def _rollback(self, before: set[str], previous_paths: list[Path]) -> None:
         self.session.remove([i.id for i in self.session.items if i.id not in before])
@@ -281,7 +297,7 @@ class AnalysisWorker(QObject):
                 cancel=self._cancel, progress=lambda d, t: self._emit_progress(d, t, PHASE_ANALYZE))
             if ok:
                 self.session.refresh_plan()
-            self.finished.emit(not ok)
+            self._finish(not ok)
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The analysis", exc)
 
@@ -348,7 +364,7 @@ class AnalysisWorker(QObject):
             if loaded:
                 self.session.refresh_plan()
             self.cache_loaded.emit(loaded)
-            self.finished.emit(False)
+            self._finish(False)
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("Loading the cache", exc)
 
@@ -365,7 +381,7 @@ class AnalysisWorker(QObject):
                 self.session.refresh_plan()  # the plan is recalculated once, in the background
                 self.session.save_analysis_cache(done)
             self.delta_applied.emit(done)
-            self.finished.emit(self._cancel.is_set())
+            self._finish(self._cancel.is_set())
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The update", exc)
 
@@ -380,7 +396,7 @@ class AnalysisWorker(QObject):
             self._flush_activity(force=True)
             self.session.refresh_plan()
             self.verify_finished.emit(result)
-            self.finished.emit(self._cancel.is_set())
+            self._finish(self._cancel.is_set())
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The verification", exc)
 
@@ -637,6 +653,89 @@ class IndexWorker(QObject):
         if now - self._last_emit >= _INDEX_PROGRESS_INTERVAL:
             self._last_emit = now
             self.progress.emit(shortcut, count, path)
+
+
+class _VolumeChecker(QObject):
+    """Runs the availability checks in its own thread (see :class:`VolumeMonitor`)."""
+
+    request = Signal(object)
+    answered = Signal(object)
+
+    def __init__(self, checker: Callable[[list[str]], dict[str, bool]]) -> None:
+        super().__init__()
+        self.checker = checker
+        self.request.connect(self._run)
+
+    def cancel(self) -> None:
+        """A stat cannot be interrupted; present for :class:`WorkerThread`."""
+
+    @Slot(object)
+    def _run(self, paths: list[str]) -> None:
+        try:
+            self.answered.emit(self.checker(paths))
+        except Exception:  # noqa: BLE001 - a failed check changes nothing
+            log.exception("availability check failed")
+
+
+class VolumeMonitor(QObject):
+    """Knows which shortcut folders are reachable, without touching the disk on the UI thread.
+
+    :meth:`check` asks a background thread to test the paths; ``availability_changed(path, ok)``
+    is emitted (UI thread) when the answer for a path differs from the last known one.
+    :meth:`recheck_unavailable` retests the unreachable ones (the window calls it every
+    :attr:`INTERVAL_MS`). With ``synchronous`` (tests) the check runs inline.
+    """
+
+    INTERVAL_MS = 30_000
+    #: tests set it to True: the checks run inline, in the calling thread
+    synchronous = False
+
+    availability_changed = Signal(str, bool)
+
+    def __init__(self, parent: QObject | None = None, *,
+                 checker: Callable[[list[str]], dict[str, bool]] = check_available) -> None:
+        super().__init__(parent)
+        self.checker = checker
+        self.known: dict[str, bool] = {}  # last answer per path (UI thread only)
+        self._checker_obj: _VolumeChecker | None = None
+        self._runner: WorkerThread | None = None
+
+    def _start(self) -> _VolumeChecker:
+        if self._checker_obj is None:
+            self._checker_obj = _VolumeChecker(self.checker)
+            self._checker_obj.answered.connect(self._apply)
+            self._runner = WorkerThread(self._checker_obj, self, "cleanname-volumes")
+        return self._checker_obj
+
+    def stop(self) -> None:
+        if self._runner is not None:
+            runner, self._runner = self._runner, None
+            runner.stop()
+
+    def is_available(self, path: str) -> bool:
+        """Last known answer; a path not checked yet counts as available (no disk call)."""
+        return self.known.get(str(path), True)
+
+    def check(self, paths: list[str]) -> None:
+        paths = [str(p) for p in paths]
+        if not paths:
+            return
+        if self.synchronous:
+            self._apply(self.checker(paths))
+        elif self._runner is not None or self._checker_obj is None:
+            self._start().request.emit(paths)
+
+    def recheck_unavailable(self) -> None:
+        self.check([p for p, ok in self.known.items() if not ok])
+
+    @Slot(object)
+    def _apply(self, result: dict[str, bool]) -> None:  # UI thread
+        for path, ok in result.items():
+            previous = self.known.get(path)
+            if previous != ok:
+                self.known[path] = ok
+                if previous is not None or not ok:  # a first "available" answer is the default
+                    self.availability_changed.emit(path, ok)
 
 
 class WorkerThread:

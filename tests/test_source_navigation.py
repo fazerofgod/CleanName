@@ -142,7 +142,8 @@ def test_load_all_button_and_empty_states(qtbot, tmp_path: Path, lib: Path) -> N
     win.session.add_bookmark(gone)  # a volume that is not there
     win._refresh_shortcuts()
     win.shortcuts.select_path(None)
-    assert win.load_bar.isVisibleTo(win) and win.load_all_button.isEnabled() and not win.is_busy
+    qtbot.waitUntil(lambda: win.load_bar.isVisibleTo(win))  # the source change is refreshed once per turn
+    assert win.load_all_button.isEnabled() and not win.is_busy
     assert win.central.currentWidget() is win.notice  # All never loads by itself
     with wait_worker(qtbot, win.worker.verify_finished):
         win.load_all_button.click()
@@ -150,9 +151,11 @@ def test_load_all_button_and_empty_states(qtbot, tmp_path: Path, lib: Path) -> N
     assert win.session.loaded_origins == {str(lib), str(empty)}
     assert not win.load_bar.isVisibleTo(win) and win.central.currentWidget() is win.views
     win.shortcuts.select_path(str(empty))
-    assert win.central.currentWidget() is win.notice and win.notice.title_label.text() == "This folder has no media"
+    qtbot.waitUntil(lambda: win.notice.title_label.text() == "This folder has no media")
+    assert win.central.currentWidget() is win.notice
     win.shortcuts.select_path(str(gone))
-    assert not win.is_busy and win.notice.title_label.text() == "Volume not available"
+    qtbot.waitUntil(lambda: win.notice.title_label.text() == "Volume not available")
+    assert not win.is_busy
 
 
 def test_to_rename_filter(qtbot, tmp_path: Path, lib: Path) -> None:
@@ -182,7 +185,7 @@ def test_apply_only_touches_the_source_on_screen(qtbot, tmp_path: Path, lib: Pat
     assert (lib / DUNE / f"{DUNE}.mkv").is_file() and (lib / DUNE / f"{DUNE}.en.srt").is_file()  # untouched
     assert win.apply_button.text() == "Nothing to apply" and not win.apply_button.isEnabled()
     win.shortcuts.select_path(str(lib))
-    assert win.apply_button.text() == f"Apply {by_origin[str(lib)]} changes"
+    qtbot.waitUntil(lambda: win.apply_button.text() == f"Apply {by_origin[str(lib)]} changes")
     with wait_worker(qtbot, win.worker.apply_finished):
         win.apply_button.click()
     _idle(win, qtbot)

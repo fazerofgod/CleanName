@@ -409,3 +409,138 @@ def test_watchdog_dumps_the_stacks_when_the_ui_thread_sleeps(qapp, tmp_path: Pat
         assert dog.dumps == 1
     finally:
         dog.stop()
+
+
+# -- source click: no disk access and no quadratic pass on the UI thread -------------------------
+
+def _count_path_calls(monkeypatch: pytest.MonkeyPatch, names: tuple[str, ...]) -> list[int]:
+    counter = [0]
+    for name in names:
+        original = getattr(Path, name)
+
+        def counting(self, *args, _o=original, **kwargs):
+            counter[0] += 1
+            return _o(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, name, counting)
+    return counter
+
+
+def _structural_plan(n: int):
+    """``n`` media, each moved into a folder to create (the shape that made the banner quadratic)."""
+    from cleanname.core.models import MediaType, OperationPlan, OpType
+
+    base = Path("/nonexistent-cleanname/lib")
+    ops, created = [], []
+    for i in range(n):
+        folder = base / f"Movie {i} (2000)"
+        source = base / f"m{i}" / f"m{i}.mkv"
+        ops.append(Operation(op_type=OpType.MOVE, source=source, target=folder / f"Movie {i} (2000).mkv",
+                             media_type=MediaType.MOVIE, item_id=f"id{i}"))
+        created.append(folder)
+    plan = OperationPlan(Mode.PLEX)
+    plan.operations, plan.dirs_to_create = ops, created
+    return plan
+
+
+def _structural_calls(n: int, monkeypatch: pytest.MonkeyPatch) -> tuple[int, int]:
+    from cleanname.core.structural import structural_changes
+
+    plan = _structural_plan(n)
+    counter = _count_path_calls(monkeypatch, ("is_relative_to",))
+    try:
+        out = structural_changes(plan)
+    finally:
+        monkeypatch.undo()
+    return counter[0], len(out)
+
+
+def test_structural_changes_are_linear(monkeypatch) -> None:
+    small, n_small = _structural_calls(1000, monkeypatch)
+    large, n_large = _structural_calls(4000, monkeypatch)
+    assert (n_small, n_large) == (1000, 4000)
+    assert large / max(small, 1) < 6
+
+
+def _register_calls(n: int, monkeypatch: pytest.MonkeyPatch) -> int:
+    from cleanname.core.inplace import _Group, _register, _Run
+    items = _synthetic_items(n)
+    run = _Run(items, Settings(), None)  # type: ignore[arg-type]  # _register never parses
+    base = Path("/nonexistent-cleanname/lib")
+    groups = [_Group(f"g{i}", base / f"f{i}", False, base, base, [items[2 * i]]) for i in range(n // 2)]
+    counter = _count_path_calls(monkeypatch, ("is_relative_to",))
+    try:
+        for g in groups:
+            _register(run, g)
+    finally:
+        monkeypatch.undo()
+    assert all(i.group_id is not None for i in items)
+    return counter[0]
+
+
+def test_register_is_linear(monkeypatch) -> None:
+    small = _register_calls(1000, monkeypatch)
+    large = _register_calls(4000, monkeypatch)
+    assert large / max(small, 1) < 6
+
+
+def _items_over_shortcuts(shortcuts: list[str], total: int) -> list[MediaItem]:
+    from cleanname.core.models import FileRole
+
+    items: list[MediaItem] = []
+    per = total // len(shortcuts) // 2
+    for origin in shortcuts:
+        base = Path(origin)
+        for i in range(per):
+            video = MediaItem(source=base / f"f{i}" / f"v{i}.mkv", target_path=base / f"f{i}" / f"V {i}.mkv",
+                              proposed_name=f"V {i}.mkv", scope_root=base, origin=origin)
+            sub = MediaItem(source=base / f"f{i}" / f"v{i}.srt", target_path=base / f"f{i}" / f"V {i}.srt",
+                            proposed_name=f"V {i}.srt", parent_id=video.id, scope_root=base, origin=origin)
+            sub.role = FileRole.SUBTITLE
+            video.linked_ids = [sub.id]
+            items += [video, sub]
+    return items
+
+
+def test_source_click_is_instant_and_touches_no_disk_on_the_ui_thread(qtbot, monkeypatch) -> None:
+    from cleanname.ui.workers import VolumeMonitor
+
+    monkeypatch.setattr(VolumeMonitor, "synchronous", False)  # real thread: the check leaves the UI thread
+    shortcuts = [f"/nonexistent-cleanname/shortcut{n}" for n in range(4)]
+    settings = Settings()
+    settings.scan.max_items = 100_000
+    settings.bookmarks = list(shortcuts)
+    win = MainWindow(settings)
+    qtbot.addWidget(win)
+    win.session.items = _items_over_shortcuts(shortcuts, 5000)
+    win.session.refresh_plan()
+    win.model.reset()
+    win._on_model_changed()
+    qtbot.wait(100)  # the first availability answers arrive from the volume thread
+
+    main = threading.current_thread()
+    calls: list[str] = []
+
+    def spy(module, name: str):
+        original = getattr(module, name)
+
+        def wrapper(*args, **kwargs):
+            if threading.current_thread() is main:
+                calls.append(f"{name}{args[:1]}")
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, wrapper)
+
+    for name in ("stat", "lstat", "scandir", "listdir"):
+        spy(os, name)
+    for name in ("exists", "isdir", "isfile", "lexists", "islink", "realpath"):
+        spy(os.path, name)
+
+    started = time.perf_counter()
+    win._on_source_selected(("shortcut", shortcuts[1]))
+    qtbot.waitUntil(lambda: not win._source_task_pending, timeout=2000)
+    elapsed = time.perf_counter() - started
+    monkeypatch.undo()
+    assert calls == []
+    assert elapsed < 0.25, f"clicking a shortcut took {elapsed * 1000:.0f} ms"
+    assert win.model.counts(win._source)["total"] == 1250

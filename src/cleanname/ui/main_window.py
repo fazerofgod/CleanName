@@ -76,7 +76,7 @@ from cleanname.ui.app_icon import load_app_icon
 from cleanname.ui.details_panel import DetailsPanel
 from cleanname.ui.history_dialog import HistoryDialog
 from cleanname.ui.new_items_dialog import NewItemsDialog
-from cleanname.core.structural import structural_changes
+from cleanname.core.structural import ALL_SHORTCUTS, structural_changes
 from cleanname.ui.startup_banner import StartupBanner, banner_text
 from cleanname.ui.structural_banner import StructuralBanners
 from cleanname.ui.preferences_dialog import PreferencesDialog
@@ -106,7 +106,7 @@ from cleanname.ui.ui_state import load_ui_state, save_ui_state, ui_state_path
 from cleanname.ui.sizes_view import SizesView
 from cleanname.ui.widgets import CentralArea, DropZone, FooterBar, ItemTreeView, LoadBar, NoticePane
 from cleanname.ui import style
-from cleanname.ui.workers import PHASE_ANALYZE, AnalysisWorker, EditResult, IndexWorker, ScanActivity, WorkerThread
+from cleanname.ui.workers import PHASE_ANALYZE, AnalysisWorker, EditResult, IndexWorker, ScanActivity, VolumeMonitor, WorkerThread
 
 log = logging.getLogger(__name__)
 
@@ -167,6 +167,7 @@ class MainWindow(QMainWindow):
         self._plan_gen = 0  # generation of the last change that makes the plan obsolete
         self._plan_stale = False  # the plan is being (re)checked in the background: Apply says Checking…
         self._count_cache: tuple | None = None
+        self._accepted_cache: tuple | None = None
         self._dropped_cache: tuple[tuple[Path, ...], list[Path]] | None = None
         self._folders_dirty = False  # the folders list is out of date (rebuilt when it is shown)
         self._keep_selection: tuple[list[str], str | None] | None = None
@@ -182,6 +183,9 @@ class MainWindow(QMainWindow):
         self._startup_check = False  # the launch check (index walk) is running
         self._findings: StartupFindings | None = None  # what the banner announces
         self._review_pending = False  # Review & Rename was clicked: report once the analysis ends
+        #: source filter last applied to each proxy (the hidden list is filtered when it is shown)
+        self._proxy_source: dict[str, Source | tuple[None, None]] = {"files": (None, None), "folders": (None, None)}
+        self._source_task_pending = False  # a coalesced "source changed" refresh is queued
         self._source: Source = (SOURCE_DROPS, None)  # what the lists show (the app opens on the drops)
         self._loading: set[str] = set()  # shortcuts being verified
         self._silent_verify = False  # the running verification was started by a selection
@@ -242,6 +246,7 @@ class MainWindow(QMainWindow):
         self._build_status_bar()
         self._start_worker()
         self._start_index_worker()
+        self._start_volume_monitor()
         self._wire()
         self._restore_state()
         self._sync_view_widgets()
@@ -542,6 +547,27 @@ class MainWindow(QMainWindow):
         self.worker.failed.connect(self._on_failed)
         self._thread.start()
 
+    # -- volumes: which shortcut folders are reachable (own thread; the UI only reads the cache) ----
+    def _start_volume_monitor(self) -> None:
+        self.volumes = VolumeMonitor(self)
+        self._in_refresh = False
+        self.volumes.availability_changed.connect(self._on_availability_changed)
+        self._volume_timer = QTimer(self)
+        self._volume_timer.setInterval(VolumeMonitor.INTERVAL_MS)
+        self._volume_timer.timeout.connect(self.volumes.recheck_unavailable)
+        self._volume_timer.start()
+
+    def _is_available(self, path: str) -> bool:
+        """Last known reachability of a shortcut (never a disk call; unknown counts as available)."""
+        return self.volumes.is_available(str(path))
+
+    @Slot(str, bool)
+    def _on_availability_changed(self, path: str, available: bool) -> None:
+        if self._in_refresh or self._closed or path not in self.session.bookmarks:
+            return
+        self._refresh_shortcuts(check=False)
+        self._on_model_changed()
+
     # -- library index (own thread, never sets _busy) ------------------------------------------
     def _start_index_worker(self) -> None:
         self._index_worker = IndexWorker(self.session.library_index, diff_of=self.session.cache_diff)
@@ -676,13 +702,11 @@ class MainWindow(QMainWindow):
 
     def _last_dir(self) -> str:
         saved = self._state.get("last_dir")
-        if isinstance(saved, str) and Path(saved).is_dir():
-            return saved
-        downloads = Path.home() / "Downloads"
-        return str(downloads if downloads.is_dir() else Path.home())
+        if isinstance(saved, str) and saved:
+            return saved  # the file dialog falls back by itself when the folder is gone
+        return str(Path.home() / "Downloads")
 
-    def _remember_dir(self, path: Path) -> None:
-        folder = path if path.is_dir() else path.parent
+    def _remember_dir(self, folder: Path) -> None:
         self._state["last_dir"] = str(folder)
 
     # -- headers -----------------------------------------------------------------------------
@@ -880,7 +904,13 @@ class MainWindow(QMainWindow):
         if key == self._structural_key:
             return
         self._structural_key = key
-        accept = self._item_filter()
+        cached = self.session.structural_by_origin  # computed with the plan, off the UI thread
+        if cached is not None:
+            kind, path = self._source
+            slot = None if kind == SOURCE_DROPS else ALL_SHORTCUTS if kind == SOURCE_ALL else path or ALL_SHORTCUTS + "-"
+            self.change_banners.set_changes(cached.get(slot, []))
+            return
+        accept = self._item_filter()  # no cache (plan built synchronously elsewhere): compute here
         ids = {i.id for i in self.session.items if accept(i)}
         shown = dataclasses.replace(plan, operations=[op for op in plan.operations if op.item_id in ids])
         self.change_banners.set_changes(structural_changes(shown))
@@ -945,16 +975,26 @@ class MainWindow(QMainWindow):
         cache = self._count_cache
         if cache is not None and cache[0] is plan and cache[1] == key:
             return cache[2]
-        count = self.session.count_pending(self.session.accepted_ids(self._item_filter()))
+        count = self.session.count_pending(self._accepted_ids(plan, key))
         self._count_cache = (plan, key, count)
         return count
+
+    def _accepted_ids(self, plan, key: tuple) -> set[str]:
+        """Ids Apply would run, cached with the same key as the count (shared with the tooltip)."""
+        cache = self._accepted_cache
+        if cache is not None and cache[0] is plan and cache[1] == key:
+            return cache[2]
+        accepted = self.session.accepted_ids(self._item_filter())
+        self._accepted_cache = (plan, key, accepted)
+        return accepted
 
     def _apply_tooltip(self, count: int | None) -> str:
         """Tooltip of Apply: what the N operations are, e.g. « 2 files · 1 folder »."""
         base = "Rename the checked items now (⌘↩)"
         if not count:
             return base
-        files, folders = self.session.count_breakdown(self.session.accepted_ids(self._item_filter()))
+        key = (self.session.user_edits.version, self._source, len(self.session.items))
+        files, folders = self.session.count_breakdown(self._accepted_ids(self.session.plan, key))
         parts = [f"{files} file{'s' if files != 1 else ''}"] if files else []
         if folders:
             parts.append(f"{folders} folder{'s' if folders != 1 else ''}")
@@ -992,7 +1032,7 @@ class MainWindow(QMainWindow):
         kind, path = self._source
         counts = Counter(i.origin for i in self.session.items)
         loaded = self.session.loaded_origins
-        unloaded = [b for b in self.session.bookmarks if b not in loaded and Path(b).is_dir()]
+        unloaded = [b for b in self.session.bookmarks if b not in loaded and self._is_available(b)]
         self.load_bar.setVisible(kind == SOURCE_ALL and bool(unloaded) and self._view != VIEW_SIZES)
         n = len(unloaded)
         self.load_bar.label.setText(f"{n} shortcut{'s' if n != 1 else ''} not loaded yet")
@@ -1019,7 +1059,7 @@ class MainWindow(QMainWindow):
 
     def _empty_shortcut_text(self, path: str) -> tuple[str, str]:
         record = self.shortcut_state.get(path)
-        if not Path(path).is_dir() or (record is not None and record.missing):
+        if not self._is_available(path) or (record is not None and record.missing):
             return "Volume not available", path
         if path in self.session.loaded_origins:
             return "This folder has no media", path
@@ -1184,19 +1224,23 @@ class MainWindow(QMainWindow):
                     out.append(item)
                 walk(index)
 
+        self._apply_source_filters(("files",))  # callers want the list of the current source
         walk(QModelIndex())
         return out
 
     def _visible_folder_rows(self):
+        self._apply_source_filters(("folders",))
         return [self.folder_model.row_at(self.folder_proxy.mapToSource(self.folder_proxy.index(r, 0)).row())
                 for r in range(self.folder_proxy.rowCount())]
 
     def _sync_header_checks(self) -> None:
         """State of the header check boxes: all / some / none of the visible rows checked."""
-        self.tree.check_header.set_check_state(
-            self.model.check_state_of_items(self._visible_items(), include_children=False))
-        self.folder_view.check_header.set_check_state(
-            self.folder_model.check_state_of_rows(self._visible_folder_rows()))
+        if self._view == VIEW_FOLDERS:  # the hidden list is not filtered nor counted
+            self.folder_view.check_header.set_check_state(
+                self.folder_model.check_state_of_rows(self._visible_folder_rows()))
+        else:
+            self.tree.check_header.set_check_state(
+                self.model.check_state_of_items(self._visible_items(), include_children=False))
 
     def toggle_visible_checks(self) -> None:
         """Header check box: check everything visible, or uncheck it when it is all checked."""
@@ -1249,7 +1293,7 @@ class MainWindow(QMainWindow):
         self.details.show_item(item, self.session.linked(item) if item else [], len(selected))
 
     # -- views -------------------------------------------------------------------------------
-    def _sync_view_widgets(self) -> None:
+    def _sync_view_widgets(self, *, sync_central: bool = True) -> None:
         index = VIEWS.index(self._view)
         self.view_actions[self._view].setChecked(True)
         self.segmented.set_current(index)
@@ -1266,7 +1310,8 @@ class MainWindow(QMainWindow):
             widget.setEnabled(not sizes)  # they filter the lists, not the chart
         self.act_find.setEnabled(not sizes)
         self._filter_menu.setEnabled(not sizes)
-        self._sync_central()
+        if sync_central:
+            self._sync_central()
         self.sizes.set_active(sizes)
 
     def set_view(self, view: str) -> None:
@@ -1276,16 +1321,23 @@ class MainWindow(QMainWindow):
             return
         self._view = self._preferred_view = view
         self._state["view"] = view
+        self._apply_source_filters()
         if view == VIEW_FOLDERS and self._folders_dirty:
             self._reset_folders()
         self._sync_view_widgets()
         self._on_selection_changed()
 
     # -- shortcuts (bookmarks) ---------------------------------------------------------------
-    def _refresh_shortcuts(self) -> None:
+    def _refresh_shortcuts(self, *, check: bool = True) -> None:
         paths = self.session.bookmarks
+        if check:  # asked in the background; the answer comes back through availability_changed
+            self._in_refresh = True
+            try:
+                self.volumes.check(list(paths))
+            finally:
+                self._in_refresh = False
         records = {p: self.shortcut_state.get(p) for p in paths}
-        missing = {p for p in paths if not Path(p).is_dir() or (records[p] is not None and records[p].missing)}
+        missing = {p for p in paths if not self._is_available(p) or (records[p] is not None and records[p].missing)}
         badges = {p: r.to_rename for p, r in records.items() if r is not None and not r.missing}
         tooltips = {p: shortcut_tooltip(p, r) for p, r in records.items() if r is not None}
         self.shortcuts.set_bookmarks(paths, badges, missing, tooltips)
@@ -1316,22 +1368,38 @@ class MainWindow(QMainWindow):
         """
         kind, path = source  # type: ignore[misc]
         self._source = (kind, path)
-        self.proxy.set_source_filter(kind, path)
-        self.folder_proxy.set_source_filter(kind, path)
         self._state["selected_source"] = [kind, path]
         self._state["selected_shortcut"] = path if kind == SOURCE_SHORTCUT else None
         self.sizes.set_target(path if kind == SOURCE_SHORTCUT else None)
         self._view = self._preferred_view if kind != SOURCE_DROPS or self._preferred_view != VIEW_SIZES else VIEW_FILES
+        self._apply_source_filters()  # the visible list only; the other one when it is shown
         if self._view == VIEW_FOLDERS and self._folders_dirty:
             self._reset_folders()
-        self._sync_view_widgets()
+        self._sync_view_widgets()  # the page switches at once (cheap: no disk access)
         if kind == SOURCE_SHORTCUT and path:
             self._autoload(path)
-        self._on_model_changed()
+        if not self._source_task_pending:  # counts, banners, Apply and details: once per turn
+            self._source_task_pending = True
+            QTimer.singleShot(0, self._finish_source_change)
+
+    def _finish_source_change(self) -> None:
+        self._source_task_pending = False
+        if not self._closed:
+            self._refresh_counts()
+            self._update_structural()
+
+    def _apply_source_filters(self, ensure: tuple[str, ...] = ()) -> None:
+        """Filter the proxy on screen by the current source; the other one stays out of date until shown."""
+        folders_shown = self._view == VIEW_FOLDERS
+        for name, proxy, shown in (("files", self.proxy, not folders_shown),
+                                   ("folders", self.folder_proxy, folders_shown)):
+            if (shown or name in ensure) and self._proxy_source[name] != self._source:
+                self._proxy_source[name] = self._source
+                proxy.set_source_filter(*self._source)
 
     def _load_cache_at_launch(self) -> None:
         """List the cached content of the shortcuts at once (no parsing); the index then updates it."""
-        todo = [b for b in self.session.bookmarks if Path(b).is_dir() and self.session.has_cache(b)]
+        todo = [b for b in self.session.bookmarks if self._is_available(b) and self.session.has_cache(b)]
         if todo:
             self._launch_load = True
             self._begin_task("Loading")
@@ -1361,7 +1429,7 @@ class MainWindow(QMainWindow):
         """Verify a shortcut the first time it is selected (queued while a task runs); a cached
         shortcut is listed from its cache instead."""
         if (path in self.session.loaded_origins or path in self._loading or path in self._queued_verify
-                or path not in self.session.bookmarks or not Path(path).is_dir()):
+                or path not in self.session.bookmarks or not self._is_available(path)):
             return
         if self._busy:
             self._queued_verify.append(path)
@@ -1374,7 +1442,7 @@ class MainWindow(QMainWindow):
 
     def load_all_shortcuts(self) -> None:
         """Verify the shortcuts whose content is not in the session yet (the All view never does it alone)."""
-        todo = [b for b in self.session.bookmarks if b not in self.session.loaded_origins and Path(b).is_dir()]
+        todo = [b for b in self.session.bookmarks if b not in self.session.loaded_origins and self._is_available(b)]
         if todo:
             self.verify(todo)
 
@@ -1555,7 +1623,7 @@ class MainWindow(QMainWindow):
     def add_files_dialog(self) -> None:
         names, _ = QFileDialog.getOpenFileNames(self, "Add Files", self._last_dir())
         if names:
-            self._remember_dir(Path(names[0]))
+            self._remember_dir(Path(names[0]).parent)
             self.add_paths([Path(n) for n in names])
 
     def add_folder_dialog(self) -> None:
@@ -1778,8 +1846,7 @@ class MainWindow(QMainWindow):
             for old, new in moves:  # the selected shortcut follows its folder
                 if self._source == (SOURCE_SHORTCUT, old):
                     self._source = (SOURCE_SHORTCUT, new)
-                    self.proxy.set_source_filter(SOURCE_SHORTCUT, new)
-                    self.folder_proxy.set_source_filter(SOURCE_SHORTCUT, new)
+                    self._apply_source_filters()
                 self.shortcuts.follow_move(old, new)
         if changed:
             self._save_shortcut_state()
@@ -1824,7 +1891,7 @@ class MainWindow(QMainWindow):
         self._set_busy(False)
         QTimer.singleShot(0, self._run_queued_verify)
         self.model.set_pending(False)
-        self.model.reset()
+        self.model.reset(self.worker.take_prebuilt_rows())  # built on the worker: no tree walk here
         self._reset_folders()
         self._on_model_changed()
         if self._history_dialog is not None:
@@ -2066,6 +2133,8 @@ class MainWindow(QMainWindow):
         if not self._thread.wait(10000):
             log.warning("worker thread did not stop in time")
         self._index_runner.stop()
+        self._volume_timer.stop()
+        self.volumes.stop()
         self.sizes.shutdown()
 
     def closeEvent(self, event) -> None:  # noqa: N802

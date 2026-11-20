@@ -906,6 +906,7 @@ class FolderTableModel(QAbstractTableModel):
         self._rows: list[FolderRow] = []
         self._editable = True
         self._checks: dict[str, bool] = {}  # folder item id -> checked (checkable folders only)
+        self._bases: dict[Path, Path] = {}  # created folder -> nearest folder that already exists
         self.reset()
 
     @staticmethod
@@ -915,8 +916,24 @@ class FolderTableModel(QAbstractTableModel):
     def reset(self) -> None:
         self.beginResetModel()
         self._rows = self.session.folder_rows()
+        self._bases = self._existing_bases(self._rows)
         self._load_checks()
         self.endResetModel()
+
+    @staticmethod
+    def _existing_bases(rows: list[FolderRow]) -> dict[Path, Path]:
+        """Nearest existing ancestor of each folder to create, without touching the disk.
+
+        The plan lists every missing folder, so the first ancestor that is not among them exists.
+        """
+        created = {r.path for r in rows if r.virtual}
+        bases: dict[Path, Path] = {}
+        for path in created:
+            base = path.parent
+            while base in created and base != base.parent:
+                base = base.parent
+            bases[path] = base
+        return bases
 
     def _load_checks(self) -> None:
         session = self.session
@@ -952,10 +969,7 @@ class FolderTableModel(QAbstractTableModel):
     def transformed_text(self, row: FolderRow) -> str:
         """Target path relative to the parent folder (virtual rows: below the nearest existing folder)."""
         if row.virtual:
-            base = row.path.parent
-            while not base.exists() and base != base.parent:
-                base = base.parent
-            return relative_label(row.path, base)
+            return relative_label(row.path, self._bases.get(row.path, row.path.parent))
         return relative_label(row.target or row.path, row.path.parent)
 
     def rowCount(self, parent: QModelIndex | QPersistentModelIndex = QModelIndex()) -> int:  # noqa: B008

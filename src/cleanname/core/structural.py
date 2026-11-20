@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -76,11 +77,12 @@ def structural_changes(plan: OperationPlan) -> list[StructuralChange]:
         key = str(folder)
         e = media.setdefault(key, {"name": name, "folder": folder, "packs": [], "files": {},
                                    "extras": [0, 0], "subs": 0, "merge": False, "created": 0,
-                                   "source": None, "pack_dir": None, "ids": []})
+                                   "source": None, "pack_dir": None, "ids": [], "id_set": set()})
         if op is not None:
             if e["source"] is None:
                 e["source"] = op.source
-            if op.item_id is not None and op.item_id not in e["ids"]:
+            if op.item_id is not None and op.item_id not in e["id_set"]:
+                e["id_set"].add(op.item_id)
                 e["ids"].append(op.item_id)
         return e
 
@@ -105,8 +107,12 @@ def structural_changes(plan: OperationPlan) -> list[StructuralChange]:
             e["files"].setdefault(into, []).append(op.source.name)
         if folder not in created and not op.source.is_relative_to(folder):
             e["merge"] = True
-    for e in media.values():
-        e["created"] = sum(1 for p in created if p == e["folder"] or p.is_relative_to(e["folder"]))
+    folders = {e["folder"]: e for e in media.values()}
+    for d in created:  # each created dir counts for every media folder that is it or an ancestor
+        for p in (d, *d.parents):
+            hit = folders.get(p)
+            if hit is not None:
+                hit["created"] += 1
     out: list[StructuralChange] = []
     for e in media.values():
         actions: list[str] = list(e["packs"])
@@ -125,4 +131,28 @@ def structural_changes(plan: OperationPlan) -> list[StructuralChange]:
             actions.append(f"create {_plural(e['created'], 'folder')}")
         reveal: Path = e["pack_dir"] or e["source"].parent
         out.append(StructuralChange(e["name"], actions, reveal, e["ids"]))
+    return out
+
+
+#: key of the "every shortcut" view in :func:`structural_by_origin`
+ALL_SHORTCUTS = "\x00all"
+
+
+def structural_by_origin(plan: OperationPlan, origin_of: dict[str, str | None]
+                         ) -> dict[str | None, list[StructuralChange]]:
+    """Structural changes per source, computed once: one entry per origin (None: dropped items).
+
+    ``origin_of`` maps item ids to their origin; operations of unknown items are ignored (as when
+    the plan is restricted to the items of a source). ``ALL_SHORTCUTS`` holds every origin but None.
+    """
+    groups: dict[str | None, list[Operation]] = {}
+    for op in plan.operations:
+        if op.item_id in origin_of:
+            groups.setdefault(origin_of[op.item_id], []).append(op)
+    out: dict[str | None, list[StructuralChange]] = {}
+    for origin, ops in groups.items():
+        out[origin] = structural_changes(dataclasses.replace(plan, operations=ops))
+    out[ALL_SHORTCUTS] = structural_changes(dataclasses.replace(
+        plan, operations=[op for op in plan.operations
+                          if op.item_id in origin_of and origin_of[op.item_id] is not None]))
     return out

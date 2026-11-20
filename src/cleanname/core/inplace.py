@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import unicodedata
+from collections import ChainMap
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,7 +28,7 @@ from cleanname.core.formatting import (
     format_season_folder,
     season_dir_number,
 )
-from cleanname.core.library import LibraryIndex, parse_library_folder_name, title_key
+from cleanname.core.library import LibraryEntry, LibraryIndex, parse_library_folder_name, title_key
 from cleanname.core.models import (
     ExtraCategory,
     ExtraInfo,
@@ -189,11 +190,34 @@ class _Run:
         self._parse: dict[Path, ReleaseInfo] = {}
         self._siblings: dict[tuple[Path, Path | None], list[str]] = (
             siblings_cache if siblings_cache is not None else {})
+        self._dirs_by_parent: dict[Path, list[tuple[Path, MediaItem]]] | None = None
+        self._under: dict[Path, list[MediaItem]] | None = None
+        self._lib_base: dict[Path, tuple[dict[str, list[LibraryEntry]], dict[str, LibraryEntry]]] = {}
         self.exts = known_extensions(settings)
         #: (parent folder, title key) -> the single year known for that show among its folders
         self.year_hints: dict[tuple[Path, str], int] = {}
 
     # -- small helpers ---------------------------------------------------------------------
+    def dirs_in(self, parent: Path) -> list[tuple[Path, MediaItem]]:
+        """Folder items directly inside ``parent`` (indexed once; same order as ``dirs``)."""
+        if self._dirs_by_parent is None:
+            index: dict[Path, list[tuple[Path, MediaItem]]] = {}
+            for p, d in self.dirs.items():
+                index.setdefault(p.parent, []).append((p, d))
+            self._dirs_by_parent = index
+        return self._dirs_by_parent.get(parent, [])
+
+    def items_under(self, root: Path) -> list[MediaItem]:
+        """Items at or below ``root``, in item order. Every item is indexed once under each of its
+        ancestors, so a group finds its items without testing all of them (linear overall)."""
+        if self._under is None:
+            under: dict[Path, list[MediaItem]] = {}
+            for item in self.items:
+                for p in (item.source, *item.source.parents):
+                    under.setdefault(p, []).append(item)
+            self._under = under
+        return self._under.get(root, [])
+
     def parse_dir(self, path: Path) -> ReleaseInfo:
         if path not in self._parse:
             known = self.dirs.get(path)
@@ -204,20 +228,47 @@ class _Run:
         return self._parse[path]
 
     def siblings(self, parent: Path, exclude: Path | None) -> list[str]:
-        key = (parent, exclude)
+        """Plex-named sub-folders of ``parent`` (minus ``exclude``): listed once per parent."""
+        key = (parent, None)
         if key not in self._siblings:
             names: list[str] = []
             try:
                 with os.scandir(parent) as it:
                     for e in it:
                         if (e.is_dir(follow_symlinks=False) and not e.name.startswith(".")
-                                and (exclude is None or e.name != exclude.name)
                                 and not is_generic_folder(e.name) and _is_plex_name(e.name)):
                             names.append(e.name)
             except OSError:
                 pass
             self._siblings[key] = sorted(names)
-        return self._siblings[key]
+        names = self._siblings[key]
+        if exclude is None or exclude.name not in names:
+            return names
+        return [n for n in names if n != exclude.name]
+
+    def movie_library(self, parent: Path, exclude: Path | None) -> LibraryIndex:
+        """Index of the movie folders of ``parent`` except ``exclude``; parsed once per parent.
+
+        Same answers as ``LibraryIndex.from_folder_names(self.siblings(parent, exclude), [])``, but
+        a film only overlays the one title list that loses its own folder.
+        """
+        base = self._lib_base.get(parent)
+        if base is None:
+            by_key: dict[str, list[LibraryEntry]] = {}
+            entries: dict[str, LibraryEntry] = {}
+            for name in self.siblings(parent, None):
+                entry = entries[name] = parse_library_folder_name(name)
+                by_key.setdefault(title_key(entry.title), []).append(entry)
+            base = self._lib_base[parent] = (by_key, entries)
+        by_key, entries = base
+        index = LibraryIndex([], [])
+        gone = entries.get(exclude.name) if exclude is not None else None
+        if gone is None:
+            index._movie_idx = by_key
+        else:
+            key = title_key(gone.title)
+            index._movie_idx = ChainMap({key: [e for e in by_key[key] if e is not gone]}, by_key)
+        return index
 
     def show_names(self, parent: Path, root: Path | None) -> list[str]:
         """Existing show folders of ``parent`` that new episodes may join, one per show.
@@ -574,7 +625,7 @@ def _film(run: _Run, g: _Group) -> None:
             run.fail(v, "movie title unknown")
         return
     parent = g.parent
-    library = LibraryIndex.from_folder_names(run.siblings(parent, g.root), [])
+    library = run.movie_library(parent, g.root)
     roots = LibraryRoots(movies=str(parent))
     built0 = build_movie_target(rel0, mains[0].source.suffix, roots=roots, library=library,
                                 settings=settings)
@@ -759,8 +810,7 @@ def _series(run: _Run, g: _Group) -> None:
     show_final = parent / show_folder
     season_parents = {finals[v.id].parent for v, _ in ok}
     if g.root is not None:
-        season_dirs = [d for p, d in run.dirs.items()
-                       if p.parent == g.root and _SEASON_DIR.match(p.name)]
+        season_dirs = [d for p, d in run.dirs_in(g.root) if _SEASON_DIR.match(p.name)]
         is_root = (g.fixed or bool(season_dirs) or len(season_parents) > 1
                    or any(_season_dir_between(v, g.root) for v, _ in ok))
         if is_root:
@@ -1025,8 +1075,8 @@ def _register(run: _Run, g: _Group) -> None:
             if sc is not None:
                 sc.group_id = g.gid
     if g.root is not None:
-        for item in run.items:
-            if item.group_id is None and (item.source == g.root or item.source.is_relative_to(g.root)):
+        for item in run.items_under(g.root):
+            if item.group_id is None:
                 item.group_id = g.gid
 
 

@@ -44,6 +44,7 @@ from cleanname.core.models import (
 from cleanname.core.normalize import sanitize_component
 from cleanname.core.plex import build_sidecar_target
 from cleanname.core.planner import build_plan, protected_dirs_for
+from cleanname.core.structural import StructuralChange, structural_by_origin
 from cleanname.core.rename_rules import Rule
 from cleanname.core.shortcut_state import ShortcutRecord, now_iso
 from cleanname.core.scanner import ScanResult, is_filtered_name, scan
@@ -118,6 +119,32 @@ class FolderRow:
     origin: str | None = None  # source of the folder (None: dropped or added)
 
 
+def _index_moves(moves: Iterable[tuple[Path, Path]]) -> dict[Path, list[tuple[int, Path]]]:
+    by_source: dict[Path, list[tuple[int, Path]]] = {}
+    for order, (source, target) in enumerate(moves):
+        by_source.setdefault(source, []).append((order, target))
+    return by_source
+
+
+def _follow_moves(path: Path, by_source: dict[Path, list[tuple[int, Path]]]) -> Path:
+    """``path`` after the indexed moves applied in order: each takes the path or one of its ancestors.
+
+    Linear in the depth of the path: the earliest move (after the last one taken) that applies is
+    found by looking the path and its ancestors up.
+    """
+    last = -1
+    while True:
+        best: tuple[int, Path, Path] | None = None
+        for probe in (path, *path.parents):
+            for order, target in by_source.get(probe, ()):
+                if order > last and (best is None or order < best[0]):
+                    best = (order, probe, target)
+        if best is None:
+            return path
+        last, probe, target = best
+        path = target if probe == path else target / path.relative_to(probe)
+
+
 def _relative(path: Path, base: Path) -> str:
     """``path`` relative to ``base`` ("." for the folder itself); the absolute path if outside."""
     try:
@@ -143,6 +170,9 @@ class Session:
         self._edits_store: UserEditsStore | None = None  # persisted user edits, created on first use
         self.settings_file = settings_file  # None: default settings path
         self.plan: OperationPlan | None = None
+        #: structural changes per source (see core.structural), computed with the plan (off the UI
+        #: thread); None until a plan is built and whenever the items change
+        self.structural_by_origin: dict[str | None, list[StructuralChange]] | None = None
         self.pending_count = 0
         self._conflicts: dict[str, tuple[ItemStatus, str]] = {}
         self._reported: set[str] = set()
@@ -456,6 +486,7 @@ class Session:
     def invalidate_caches(self) -> None:
         """Forget the cached folder listings (the disk or the item list changed)."""
         self._siblings.clear()
+        self.structural_by_origin = None
 
     def add_items(self, items: list[MediaItem], paths: Iterable[Path], *, apply_edits: bool = True) -> None:
         self.invalidate_caches()
@@ -888,6 +919,8 @@ class Session:
         parser = self._context().parser
         known = {os.path.realpath(i.source): i for i in self.items}
         containers = self._container_dirs()
+        was_empty = not self.items
+        analysed: list[list[MediaItem]] = []  # the item list of each folder analysed in this call
 
         current_files = 0
 
@@ -932,6 +965,7 @@ class Session:
             if not analyze_plex(result.items, self.settings, parser, cancel=cancel,
                                 progress=progress, on_item=on_item):
                 break
+            analysed.append(result.items)
             self._apply_manual_names(result.items)
             self._apply_ignores(result.items)
             groups: dict[str, list[MediaItem]] = {}
@@ -987,7 +1021,12 @@ class Session:
             out.records[origin] = record
         if out.added:
             self.add_items(out.added, [])
-            if self.mode is Mode.PLEX:
+            only = analysed[0] if len(analysed) == 1 else None
+            # a single folder analysed into an empty session whose list is exactly what was analysed
+            # (same objects, same order): a second pass over everything would give the same result
+            covered = (was_empty and only is not None and len(only) == len(self.items)
+                       and all(a is b for a, b in zip(only, self.items, strict=True)))
+            if self.mode is Mode.PLEX and not covered:
                 self.analyze()
         if self.mode is Mode.PLEX and out.records:
             self.save_analysis_cache([o for o, r in out.records.items() if not r.missing])
@@ -1181,6 +1220,7 @@ class Session:
                 origin = item.origin if item is not None else None
                 self.pending_by_origin[origin] = self.pending_by_origin.get(origin, 0) + 1
         self.plan = plan
+        self.structural_by_origin = structural_by_origin(plan, {i.id: i.origin for i in self.items})
         self.pending_check.clear()
         log.debug("refresh_plan: %d operations in %.1f ms", len(plan.operations),
                   (time.perf_counter() - started) * 1000)
@@ -1313,8 +1353,7 @@ class Session:
         self._reported.add(report.batch_id)
         self.invalidate_caches()
         done = [(r.source, r.target) for r in report.results if r.state is OpState.DONE]
-        for source, target in done:
-            self._remap(source, target)
+        self._remap_many(done)
         self.edits_store.remap(done)
         if done and self.settings.bookmarks:
             self._index_call("remap", lambda idx: idx.remap_many(done))
@@ -1331,14 +1370,9 @@ class Session:
     def _remap_bookmarks(self, report: ExecutionReport) -> None:
         """Follow renamed or moved bookmark folders (or their ancestors) and persist the change."""
         current = [Path(b) for b in self.settings.bookmarks]
-        for result in report.results:
-            if result.state is not OpState.DONE:
-                continue
-            for pos, b in enumerate(current):
-                if b == result.source:
-                    current[pos] = result.target
-                elif result.source in b.parents:
-                    current[pos] = result.target / b.relative_to(result.source)
+        moves = [(r.source, r.target) for r in report.results if r.state is OpState.DONE]
+        by_source = _index_moves(moves)
+        current = [_follow_moves(b, by_source) for b in current]
         if [str(b) for b in current] != list(self.settings.bookmarks):
             moves = [(old, str(new)) for old, new in zip(self.settings.bookmarks, current, strict=True)
                      if old != str(new)]
@@ -1364,12 +1398,16 @@ class Session:
         moves, self.bookmark_moves = self.bookmark_moves, []
         return moves
 
-    def _remap(self, source: Path, target: Path) -> None:
-        for item in self.items:
-            if item.source == source:
-                item.source = target
-            elif source in item.source.parents:
-                item.source = target / item.source.relative_to(source)
+    def _remap_many(self, moves: list[tuple[Path, Path]]) -> None:
+        """Follow renames in order, as if each ``(source, target)`` were applied to every item in turn.
+
+        Linear: the moves are indexed by source; an item looks its own path and its ancestors up and
+        takes the earliest move (after the last one it took) that applies, until none is left.
+        """
+        by_source = _index_moves(moves)
+        if by_source:
+            for item in self.items:
+                item.source = _follow_moves(item.source, by_source)
 
     # -- PLEX mode: views --------------------------------------------------------------------
     def tree(self) -> list[RowNode]:
@@ -1414,7 +1452,7 @@ class Session:
         """Folders that change, then virtual rows for the folders the plan will create."""
         rows = [FolderRow(i.source, i.target_path, i, False, i.origin) for i in self.items
                 if i.is_dir and _changes(i)]
-        plan = self.plan or self.refresh_plan()
+        plan = self.plan or OperationPlan(self.mode)  # never rebuilt here: the worker refreshes the plan
         by_id = {i.id: i for i in self.items}
         origin_of: dict[Path, str | None] = {}  # source of the first operation that needs the folder
         for op in plan.operations:

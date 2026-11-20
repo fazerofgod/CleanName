@@ -55,17 +55,21 @@ def _files(window: MainWindow) -> set[str]:
     return names
 
 
-def test_click_filters_files_and_folders_and_all_restores(win: MainWindow, two) -> None:
+def test_click_filters_files_and_folders_and_all_restores(win: MainWindow, two, qtbot) -> None:
     a, b = two
     everything = _files(win)
+    win.set_view("folders")  # the folders list is only built (and filtered) while shown
     folders_all = win.folder_proxy.rowCount()
+    win.set_view("files")
     assert win.shortcuts.selected_path() is None and win.shortcuts.list.item(0).text() == "All shortcuts"
     _click(win, a)
     names = _files(win)
     assert "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv" in names
     assert not any(n.startswith("Show") for n in names)
+    qtbot.waitUntil(lambda: win.counts_label.text().startswith("Showing a · "))  # refreshed once per turn
+    win.set_view("folders")  # the hidden list is filtered when it is shown
     assert win.folder_proxy.rowCount() < folders_all or folders_all == 0
-    assert win.counts_label.text().startswith("Showing a · ")
+    win.set_view("files")
     here = win.session.pending_by_origin[str(a)]
     assert win.apply_button.text() == f"Apply {here} change{'s' if here != 1 else ''}"  # Apply follows the source
     assert win.session.pending_count > here
@@ -73,7 +77,11 @@ def test_click_filters_files_and_folders_and_all_restores(win: MainWindow, two) 
     assert "Show.S01E01.1080p.WEB-DL-GRP.mkv" in _files(win)
     assert not any(n.startswith("The.Matrix") for n in _files(win))
     _click(win, None)
-    assert _files(win) == everything and win.folder_proxy.rowCount() == folders_all
+    assert _files(win) == everything
+    win.set_view("folders")
+    assert win.folder_proxy.rowCount() == folders_all
+    win.set_view("files")
+    qtbot.waitUntil(lambda: not win.counts_label.text().startswith("Showing"))
     assert not win.counts_label.text().startswith("Showing")
     assert win.apply_button.text() == f"Apply {win.session.pending_count} changes"
 

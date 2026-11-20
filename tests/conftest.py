@@ -59,3 +59,11 @@ def qt_thread_warnings() -> Iterator[list[str]]:
         qInstallMessageHandler(previous)
     bad = [m for m in messages if "another thread" in m or "killTimer" in m or "startTimer" in m]
     assert not bad, f"Qt thread-affinity warnings: {bad}"
+
+
+@pytest.fixture(autouse=True)
+def _synchronous_volume_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shortcut availability is checked inline (no background thread) unless a test opts out."""
+    from cleanname.ui.workers import VolumeMonitor
+
+    monkeypatch.setattr(VolumeMonitor, "synchronous", True)
