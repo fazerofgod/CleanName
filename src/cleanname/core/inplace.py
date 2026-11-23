@@ -25,9 +25,9 @@ from cleanname.core.config import LibraryRoots, Settings
 from cleanname.core.formatting import (
     SEASON_DIR_RE,
     apply_word_separator,
-    format_season_folder,
     season_dir_number,
 )
+from cleanname.core import naming_format
 from cleanname.core.library import LibraryEntry, LibraryIndex, parse_library_folder_name, title_key
 from cleanname.core.models import (
     ExtraCategory,
@@ -196,6 +196,8 @@ class _Run:
         self.exts = known_extensions(settings)
         #: (parent folder, title key) -> the single year known for that show among its folders
         self.year_hints: dict[tuple[Path, str], int] = {}
+        #: (parent folder, title key, season) -> ids of the groups that put episodes in that season
+        self.season_claims: dict[tuple[Path, str, int | None], set[str]] = {}
 
     # -- small helpers ---------------------------------------------------------------------
     def dirs_in(self, parent: Path) -> list[tuple[Path, MediaItem]]:
@@ -772,6 +774,8 @@ def _series(run: _Run, g: _Group) -> None:
     ok: list[tuple[MediaItem, list[str]]] = []
     review_ids: set[str] = set()
     ep_stems: dict[tuple[int | None, tuple[int, ...]], str] = {}
+    season_names: dict[int, str] = {}  # season number -> folder name given by the season format
+    show_title: tuple[str | None, int | None] = (None, None)
     for v in eps:
         rel = _context_release(run, v, g)
         if rel is None:
@@ -795,6 +799,10 @@ def _series(run: _Run, g: _Group) -> None:
         folders = list(built.folders)
         if g.fixed and g.root is not None:
             folders[0] = g.root.name
+        if rel.season is not None and len(folders) > 1:
+            season_names.setdefault(rel.season, folders[1])
+        if show_title[0] is None:
+            show_title = (rel.title, rel.year)
         finals[v.id] = parent.joinpath(*folders, built.filename)
         v.errors = []
         _apply_built(v, built, settings)
@@ -821,11 +829,18 @@ def _series(run: _Run, g: _Group) -> None:
             if not merged:
                 for d in season_dirs:
                     n = _season_number(d.source.name)
-                    if n is not None and d.source.name != format_season_folder(n):
-                        dirmap.add(d.source, show_final / format_season_folder(n))
+                    want = n is not None and (season_names.get(n) or naming_format.season_folder_name(
+                        settings.naming, naming_format.fields_for(
+                            show_title[0], show_title[1], season=n), settings.clean))
+                    if n is not None and want and d.source.name != want:
+                        dirmap.add(d.source, show_final / want)
         elif len(season_parents) == 1 and len(ok) == len(eps):
             (season_final,) = season_parents
-            if season_final != g.root and not os.path.lexists(season_final):
+            # the release folder becomes the season folder only when no other group (another
+            # episode folder, loose episodes) feeds the same season: else they would all collide
+            # on one rename and each episode would get its own folder
+            if (season_final != g.root and not os.path.lexists(season_final)
+                    and not _season_shared(run, g, ok)):
                 dirmap.add(g.root, season_final)
 
     for v, _ in ok:
@@ -1052,15 +1067,32 @@ def _build_groups(run: _Run) -> list[_Group]:
     return groups
 
 
+def _season_shared(run: _Run, g: _Group, ok: list[tuple[MediaItem, list[str]]]) -> bool:
+    """True when another group also puts episodes of the same show season in the same parent."""
+    for v, _ in ok:
+        rel = _context_release(run, v, g)
+        if rel is not None and rel.title:
+            key = (g.parent, title_key(rel.title), rel.season)
+            if run.season_claims.get(key, set()) - {g.gid}:
+                return True
+    return False
+
+
 def _collect_year_hints(run: _Run, groups: list[_Group]) -> None:
     """When all folders of one show (same title key, same parent) agree on a single year, the
     folders without a year take it, so they end up in the same ``Show (Year)`` folder."""
     years: dict[tuple[Path, str], set[int]] = {}
+    run.season_claims = {}
     for g in groups:
-        if not g.series or g.fixed:
+        if not g.series:
             continue
         for v in g.videos:
             rel = _context_release(run, v, g) if v.media_type is MediaType.EPISODE else None
+            if rel is not None and rel.title:
+                run.season_claims.setdefault(
+                    (g.parent, title_key(rel.title), rel.season), set()).add(g.gid)
+            if g.fixed:
+                continue
             if rel is not None and rel.title and rel.year:
                 years.setdefault((g.parent, title_key(rel.title)), set()).add(rel.year)
     run.year_hints = {key: next(iter(ys)) for key, ys in years.items() if len(ys) == 1}
@@ -1114,6 +1146,7 @@ def analyze_plex(
     parser is not called. ``siblings_cache``: folder listings shared between calls.
     """
     total = len(items)
+    naming_format.activate(settings.naming)
     for item in items:
         if _cancelled(cancel):
             return False

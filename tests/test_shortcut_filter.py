@@ -135,7 +135,8 @@ def test_context_menu_actions(win: MainWindow, two, qtbot, monkeypatch) -> None:
     assert [x.text() for x in menu.actions() if x.text()] == [
         "Verify This Shortcut", "Reveal in Finder", "Clean This Folder…", "Remove Shortcut"]
     calls: list[list[str]] = []
-    monkeypatch.setattr("cleanname.ui.main_window.subprocess.run", lambda cmd, **k: calls.append(cmd))
+    monkeypatch.setattr("cleanname.ui.finder.QProcess.startDetached",
+                        staticmethod(lambda prog, args=(), *a: calls.append([prog, *args]) or True))
     menu.actions()[1].trigger()
     assert calls == [["open", "-R", str(a)]]
     win.session.clear()

@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -98,6 +99,7 @@ class AnalysisWorker(QObject):
     _request_edit = Signal(str, object, object)
     _request_type = Signal(object, object)
     _request_name = Signal(str, object)
+    _request_naming = Signal(object, object)
     _request_plan = Signal(int)
     _request_cache = Signal(object)
     _request_delta = Signal(object)
@@ -106,6 +108,7 @@ class AnalysisWorker(QObject):
         super().__init__(parent)
         self.session = session
         self._cancel = threading.Event()
+        self._stopping = threading.Event()  # set once, at shutdown: every pass gives up at its next check
         self._last_emit = 0.0
         self._buffer = ScanActivity()
         self._last_flush = 0.0
@@ -121,6 +124,7 @@ class AnalysisWorker(QObject):
         self._request_edit.connect(self._run_edit)
         self._request_type.connect(self._run_type)
         self._request_name.connect(self._run_name)
+        self._request_naming.connect(self._run_naming)
         self._request_plan.connect(self._run_plan)
         self._request_cache.connect(self._run_cache)
         self._request_delta.connect(self._run_delta)
@@ -177,6 +181,10 @@ class AnalysisWorker(QObject):
         """Re-analyse the group of an item whose name the user typed (the row already shows it), queued."""
         self._request_name.emit(item_id, name)
 
+    def apply_naming(self, naming: object, word_separator: str | None = None) -> None:
+        """Use ``naming`` in memory (live preview, not saved) and re-propose all targets, queued."""
+        self._request_naming.emit(naming, word_separator)
+
     def refresh_plan_later(self, generation: int) -> None:
         """Rebuild the whole plan unless a newer change arrives first; ``plan_ready`` reports it."""
         self._request_plan.emit(generation)
@@ -191,6 +199,11 @@ class AnalysisWorker(QObject):
 
     def cancel(self) -> None:
         """Request cancellation of the running task (thread-safe)."""
+        self._cancel.set()
+
+    def abort(self) -> None:
+        """Shutdown: cancel the running task and make every plan check / later task give up at once."""
+        self._stopping.set()
         self._cancel.set()
 
     # -- scan tracking (worker thread) -------------------------------------------------------
@@ -360,10 +373,22 @@ class AnalysisWorker(QObject):
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The rename", exc)
 
+    @Slot(object, object)
+    def _run_naming(self, naming: object, word_separator: str | None) -> None:
+        try:
+            started = time.perf_counter()
+            ids = self.session.apply_naming(naming, word_separator)  # type: ignore[arg-type]
+            rows = self.session.tree()
+            elapsed = time.perf_counter() - started
+            log.debug("naming preview on %d item(s): %.1f ms", len(ids), elapsed * 1000)
+            self.type_applied.emit(EditResult(EDIT_CONTENT, ids, rows, elapsed))
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            self._fail("The naming format", exc)
+
     @Slot(int)
     def _run_plan(self, generation: int) -> None:
         def obsolete() -> bool:
-            return generation != self._latest_gen
+            return generation != self._latest_gen or self._stopping.is_set()
 
         try:
             if obsolete():
@@ -381,9 +406,11 @@ class AnalysisWorker(QObject):
         try:
             loaded = self.session.load_cached(shortcuts)
             if loaded:
-                self.session.refresh_plan()
+                self.session.refresh_plan(cancel=self._stopping.is_set)
             self.cache_loaded.emit(loaded)
             self._finish(False)
+        except PlanCancelled:  # shutdown: nothing left to report
+            log.debug("plan check abandoned at shutdown")
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("Loading the cache", exc)
 
@@ -397,10 +424,12 @@ class AnalysisWorker(QObject):
                 if self.session.apply_cache_diff(shortcut, diff, cancel=self._cancel):
                     done.append(shortcut)
             if done:
-                self.session.refresh_plan()  # the plan is recalculated once, in the background
+                self.session.refresh_plan(cancel=self._stopping.is_set)  # recalculated once, in the background
                 self.session.save_analysis_cache(done)
             self.delta_applied.emit(done)
             self._finish(self._cancel.is_set())
+        except PlanCancelled:  # shutdown: nothing left to report
+            log.debug("plan check abandoned at shutdown")
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The update", exc)
 
@@ -413,9 +442,11 @@ class AnalysisWorker(QObject):
                 bookmarks, cancel=self._cancel, on_path=self._on_path, on_item=self._on_item,
                 progress=self._analyze_progress)
             self._flush_activity(force=True)
-            self.session.refresh_plan()
+            self.session.refresh_plan(cancel=self._stopping.is_set, use_scan_listing=True)
             self.verify_finished.emit(result)
             self._finish(self._cancel.is_set())
+        except PlanCancelled:  # shutdown: nothing left to report
+            log.debug("plan check abandoned at shutdown")
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The verification", exc)
 
@@ -726,7 +757,15 @@ class VolumeMonitor(QObject):
     synchronous = False
 
     availability_changed = Signal(str, bool)
+    #: first answer for a path (available or not): the window starts what waited for it
+    availability_known = Signal(str, bool)
     volume_info = Signal(str, object, object)  # path, mount URL or None, st_dev or None
+    #: a remount attempt started / ended for a volume (display name, all its shortcuts reachable)
+    remount_started = Signal(str)
+    remount_finished = Signal(str, bool)
+    _remount_answer = Signal(object)  # from a remount thread to the UI thread
+    #: parallel remounts (one per volume, never more than this at once)
+    REMOUNT_THREADS = 3
 
     def __init__(self, parent: QObject | None = None, *,
                  checker: Callable[[list[str]], dict[str, bool]] | None = None) -> None:
@@ -740,12 +779,42 @@ class VolumeMonitor(QObject):
         self._found_lock = threading.Lock()
         self._checker_obj: _VolumeChecker | None = None
         self._runner: WorkerThread | None = None
+        self._pool: ThreadPoolExecutor | None = None  # remounts: they never queue behind a check
         self._watcher = None
         self._debounce: QTimer | None = None
+        self._remount_answer.connect(self._apply_remount)
 
     # -- checks (the checking thread) --------------------------------------------------------
+    @staticmethod
+    def _volume_key(path: str) -> str:
+        """Shortcuts on one network volume share one reachability answer (and one remount)."""
+        root = volumes.volume_root(path)
+        return str(root) if root is not None else str(path)
+
     def _probe(self, paths: list[str]) -> dict[str, bool]:
+        """Reachability of ``paths``: each volume is tested once, the volumes in parallel (a hung
+        mount costs one bounded timeout, not one per shortcut)."""
+        groups: dict[str, list[str]] = {}
+        for path in paths:
+            groups.setdefault(self._volume_key(path), []).append(path)
         out: dict[str, bool] = {}
+        if len(groups) <= 1:
+            for members in groups.values():
+                out.update(self._probe_volume(members))
+            return out
+        with ThreadPoolExecutor(max_workers=min(len(groups), 6), thread_name_prefix="cleanname-vol") as pool:
+            for answer in pool.map(self._probe_volume, groups.values()):
+                out.update(answer)
+        return out
+
+    def _probe_volume(self, paths: list[str]) -> dict[str, bool]:
+        out: dict[str, bool] = {}
+        key = self._volume_key(paths[0])
+        if key != paths[0] and not volumes.is_available(key):  # the volume itself is gone: all of them are
+            for path in paths:
+                out[path] = False
+                self._learned.pop(path, None)
+            return out
         for path in paths:
             hint = self.hints.get(path)
             ok = volumes.is_available(path, hint)
@@ -764,15 +833,48 @@ class VolumeMonitor(QObject):
                     self._found[path] = (url, dev)
         return out
 
-    def _remount(self, targets: dict[str, str], only_offline: bool) -> dict[str, bool]:
-        """Probe, mount again what is unreachable (all targets when not ``only_offline``), probe again."""
-        paths = list(targets)
+    def _remount_volume(self, paths: list[str], url: str, only_offline: bool) -> dict[str, bool]:
+        """One volume: probe, mount it once if needed (always when not ``only_offline``), probe again."""
         first = self.checker(paths) if only_offline else {}
         todo = [p for p in paths if not first.get(p, False)]
-        for path in todo:
-            volumes.try_remount(targets[path])
-        first.update(self.checker(todo) if todo else {})
+        if todo:
+            volumes.try_remount(url, volumes.REMOUNT_TIMEOUT)
+            first.update(self.checker(todo))
         return first
+
+    def _remount_groups(self, targets: dict[str, str]) -> dict[str, tuple[list[str], str]]:
+        groups: dict[str, tuple[list[str], str]] = {}
+        for path, url in targets.items():
+            groups.setdefault(self._volume_key(path), ([], url))[0].append(path)
+        return groups
+
+    def _remount(self, targets: dict[str, str], only_offline: bool) -> dict[str, bool]:
+        """All the volumes of ``targets`` one after the other (the synchronous path; threads use a pool)."""
+        out: dict[str, bool] = {}
+        for paths, url in self._remount_groups(targets).values():
+            out.update(self._remount_volume(paths, url, only_offline))
+        return out
+
+    def _remount_job(self, name: str, paths: list[str], url: str, only_offline: bool) -> None:
+        """Pool thread: remount one volume and hand the answer to the UI thread."""
+        try:
+            self.remount_started.emit(name)
+            result = self._remount_volume(paths, url, only_offline)
+        except RuntimeError:  # the window is gone (C++ object deleted)
+            return
+        except Exception:  # noqa: BLE001
+            log.exception("remount failed")
+            result = {}
+        try:
+            self._remount_answer.emit((name, result))
+        except RuntimeError:
+            pass
+
+    @Slot(object)
+    def _apply_remount(self, answer: tuple[str, dict[str, bool]]) -> None:  # UI thread
+        name, result = answer
+        self._apply(result)
+        self.remount_finished.emit(name, bool(result) and all(result.values()))
 
     # -- UI-thread API -------------------------------------------------------------------------
     def _start(self) -> _VolumeChecker:
@@ -782,10 +884,15 @@ class VolumeMonitor(QObject):
             self._runner = WorkerThread(self._checker_obj, self, "cleanname-volumes")
         return self._checker_obj
 
-    def stop(self) -> None:
+    def stop(self, timeout_ms: int = 2000) -> bool:
+        """Stop the checking thread (False if a blocked disk call keeps it alive; remounts end by themselves)."""
+        if self._pool is not None:
+            pool, self._pool = self._pool, None
+            pool.shutdown(wait=False, cancel_futures=True)
         if self._runner is not None:
             runner, self._runner = self._runner, None
-            runner.stop()
+            return runner.stop(timeout_ms)
+        return True
 
     def watch(self, on_change: Callable[[], None]) -> None:
         """Retest when something is mounted or unmounted under :attr:`WATCH_DIR` (debounced)."""
@@ -801,6 +908,10 @@ class VolumeMonitor(QObject):
     def is_available(self, path: str) -> bool:
         """Last known answer; a path not checked yet counts as available (no disk call)."""
         return self.known.get(str(path), True)
+
+    def is_known(self, path: str) -> bool:
+        """Has the path been tested at least once?"""
+        return str(path) in self.known
 
     def check(self, paths: list[str]) -> None:
         paths = [str(p) for p in paths]
@@ -828,7 +939,12 @@ class VolumeMonitor(QObject):
         if self.synchronous:
             self._apply(self._remount(targets, only_offline))
         elif self._runner is not None or self._checker_obj is None:
-            self._start().remount.emit(targets, only_offline)
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(max_workers=self.REMOUNT_THREADS,
+                                                thread_name_prefix="cleanname-remount")
+            for key, (paths, url) in self._remount_groups(targets).items():
+                name = Path(key).name or key
+                self._pool.submit(self._remount_job, name, paths, url, only_offline)
 
     @Slot(object)
     def _apply(self, result: dict[str, bool]) -> None:  # UI thread
@@ -840,12 +956,17 @@ class VolumeMonitor(QObject):
             previous = self.known.get(path)
             if previous != ok:
                 self.known[path] = ok
+                if previous is None:
+                    self.availability_known.emit(path, ok)
                 if previous is not None or not ok:  # a first "available" answer is the default
                     self.availability_changed.emit(path, ok)
 
 
 class WorkerThread:
     """A worker moved to its own QThread; ``stop()`` cancels, quits and waits (idempotent)."""
+
+    #: threads that did not stop in time: kept alive (and unparented) so Qt never destroys a running one
+    leaked: list[QThread] = []
 
     def __init__(self, worker: QObject, parent: QObject, name: str) -> None:
         self.worker = worker
@@ -854,8 +975,22 @@ class WorkerThread:
         worker.moveToThread(self.thread)
         self.thread.start()
 
-    def stop(self) -> None:
+    def request_stop(self) -> None:
+        """Ask the worker to stop and its event loop to quit, without waiting."""
         self.worker.cancel()
         self.thread.quit()
-        if not self.thread.wait(10000):
-            log.warning("%s thread did not stop in time", self.thread.objectName())
+
+    def stop(self, timeout_ms: int = 2000) -> bool:
+        """Cancel, quit and wait at most ``timeout_ms``; False when the thread is still running."""
+        self.request_stop()
+        return abandon_if_running(self.thread, timeout_ms)
+
+
+def abandon_if_running(thread: QThread, timeout_ms: int) -> bool:
+    """Wait for ``thread``; if it is stuck (a blocked disk call), keep it alive instead of destroying it."""
+    if thread.wait(max(0, int(timeout_ms))):
+        return True
+    log.warning("%s thread did not stop in time", thread.objectName())
+    thread.setParent(None)
+    WorkerThread.leaked.append(thread)
+    return False

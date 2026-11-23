@@ -54,6 +54,10 @@ def _key(path: Path) -> str:
     return _nfc(str(path)).casefold()
 
 
+def _key_name(name: str) -> str:
+    return _nfc(name).casefold()
+
+
 class _Probe:
     """Memoised read-only filesystem probes, valid for one planning / validation pass.
 
@@ -61,22 +65,41 @@ class _Probe:
     volume this turns thousands of repeated stat calls into one per distinct path.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, listing: dict[Path, dict[str, str]] | None = None) -> None:
         self._isdir: dict[Path, bool] = {}
         self._lexists: dict[Path, bool] = {}
         self._access: dict[Path, bool] = {}
         self._real: dict[Path, str] = {}
+        #: folders just listed by a scan (``{folder: {name: "d" | "f" | "l"}}``): answers without a disk call
+        self._listing = listing or {}
+        self._folded: dict[Path, set[str]] = {}
+
+    def _from_listing(self, path: Path) -> str | None:
+        """Kind of ``path`` ("d", "f", "l") or "" (absent) from the scan's listing; None: ask the disk
+        (folder not listed, or a name that only matches up to case / Unicode form / a link)."""
+        names = self._listing.get(path.parent)
+        if names is None or path.parent == path:
+            return None
+        kind = names.get(path.name)
+        if kind is not None:
+            return kind
+        folded = self._folded.get(path.parent)
+        if folded is None:
+            folded = self._folded[path.parent] = {_key_name(n) for n in names}
+        return None if _key_name(path.name) in folded else ""
 
     def isdir(self, path: Path) -> bool:
         hit = self._isdir.get(path)
         if hit is None:
-            hit = self._isdir[path] = os.path.isdir(path)
+            kind = self._from_listing(path)
+            hit = self._isdir[path] = os.path.isdir(path) if kind in (None, "l") else kind == "d"
         return hit
 
     def lexists(self, path: Path) -> bool:
         hit = self._lexists.get(path)
         if hit is None:
-            hit = self._lexists[path] = os.path.lexists(path)
+            kind = self._from_listing(path)
+            hit = self._lexists[path] = os.path.lexists(path) if kind is None else kind != ""
         return hit
 
     def writable(self, path: Path) -> bool:
@@ -277,7 +300,8 @@ def _plex_cleanup_dirs(plan: OperationPlan, dir_ops: list[Operation],
 
 
 def _build_plex_plan(items: list[MediaItem], settings: Settings,
-                     cancel: Callable[[], bool] | None = None) -> OperationPlan:
+                     cancel: Callable[[], bool] | None = None,
+                     listing: dict[Path, dict[str, str]] | None = None) -> OperationPlan:
     """PLEX mode: one operation per item that has a target (files, then folders deepest first)."""
     by_id = {i.id: i for i in items}
     plan = OperationPlan(Mode.PLEX)
@@ -304,7 +328,7 @@ def _build_plex_plan(items: list[MediaItem], settings: Settings,
             parent_op.associated_op_ids.append(op.id)
     dir_ops.sort(key=lambda op: -len(op.source.parts))
     plan.operations = file_ops + dir_ops
-    probe = _Probe()
+    probe = _Probe(listing)
     _refresh_dirs(plan, probe, cancel)
     plan.cleanup_dirs = _plex_cleanup_dirs(plan, dir_ops, cancel)
     revalidate(plan, settings, probe=probe, cancel=cancel)
@@ -312,13 +336,14 @@ def _build_plex_plan(items: list[MediaItem], settings: Settings,
 
 
 def build_plan(items: list[MediaItem], mode: Mode, settings: Settings, *,
-               cancel: Callable[[], bool] | None = None) -> OperationPlan:
+               cancel: Callable[[], bool] | None = None,
+               listing: dict[Path, dict[str, str]] | None = None) -> OperationPlan:
     """Build and validate the plan for analysed ``items`` (files first, then folders).
 
     ``cancel`` is polled between operations; when it answers True, :class:`PlanCancelled` is raised.
     """
     if mode is Mode.PLEX:
-        return _build_plex_plan(items, settings, cancel)
+        return _build_plex_plan(items, settings, cancel, listing)
     by_id = {i.id: i for i in items}
     plan = OperationPlan(mode)
     file_ops: list[Operation] = []

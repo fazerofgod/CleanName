@@ -307,11 +307,14 @@ class SizesView(QWidget):
             self._worker.loaded.connect(self._on_loaded)
         return self._worker
 
-    def shutdown(self) -> None:
+    def shutdown(self, timeout_ms: int = 2000) -> bool:
+        """Stop the sizes thread; False when it is stuck (kept alive, see ``abandon_if_running``)."""
+        stopped = True
         if self._runner is not None:
-            self._runner.stop()
+            stopped = self._runner.stop(timeout_ms)
             self._runner = None
             self._worker = None
+        return stopped
 
     @Slot(int, object)
     def _on_loaded(self, request_id: int, results: dict[str, SizeResult]) -> None:

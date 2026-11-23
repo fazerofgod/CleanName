@@ -458,12 +458,13 @@ def test_limit_exceeded_declined_adds_nothing(window: MainWindow, qtbot, dl: Pat
 
 
 def test_reveal_in_finder_uses_open(window: MainWindow, qtbot, dl: Path, monkeypatch) -> None:
-    calls: list[list[str]] = []
-    monkeypatch.setattr("cleanname.ui.main_window.subprocess.run", lambda cmd, **kw: calls.append(cmd))
+    calls: list = []
+    monkeypatch.setattr("cleanname.ui.finder.QProcess.startDetached",
+                        staticmethod(lambda prog, args=(), *a: calls.append((prog, list(args))) or True))
     _load(window, qtbot, dl)
     _select(window, EP3)
     window.reveal_in_finder()
-    assert calls and calls[0][:2] == ["open", "-R"] and calls[0][2].endswith(EP3)
+    assert calls and calls[0][0] == "open" and calls[0][1][0] == "-R" and calls[0][1][1].endswith(EP3)
 
 
 def test_copy_actions(window: MainWindow, qtbot, dl: Path) -> None:

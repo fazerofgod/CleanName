@@ -56,7 +56,7 @@ def _layout() -> str:
 def config_fingerprint(settings: Settings) -> str:
     """Hash of everything that changes the analysis: naming options, extensions, scan and roots."""
     parts = {name: to_jsonable(getattr(settings, name)) for name in
-             ("clean", "extras", "extensions", "roots", "parsing", "review_threshold")}
+             ("clean", "naming", "extras", "extensions", "roots", "parsing", "review_threshold")}
     scan = settings.scan
     parts["scan"] = [scan.max_depth, scan.follow_symlinks, scan.include_hidden, list(scan.exclude_patterns)]
     raw = json.dumps([CACHE_VERSION, _layout(), parts], sort_keys=True)

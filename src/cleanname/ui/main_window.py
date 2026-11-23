@@ -9,8 +9,8 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
-import subprocess
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -52,15 +52,16 @@ from PySide6.QtWidgets import (
 )
 
 from cleanname import __version__
-from cleanname.core import volumes
+from cleanname.core import naming_format, volumes
 from cleanname.core.cleanup import CleanupReport
 from cleanname.core.config import Settings, load_settings, save_settings
 from cleanname.core.executor import ExecutionReport
 from cleanname.core.history import HistoryStore
 from cleanname.core.library_index import IndexResult
-from cleanname.core.models import MediaItem, OpState
+from cleanname.core.models import MediaItem, MediaType, OpState
 from cleanname.core.scanner import ScanResult
 from cleanname.core.session import Session, VerifyResult
+from cleanname.ui.finder import reveal_in_finder
 from cleanname.core.shortcut_state import (
     ShortcutRecord,
     load_shortcut_state,
@@ -83,6 +84,7 @@ from cleanname.core.structural import ALL_SHORTCUTS, alert_actions, structural_c
 from cleanname.ui.startup_banner import StartupBanner, banner_text
 from cleanname.ui.actions_view import ActionsView
 from cleanname.ui.structural_banner import PendingActionsBanner
+from cleanname.ui.naming_dialog import NamingDialog
 from cleanname.ui.preferences_dialog import PreferencesDialog
 from cleanname.ui.quarantine_dialog import EmptyQuarantineDialog
 from cleanname.ui.shortcuts_panel import SOURCE_ALL, SOURCE_DROPS, SOURCE_SHORTCUT, ShortcutsPanel, Source
@@ -111,9 +113,17 @@ from cleanname.ui.ui_state import load_ui_state, save_ui_state, ui_state_path
 from cleanname.ui.sizes_view import SizesView
 from cleanname.ui.widgets import CentralArea, DropZone, FooterBar, ItemTreeView, LoadBar, NoticePane
 from cleanname.ui import style
-from cleanname.ui.workers import PHASE_ANALYZE, AnalysisWorker, EditResult, IndexWorker, ScanActivity, VolumeMonitor, WorkerThread
+from cleanname.ui.workers import PHASE_ANALYZE, AnalysisWorker, abandon_if_running, EditResult, IndexWorker, ScanActivity, VolumeMonitor, WorkerThread
 
 log = logging.getLogger(__name__)
+
+
+def _descendants(node):
+    """Real (non-group) rows below a tree node, depth first."""
+    for child in node.children:
+        if child.group is None:
+            yield child
+        yield from _descendants(child)
 
 VIEW_FILES = "files"
 VIEW_FOLDERS = "folders"
@@ -173,6 +183,7 @@ class MainWindow(QMainWindow):
         self._busy = False
         self._collapsed_groups: set[str] = set()  # virtual show/season rows closed by the user
         self._plan_gen = 0  # generation of the last change that makes the plan obsolete
+        self._naming_dialog: NamingDialog | None = None
         self._plan_stale = False  # the plan is being (re)checked in the background: Apply says Checking…
         self._count_cache: tuple | None = None
         self._accepted_cache: tuple | None = None
@@ -213,6 +224,7 @@ class MainWindow(QMainWindow):
             if isinstance(v, int | float)}
         self._configuring_header = False
         self._closed = False
+        self._shutdown_done = False
         self._history_dialog: HistoryDialog | None = None
         self._cleanup_dialog: CleanupDialog | None = None
         self._quarantine_dialog: EmptyQuarantineDialog | None = None
@@ -365,6 +377,7 @@ class MainWindow(QMainWindow):
         self.act_about = self._action("About CleanName", self._about, role=QAction.MenuRole.AboutRole)
         self.act_settings = self._action("Settings…", self.open_preferences, "Ctrl+,",
                                          role=QAction.MenuRole.PreferencesRole)
+        self.act_naming = self._action("Naming Format…", self.open_naming_dialog)
         self.act_history = self._action("History…", self.show_history, "Ctrl+Shift+H")
         self.act_open_error_log = self._action("Open Error Log", self.open_error_log)
         self.act_show_logs = self._action("Show Logs in Finder", self.show_logs_in_finder)
@@ -420,6 +433,8 @@ class MainWindow(QMainWindow):
         self.type_combo = self.header.type_combo
         self.status_combo = self.header.status_combo
         self.clean_button = self.header.clean_button
+        self.naming_button = self.header.naming_button
+        self.naming_button.clicked.connect(self.act_naming.trigger)
         self.verify_button = self.header.verify_button
         self.clean_button.clicked.connect(self.act_clean.trigger)
         self.verify_button.clicked.connect(self.act_verify.trigger)
@@ -434,7 +449,7 @@ class MainWindow(QMainWindow):
 
     def _header_menu_entries(self) -> list[QAction | None]:
         """Entries of the ☰ menu (None: separator). Add new ones here."""
-        return [self.act_settings, self.act_history, self.act_undo, None,
+        return [self.act_settings, self.act_naming, self.act_history, self.act_undo, None,
                 self.act_clean, self.act_empty_quarantine, None,
                 self.act_open_error_log, self.act_show_logs, None,
                 self.act_toggle_sidebar, self.act_about]
@@ -580,6 +595,11 @@ class MainWindow(QMainWindow):
         self._in_refresh = False
         self.volumes.availability_changed.connect(self._on_availability_changed)
         self.volumes.volume_info.connect(self._on_volume_info)
+        self.volumes.availability_known.connect(self._on_availability_known)
+        self.volumes.remount_started.connect(self._on_remount_started)
+        self.volumes.remount_finished.connect(self._on_remount_finished)
+        self._startup_waiting: set[str] = set()  # shortcuts whose first reachability answer the startup check awaits
+        self._manual_reconnect = False
         for path in self.session.bookmarks:
             record = self.shortcut_state.get(path)
             if record is not None:
@@ -619,7 +639,9 @@ class MainWindow(QMainWindow):
         if not urls:
             self.statusBar().showMessage("No network address is known for this shortcut yet.", 6000)
             return
-        self.statusBar().showMessage("Reconnecting…", 4000)
+        self._manual_reconnect = True
+        names = sorted({Path(volumes.volume_root(p) or p).name or p for p in urls})
+        self.statusBar().showMessage(f"Reconnecting to {', '.join(names)}…")  # until the answer arrives
         self.volumes.remount(urls, only_offline=False)
 
     def reconnect_current_source(self) -> None:
@@ -635,6 +657,26 @@ class MainWindow(QMainWindow):
         else:
             return []
         return [p for p in candidates if not self._is_available(p)]
+
+    @Slot(str)
+    def _on_remount_started(self, name: str) -> None:
+        if self._manual_reconnect and not self._closed:
+            self.statusBar().showMessage(f"Reconnecting to {name}…")
+
+    @Slot(str, bool)
+    def _on_remount_finished(self, name: str, ok: bool) -> None:
+        if self._manual_reconnect and not self._closed:
+            self.statusBar().showMessage(
+                f"Reconnected to {name}." if ok else f"Could not reconnect to {name} (is the NAS on the network?).",
+                8000)
+
+    @Slot(str, bool)
+    def _on_availability_known(self, path: str, available: bool) -> None:
+        """First answer for a shortcut: the startup check that waited for it can go on."""
+        if path in self._startup_waiting:
+            self._startup_waiting.discard(path)
+            if not self._startup_waiting and not self._closed:
+                self._start_startup_index()
 
     @Slot(str, object, object)
     def _on_volume_info(self, path: str, url: object, dev: object) -> None:
@@ -974,10 +1016,11 @@ class MainWindow(QMainWindow):
         self.apply_button.setEnabled(can_apply)
         self.act_apply.setEnabled(can_apply)
         for action in (self.act_add_files, self.act_add_folder, self.act_undo, self.act_settings,
-                       self.act_clean, self.act_empty_quarantine):
+                       self.act_naming, self.act_clean, self.act_empty_quarantine):
             action.setEnabled(not busy)
         self.act_verify.setEnabled(not busy and bool(self.session.bookmarks))
         self.verify_button.setEnabled(self.act_verify.isEnabled())
+        self.naming_button.setEnabled(self.act_naming.isEnabled())
         self.clean_button.setEnabled(not busy and (self._source[0] != SOURCE_DROPS or bool(self._dropped_dirs())))
         self.clean_button.setToolTip(self._clean_tooltip())
         self.load_bar.button.setEnabled(not busy)
@@ -1049,11 +1092,7 @@ class MainWindow(QMainWindow):
         self.shortcuts.select_path(path if isinstance(path, str) else None)
 
     def _reveal_path(self, path: Path) -> None:
-        target = path
-        if not os.path.lexists(target):  # one cheap check: the file may already have moved
-            target = next((p for p in path.parents if os.path.lexists(p)), None)
-        if target is not None:
-            QProcess.startDetached("open", ["-R", str(target)])
+        reveal_in_finder(path, window=self)
 
     def _select_items(self, ids: list[str]) -> None:
         """Select the rows of ``ids`` in the Files list (switching to it) and open their folders."""
@@ -1696,8 +1735,7 @@ class MainWindow(QMainWindow):
             self.verify(paths)
 
     def reveal_shortcut(self, path: str) -> None:
-        if Path(path).exists():
-            subprocess.run(["open", "-R", path], check=False)
+        reveal_in_finder(path, window=self)
 
     def remove_shortcuts(self, paths: list[str]) -> None:
         for path in paths:
@@ -1743,8 +1781,24 @@ class MainWindow(QMainWindow):
         self.banner.dismiss()
         self._findings = None
         self.statusBar().showMessage("Checking shortcuts…")
-        self.reindex_shortcuts()
+        unknown = [b for b in self.session.bookmarks if not self.volumes.is_known(b)]
+        if unknown:  # never walk a mount whose state is not known yet (a dead SMB mount stalls for minutes)
+            self._startup_waiting = set(unknown)
+            self.volumes.check(unknown)
+            if self._startup_waiting:
+                return True  # continues in _on_availability_known
+        self._start_startup_index()
         return True
+
+    def _start_startup_index(self) -> None:
+        """Index the shortcuts reported reachable; the unreachable ones are skipped (their cache stays)."""
+        targets = [b for b in self.session.bookmarks
+                   if self._is_available(b) or volumes.volume_root(b) is None]  # a local path fails fast
+        if not targets:
+            self._startup_check = False
+            self.statusBar().showMessage("", 1)
+            return
+        self.reindex_shortcuts(targets)
 
     @Slot(str, int, str)
     def _on_index_progress(self, shortcut: str, count: int, _path: str) -> None:
@@ -2173,9 +2227,21 @@ class MainWindow(QMainWindow):
             QGuiApplication.clipboard().setText("\n".join(values(r) for r in rows))
 
     def reveal_in_finder(self) -> None:
-        for source, *_rest in self._selected_rows():
-            if source.exists():
-                subprocess.run(["open", "-R", str(source)], check=False)
+        view = self.active_view
+        if view is None:
+            return
+        for index in view.selectionModel().selectedRows(0):
+            if view is self.tree:
+                node = self.proxy.mapToSource(index).internalPointer()
+                if node is None:
+                    continue
+                # a virtual group row (show / season) has no item: its folder may not exist yet,
+                # so fall back on the sources of the episodes below it
+                fallbacks = [n.item.source for n in _descendants(node)]
+                reveal_in_finder(node.item.source, fallbacks=fallbacks, window=self)
+            else:
+                row = self.folder_model.row_at(self.folder_proxy.mapToSource(index).row())
+                reveal_in_finder(row.path, window=self)
 
     def _context_menu(self, view: ItemTreeView, pos: QPoint) -> None:
         index = view.indexAt(pos)
@@ -2203,6 +2269,54 @@ class MainWindow(QMainWindow):
         dialog.empty_quarantine_requested.connect(self.empty_quarantine_dialog)
         if dialog.exec() == PreferencesDialog.DialogCode.Accepted:
             self.apply_preferences(dialog.result_settings())
+
+    # -- naming format ----------------------------------------------------------------------
+    def open_naming_dialog(self) -> None:
+        """Edit the naming formats; the list previews them live, nothing is saved until OK."""
+        if self._busy or self._naming_dialog is not None:
+            return
+        previous = (dataclasses.replace(self.settings.naming), self.settings.clean.word_separator)
+        dialog = NamingDialog(previous[0], previous[1], self._naming_sample, self.settings.clean, self)
+        self._naming_dialog = dialog
+        dialog.changed.connect(self._preview_naming)
+        dialog.accepted.connect(lambda: self._naming_done(dialog, previous, True))
+        dialog.rejected.connect(lambda: self._naming_done(dialog, previous, False))
+        dialog.open()
+
+    def _preview_naming(self, naming: object, separator: object) -> None:
+        """Apply formats in memory on the worker; the plan is re-checked after the debounce."""
+        self._invalidate_plan()
+        self.worker.apply_naming(naming, separator)
+
+    def _naming_done(self, dialog: NamingDialog, previous: tuple, accepted: bool) -> None:
+        self._naming_dialog = None
+        naming, separator = dialog.result_values() if accepted else previous
+        if accepted:
+            self.settings.naming = dataclasses.replace(naming)
+            self.settings.clean.word_separator = separator
+            try:
+                save_settings(self.settings, self.session.settings_file)
+            except OSError as exc:
+                self._show_error(f"Could not save the naming format: {exc}")
+        if dialog.last_emitted != (naming, separator):
+            self._preview_naming(naming, separator)
+        dialog.deleteLater()
+
+    def _naming_sample(self, kind: str) -> dict | None:
+        """Token fields of the selected item if it is of ``kind``, else the first one in the list."""
+        want_movie = kind.startswith("movie")
+        wanted = MediaType.MOVIE if want_movie else MediaType.EPISODE
+        candidates = [self._current_item(), *self.session.items]
+        for item in candidates:
+            rel = getattr(item, "release", None)
+            if item is None or rel is None or item.is_dir or item.media_type is not wanted \
+                    or not rel.title:
+                continue
+            return naming_format.fields_for(
+                rel.title, rel.year, ids=rel.provider_ids, edition=rel.edition,
+                resolution=rel.resolution, source=rel.source, languages=rel.languages,
+                season=rel.season, episodes=rel.episodes, episode_title=rel.episode_title)
+        return None
 
     def apply_preferences(self, new: Settings) -> None:
         """Adopt ``new`` in place (the session shares the object), persist it, re-analyse."""
@@ -2331,16 +2445,35 @@ class MainWindow(QMainWindow):
         self.add_paths(paths)
 
     # -- lifecycle ---------------------------------------------------------------------------
+    #: total time the window waits for its threads at quit; a thread still stuck then (a blocked NAS
+    #: call) is left alone and the process leaves through :func:`_hard_exit`
+    SHUTDOWN_GRACE_MS = 2000
+
     def shutdown(self) -> None:
-        """Cancel running work and stop the worker thread (idempotent)."""
-        self.worker.cancel()
-        self._thread.quit()
-        if not self._thread.wait(10000):
-            log.warning("worker thread did not stop in time")
-        self._index_runner.stop()
+        """Cancel running work and stop the threads within :attr:`SHUTDOWN_GRACE_MS` (idempotent).
+
+        A thread that is still running afterwards is never destroyed (Qt would abort the process): it is
+        kept alive and the process exits cleanly once the state is saved.
+        """
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        deadline = time.monotonic() + self.SHUTDOWN_GRACE_MS / 1000
+
+        def left() -> int:
+            return max(0, int((deadline - time.monotonic()) * 1000))
+
         self._volume_timer.stop()
-        self.volumes.stop()
-        self.sizes.shutdown()
+        self.worker.abort()
+        self._thread.quit()
+        self._index_runner.request_stop()
+        stuck = not abandon_if_running(self._thread, left())
+        stuck = not self._index_runner.stop(left()) or stuck
+        stuck = not self.volumes.stop(left()) or stuck
+        stuck = not self.sizes.shutdown(left()) or stuck
+        if stuck:
+            log.warning("a thread is blocked in a disk call: leaving the process directly")
+            _hard_exit(0)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._executing or self._dialog_busy:
@@ -2352,6 +2485,18 @@ class MainWindow(QMainWindow):
             self._save_state()
             self.shutdown()
         super().closeEvent(event)
+
+
+def _hard_exit(code: int) -> None:
+    """Leave the process now (state is already saved): a blocked NAS call cannot be interrupted, and
+    destroying its thread would abort the process. Tests replace this function."""
+    logging.shutdown()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:  # noqa: BLE001
+            pass
+    os._exit(code)
 
 
 def run_gui(argv: list[str], *, diagnostics: bool | None = None) -> int:

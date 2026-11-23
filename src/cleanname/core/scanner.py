@@ -32,6 +32,10 @@ class ScanResult:
     duplicates: list[Path] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     limit_exceeded: bool = False
+    #: real path of every item (computed once per folder, not once per item)
+    reals: dict[Path, str] = field(default_factory=dict)
+    #: every folder listed by the scan: ``{folder: {entry name: "d" folder, "f" file, "l" link / other}}``
+    listing: dict[Path, dict[str, str]] = field(default_factory=dict)
 
 
 class _Stop(Exception):
@@ -80,9 +84,10 @@ class _Scanner:
     def _skip(self, path: Path, reason: str) -> None:
         self.result.skipped.append(SkippedEntry(path, reason))
 
-    def _add(self, path: Path, is_dir: bool) -> None:
+    def _add(self, path: Path, is_dir: bool, real: str | None = None,
+             stat_of: tuple[int | None, int | None] | None = None) -> None:
         self._check_cancel()
-        real = _real(path)
+        real = real if real is not None else _real(path)
         if real in self.seen:
             self.result.duplicates.append(path)
             return
@@ -90,7 +95,8 @@ class _Scanner:
             self.result.limit_exceeded = True
             raise _Stop
         self.seen.add(real)
-        size, mtime = self._stat(path, is_dir)
+        size, mtime = stat_of if stat_of is not None else self._stat(path, is_dir)
+        self.result.reals[path] = real
         self.result.items.append(MediaItem(source=path, is_dir=is_dir, size=size, mtime=mtime))
         if self.progress is not None:
             self.progress(len(self.result.items))
@@ -136,33 +142,77 @@ class _Scanner:
             return False, False
         return stat.S_ISDIR(st.st_mode), stat.S_ISDIR(st.st_mode)
 
-    def _walk(self, folder: Path, depth: int, add_folders: bool) -> None:
+    def _classify_entry(self, entry: os.DirEntry[str], path: Path) -> tuple[bool, bool, tuple[int | None, int | None] | None, bool] | None:
+        """``(is_dir, traversable, (size, mtime), is_link)`` from a directory entry (one lstat per file,
+        none for a folder); None when the entry must be skipped."""
+        try:
+            if entry.is_symlink():
+                return self._classify_link(path)
+            if entry.is_dir(follow_symlinks=False):
+                return True, True, (None, None), False
+            st = entry.stat(follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                return self._classify_link(path)
+            return False, False, (st.st_size, st.st_mtime_ns), False
+        except FileNotFoundError:
+            self._skip(path, "path does not exist")
+        except OSError as exc:
+            self._skip(path, f"cannot read: {exc.strerror or exc}")
+        return None
+
+    def _classify_link(self, path: Path) -> tuple[bool, bool, tuple[int | None, int | None] | None, bool] | None:
+        if not self.scan.follow_symlinks:
+            self._skip(path, "symbolic link (not followed)")
+            return None
+        try:
+            target = os.stat(path)
+        except OSError:
+            self._skip(path, "broken symbolic link")
+            return None
+        if stat.S_ISDIR(target.st_mode):
+            self._skip(path, "symbolic link to a folder (never traversed)")
+            return None
+        return False, False, None, True
+
+    def _walk(self, folder: Path, depth: int, add_folders: bool, real_folder: str | None = None) -> None:
         try:
             with os.scandir(folder) as it:
-                names = sorted((e.name for e in it), key=_sort_key)
+                entries = sorted(it, key=lambda e: _sort_key(e.name))
         except OSError as exc:
             self._skip(folder, f"cannot list folder: {exc.strerror or exc}")
             return
-        for name in names:
+        if real_folder is None:
+            real_folder = _real(folder)
+        kinds: dict[str, str] = {}
+        for entry in entries:
+            try:
+                kinds[entry.name] = ("l" if entry.is_symlink()
+                                     else "d" if entry.is_dir(follow_symlinks=False) else "f")
+            except OSError:
+                kinds[entry.name] = "l"
+        self.result.listing[folder] = kinds
+        for entry in entries:
             self._check_cancel()
+            name = entry.name
             path = folder / name
             reason = self._filtered(path)
             if reason is not None:
                 self._skip(path, reason)
                 continue
-            kind = self._classify(path)
+            kind = self._classify_entry(entry, path)
             if kind is None:
                 continue
-            is_dir, traversable = kind
+            is_dir, traversable, stat_of, is_link = kind
+            real = _real(path) if is_link else os.path.join(real_folder, name)
             if self.on_path is not None:
                 self.on_path(path, is_dir)
             if is_dir:
                 if add_folders:
-                    self._add(path, True)
+                    self._add(path, True, real, stat_of)
                 if traversable and depth < self.scan.max_depth:
-                    self._walk(path, depth + 1, add_folders)
+                    self._walk(path, depth + 1, add_folders, real)
             else:
-                self._add(path, False)
+                self._add(path, False, real, stat_of)
 
     def _warn_library_roots(self, path: Path) -> None:
         real = Path(_real(path))

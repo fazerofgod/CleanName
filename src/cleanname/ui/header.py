@@ -54,6 +54,8 @@ class HeaderBar(QWidget):
         self.apply_button = ApplyButton(apply_text(0))
         self.apply_button.setToolTip("Rename everything now (⌘↩)")
         self.apply_button.setDefault(True)
+        self.naming_button = ControlButton(glyph="naming")
+        self.naming_button.setToolTip("Naming format…")
         self.clean_button = ControlButton(glyph="broom")
         self.clean_button.setToolTip("Clean Directory… (⇧⌘K)")
         self.verify_button = ControlButton(glyph="refresh")
@@ -62,7 +64,7 @@ class HeaderBar(QWidget):
         self.menu_button.setToolTip("Menu")
         self._menu: QMenu | None = None
         row = [self.segmented, self.type_combo, self.status_combo, None, self.search,
-               self.apply_button, self.clean_button, self.verify_button, self.menu_button]
+               self.apply_button, self.naming_button, self.clean_button, self.verify_button, self.menu_button]
         for column, widget in enumerate(row):
             if widget is not None:
                 grid.addWidget(widget, 0, column, Qt.AlignmentFlag.AlignVCenter)

@@ -482,7 +482,8 @@ def test_rescan_calls_reindex_and_the_view_refreshes(qtbot, win: MainWindow, lib
 def test_context_actions_reuse_the_window_actions(qtbot, win: MainWindow, lib, monkeypatch) -> None:
     _index, a, _b = lib
     ran: list = []
-    monkeypatch.setattr(subprocess, "run", lambda cmd, **_kw: ran.append(cmd))
+    monkeypatch.setattr("cleanname.ui.finder.QProcess.startDetached",
+                        staticmethod(lambda prog, args=(), *a: ran.append([prog, *args]) or True))
     cleaned: list = []
     win.clean_directory = lambda paths=None: cleaned.append(paths)  # type: ignore[method-assign]
     win.set_view("sizes")

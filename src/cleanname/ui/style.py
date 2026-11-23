@@ -414,6 +414,13 @@ def paint_glyph(p: QPainter, kind: str, center: QPointF, color: QColor, box: flo
         head.closeSubpath()
         p.drawPath(head)
         p.drawLine(QPointF(cx - 1.4, cy + 1.2), QPointF(cx - 3.2, cy + 5.4))
+    elif kind == "naming":  # text cursor (I-beam) next to a short line of text
+        p.setPen(_glyph_pen(color, 1.5))
+        p.drawLine(QPointF(cx - 1.5, cy - 5.5), QPointF(cx - 1.5, cy + 5.5))
+        for y in (-5.5, 5.5):
+            p.drawLine(QPointF(cx - 4.0, cy + y), QPointF(cx + 1.0, cy + y))
+        p.drawLine(QPointF(cx + 3.0, cy - 1.0), QPointF(cx + 6.5, cy - 1.0))
+        p.drawLine(QPointF(cx + 3.0, cy + 2.5), QPointF(cx + 6.5, cy + 2.5))
     elif kind == "refresh":
         p.setPen(_glyph_pen(color, 1.5))
         box = QRectF(cx - 5.6, cy - 5.6, 11.2, 11.2)
@@ -457,7 +464,8 @@ _SYSTEM_ICONS: dict[str, QIcon | None] = {}  # SF Symbol name -> icon (None: una
 
 #: glyph kind -> SF Symbol names tried in order (vector drawing when none loads)
 GLYPH_SYMBOLS = {"refresh": ("arrow.clockwise",), "broom": ("sparkles", "wand.and.stars", "trash"),
-                 "menu": ("line.3.horizontal", "ellipsis.circle")}
+                 "menu": ("line.3.horizontal", "ellipsis.circle"),
+                 "naming": ("textformat", "character.cursor.ibeam")}
 
 
 def system_icon(*names: str) -> QIcon | None:

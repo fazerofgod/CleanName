@@ -174,7 +174,22 @@ class CleanupSettings:
     categories: CleanupCategories = field(default_factory=CleanupCategories)
 
 
-SETTINGS_VERSION = 2  # 2: verify_shortcuts_on_startup is on by default (migrated once)
+_IDS = "{ {imdb-id}}{ {tmdb-id}}{ {tvdb-id}}"
+
+
+@dataclass(slots=True)
+class NamingSettings:
+    """Name formats (see ``core/naming_format``); the defaults reproduce the Plex naming."""
+
+    movie_folder: str = "{Movie Title} ({Release Year})" + _IDS
+    movie_file: str = "{Movie Title} ({Release Year}){ {Edition Tags}}"
+    series_folder: str = "{Series Title} ({Series Year})" + _IDS
+    season_folder: str = "Season {season:00}"
+    episode_file: str = (
+        "{Series Title} ({Series Year}) - S{season:00}E{episode:00}{ - Episode Title}")
+
+
+SETTINGS_VERSION = 3  # 2: verify_shortcuts_on_startup on by default; 3: ``naming`` section
 
 
 @dataclass(slots=True)
@@ -192,6 +207,7 @@ class Settings:
     metadata: MetadataSettings = field(default_factory=MetadataSettings)
     parsing: ParsingSettings = field(default_factory=ParsingSettings)
     cleanup: CleanupSettings = field(default_factory=CleanupSettings)
+    naming: NamingSettings = field(default_factory=NamingSettings)
     rename_presets: dict[str, list[dict]] = field(default_factory=dict)
     bookmarks: list[str] = field(default_factory=list)  # folders re-scanned by "Verify"
     verify_shortcuts_on_startup: bool = True  # quietly look for new items in the shortcuts at launch
@@ -262,8 +278,10 @@ def load_settings(path: Path | None = None) -> Settings:
         return Settings()
     stored = data.get("version") if isinstance(data, dict) else None
     _merge(settings, data)
-    if not isinstance(stored, int) or isinstance(stored, bool) or stored < 2:
-        _migrate_v1(settings)
+    if not isinstance(stored, int) or isinstance(stored, bool) or stored < SETTINGS_VERSION:
+        if not isinstance(stored, int) or isinstance(stored, bool) or stored < 2:
+            _migrate_v1(settings)
+        _migrate_v2(settings)
         try:
             save_settings(settings, path)  # so the migration is applied only once
         except OSError as exc:
@@ -274,6 +292,15 @@ def load_settings(path: Path | None = None) -> Settings:
 def _migrate_v1(settings: Settings) -> None:
     """v1 -> v2: the launch check (old default: off) is switched on once; the user may turn it off."""
     settings.verify_shortcuts_on_startup = True
+    settings.version = 2
+
+
+def _migrate_v2(settings: Settings) -> None:
+    """v2 -> v3: the ``naming`` section appears with the Plex defaults (blank formats reset)."""
+    default = NamingSettings()
+    for f in dataclasses.fields(default):
+        if not str(getattr(settings.naming, f.name)).strip():
+            setattr(settings.naming, f.name, getattr(default, f.name))
     settings.version = SETTINGS_VERSION
 
 

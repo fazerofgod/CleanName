@@ -13,11 +13,17 @@ import os
 import re
 import stat
 import subprocess
+import threading
+from collections.abc import Callable
 from pathlib import Path
 
 log = logging.getLogger(__name__)
 
 VOLUMES_DIR = Path("/Volumes")
+#: a stat on a hung SMB mount can block for minutes: past this, the path counts as unreachable
+STAT_TIMEOUT = 2.0
+#: ``mount volume`` timeout (a LAN NAS answers in a second or two; an absent one never does)
+REMOUNT_TIMEOUT = 8.0
 _LOCAL_FS = {"apfs", "hfs", "msdos", "exfat", "ntfs", "devfs", "autofs", "cd9660", "udf", "tmpfs"}
 
 
@@ -119,22 +125,63 @@ def device_of(path: str | Path) -> int | None:
         return None
 
 
-def is_available(path: str | Path, expected_dev: int | None = None) -> bool:
+_hung: dict[str, threading.Thread] = {}  # probes still stuck in the kernel, by path
+_hung_lock = threading.Lock()
+
+
+def call_with_timeout(fn: Callable[[], bool], timeout: float, key: str) -> bool:
+    """``fn()`` run in a daemon thread; False when it has not answered within ``timeout`` seconds.
+
+    A probe of ``key`` that is still stuck from an earlier call is not started again (no pile-up of
+    threads on a dead mount): the answer is False at once until it finally returns.
+    """
+    with _hung_lock:
+        stuck = _hung.get(key)
+        if stuck is not None:
+            if stuck.is_alive():
+                return False
+            del _hung[key]
+    box: list[bool] = []
+
+    def run() -> None:
+        try:
+            box.append(bool(fn()))
+        except Exception:  # noqa: BLE001
+            box.append(False)
+
+    thread = threading.Thread(target=run, name="cleanname-probe", daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        with _hung_lock:
+            _hung[key] = thread
+        log.debug("probe of %s timed out after %.1f s", key, timeout)
+        return False
+    return box[0] if box else False
+
+
+def _is_available_now(path: str | Path, expected_dev: int | None) -> bool:
+    root = volume_root(path)
+    if root is not None and not os.path.ismount(root):
+        return False
+    st = os.stat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    return expected_dev is None or st.st_dev == expected_dev
+
+
+def is_available(path: str | Path, expected_dev: int | None = None, timeout: float | None = None) -> bool:
     """Is ``path`` a reachable folder? Under ``/Volumes`` the volume must really be mounted (an empty
-    mountpoint folder left behind is not it); ``expected_dev`` also pins the device. Never raises."""
+    mountpoint folder left behind is not it); ``expected_dev`` also pins the device. Never raises, and
+    never blocks longer than ``timeout`` (default :data:`STAT_TIMEOUT`): a hung mount is unreachable."""
     try:
-        root = volume_root(path)
-        if root is not None and not os.path.ismount(root):
-            return False
-        st = os.stat(path)
-        if not stat.S_ISDIR(st.st_mode):
-            return False
-        return expected_dev is None or st.st_dev == expected_dev
+        return call_with_timeout(lambda: _is_available_now(path, expected_dev),
+                                 STAT_TIMEOUT if timeout is None else timeout, str(path))
     except Exception:  # noqa: BLE001
         return False
 
 
-def try_remount(url: str, timeout: float = 20) -> bool:
+def try_remount(url: str, timeout: float = REMOUNT_TIMEOUT) -> bool:
     """Ask macOS (Keychain credentials) to mount ``url``; True on success. Never raises."""
     if not url:
         return False

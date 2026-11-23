@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import dataclasses
 import re
 import sqlite3
 import threading
@@ -15,7 +16,7 @@ from pathlib import Path
 
 from cleanname.core.analysis import AnalysisContext, is_generic_folder, analyze_items, make_context, refresh_item_proposal
 from cleanname.core import volumes
-from cleanname.core.config import Settings, save_settings
+from cleanname.core.config import NamingSettings, Settings, save_settings
 from cleanname.core.executor import ExecutionReport, execute
 from cleanname.core.cleanup import (
     CleanupCandidate,
@@ -26,6 +27,7 @@ from cleanname.core.cleanup import (
 )
 from cleanname.core.cleanup import detect as cleanup_detect
 from cleanname.core.history import KIND_APPLY, KIND_CLEANUP, KIND_UNDO, BatchSummary, HistoryStore
+from cleanname.core.formatting import SEASON_DIR_RE
 from cleanname.core.inplace import IGNORE, analyze_plex, is_valid_override, split_override
 from cleanname.core.analysis_cache import (
     ROOT_REL, AnalysisCache, CacheDiff, CacheRow, compute_diff, config_fingerprint, item_from_data, item_to_data)
@@ -111,7 +113,7 @@ class UserEdits:
 
 
 GROUP_PREFIX = "group:"
-_SEASON_DIR = re.compile(r"^(season\s*\d+|specials?)\b", re.IGNORECASE)
+_SEASON_DIR = SEASON_DIR_RE
 
 
 def is_group_item(item: MediaItem) -> bool:
@@ -186,6 +188,20 @@ def _relative(path: Path, base: Path) -> str:
         return str(path)
 
 
+def _real_of(path: Path, memo: dict[Path, str]) -> str:
+    """``os.path.realpath`` with every folder resolved once (``memo``) instead of once per file."""
+    hit = memo.get(path)
+    if hit is None:
+        parent = path.parent
+        if parent == path or path.name in ("", ".", ".."):
+            hit = os.path.realpath(path)
+        else:
+            candidate = os.path.join(_real_of(parent, memo), path.name)
+            hit = os.path.realpath(candidate) if os.path.islink(candidate) else candidate
+        memo[path] = hit
+    return hit
+
+
 def _changes(item: MediaItem) -> bool:
     return item.target_path is not None and _nfc(str(item.target_path)) != _nfc(str(item.source))
 
@@ -231,6 +247,8 @@ class Session:
         self.pending_check: set[str] = set()
         #: serialises plan rebuilds: the worker and a stray caller never interleave
         self._plan_lock = threading.RLock()
+        #: folders listed by the last verify (kept for the one plan check that follows it, then dropped)
+        self._scan_listing: dict[Path, dict[str, str]] | None = None
         #: is a shortcut folder reachable? The window plugs the volume monitor's cached answer in; the
         #: default asks the disk (a stale empty mountpoint of an unmounted NAS counts as unreachable)
         self.is_origin_available: Callable[[str], bool] = lambda origin: volumes.is_available(origin)
@@ -277,13 +295,18 @@ class Session:
             for item in self.items:
                 if item.origin != origin or (item.source != base and base not in item.source.parents):
                     continue
-                try:
-                    st = os.lstat(item.source)
-                except OSError:
-                    continue
+                if item.is_dir:
+                    size, mtime = 0, 0
+                elif item.size is not None and item.mtime is not None:  # recorded by the scan: no stat per item
+                    size, mtime = item.size, item.mtime
+                else:
+                    try:
+                        st = os.lstat(item.source)
+                    except OSError:
+                        continue
+                    size, mtime = st.st_size, st.st_mtime_ns
                 rel = ROOT_REL if item.source == base else str(item.source.relative_to(base))
-                rows[rel] = CacheRow(rel, item.is_dir, 0 if item.is_dir else st.st_size,
-                                     0 if item.is_dir else st.st_mtime_ns, item_to_data(item, base))
+                rows[rel] = CacheRow(rel, item.is_dir, size, mtime, item_to_data(item, base))
             try:
                 self.analysis_cache.save(origin, fingerprint, rows.values())
             except (sqlite3.Error, OSError) as exc:
@@ -571,6 +594,26 @@ class Session:
             return False
         self._reapply_overrides(self.items)
         return True
+
+    def apply_naming(self, naming: NamingSettings, word_separator: str | None = None) -> list[str]:
+        """Use ``naming`` (and ``word_separator``) in memory only, nothing is saved, and re-propose
+        every target from the already parsed releases. Returns the ids of all items.
+
+        Used for the live preview of the naming dialog; call with the previous values to undo it.
+        """
+        self.settings.naming = dataclasses.replace(naming)
+        if word_separator is not None:
+            self.settings.clean.word_separator = word_separator
+        self._ctx = None
+        self.invalidate_caches()
+        self._conflicts.clear()
+        if self.mode is Mode.PLEX:
+            analyze_plex(self.items, self.settings, self._context().parser, reuse_release=True,
+                         siblings_cache=self._siblings)
+            self._apply_manual_names(self.items)
+            self._apply_ignores(self.items)
+        self.pending_check.update(i.id for i in self.items)
+        return [i.id for i in self.items]
 
     def remove(self, ids: Iterable[str], *, with_linked: bool = True) -> None:
         """Drop items and their linked sidecars from the session (disk untouched)."""
@@ -899,14 +942,15 @@ class Session:
 
     # -- plan --------------------------------------------------------------------------------
     def build_plan(self, item_filter: Callable[[MediaItem], bool] | None = None, *,
-                   cancel: Callable[[], bool] | None = None) -> OperationPlan:
+                   cancel: Callable[[], bool] | None = None,
+                   listing: dict[Path, dict[str, str]] | None = None) -> OperationPlan:
         """Plan of the items accepted by ``item_filter`` (default: all of them).
 
         A filtered plan only holds the operations, sidecars and folder operations of those items.
         ``cancel`` (polled between operations) aborts the pass with :class:`PlanCancelled`.
         """
         items = list(self.items) if item_filter is None else [i for i in self.items if item_filter(i)]
-        plan = build_plan(items, self.mode, self.settings, cancel=cancel)
+        plan = build_plan(items, self.mode, self.settings, cancel=cancel, listing=listing)
         inputs = self.input_paths
         if self.mode is Mode.PLEX:  # bookmarks are never removed, even when emptied
             inputs = [*self._scope_roots(), *(Path(b) for b in self.settings.bookmarks)]
@@ -997,7 +1041,9 @@ class Session:
         out = VerifyResult()
         self.invalidate_caches()
         parser = self._context().parser
-        known = {os.path.realpath(i.source): i for i in self.items}
+        reals: dict[Path, str] = {}
+        known = {_real_of(i.source, reals): i for i in self.items}
+        listing: dict[Path, dict[str, str]] = {}
         containers = self._container_dirs()
         was_empty = not self.items
         analysed: list[list[MediaItem]] = []  # the item list of each folder analysed in this call
@@ -1029,11 +1075,12 @@ class Session:
             if str(folder) in self.loaded_origins:  # refresh: what left the disk leaves the list
                 self.remove([i.id for i in self.items
                              if i.origin == str(folder) and not os.path.lexists(i.source)])
-                known = {os.path.realpath(i.source): i for i in self.items}
+                known = {_real_of(i.source, reals): i for i in self.items}
             current_files = 0
             result = scan([folder], self.settings, Mode.PLEX, cancel=cancel, allow_exceed_limit=True,
                           folder_behavior="contents" if container else "both", on_path=seen)
             out.folders += 1
+            listing.update(result.listing)
             if result.limit_exceeded:  # defensive: shortcuts are scanned without limit
                 out.truncated = True
                 out.warnings.append(f"{folder}: scan truncated at {self.settings.scan.max_items} items")
@@ -1067,7 +1114,7 @@ class Session:
                     record.compliant += 1
                 fresh = False
                 for m in members:
-                    real = os.path.realpath(m.source)
+                    real = result.reals.get(m.source) or _real_of(m.source, reals)
                     existing = known.get(real)
                     if existing is None:
                         m.origin = origin
@@ -1080,7 +1127,7 @@ class Session:
                 if fresh and needs_rename:
                     out.to_rename[origin] = out.to_rename.get(origin, 0) + 1
             for m in result.items:  # ignored items stay listed (greyed), whatever their group
-                real = os.path.realpath(m.source)
+                real = result.reals.get(m.source) or _real_of(m.source, reals)
                 if m.ignored and real not in known:
                     m.origin = origin
                     known[real] = m
@@ -1089,13 +1136,18 @@ class Session:
             blanks: dict[str, CacheRow] = {}  # scanned, not listed (e.g. loose files): no item to cache
             for m in result.items:
                 if id(m) not in listed:
-                    try:
-                        st = os.lstat(m.source)
-                    except OSError:
-                        continue
                     rel = _relative(m.source, folder)
-                    blanks[rel] = CacheRow(rel, m.is_dir, 0 if m.is_dir else st.st_size,
-                                           0 if m.is_dir else st.st_mtime_ns)
+                    if m.is_dir:
+                        size, mtime = 0, 0
+                    elif m.size is not None and m.mtime is not None:  # the scan's own lstat
+                        size, mtime = m.size, m.mtime
+                    else:
+                        try:
+                            st = os.lstat(m.source)
+                        except OSError:
+                            continue
+                        size, mtime = st.st_size, st.st_mtime_ns
+                    blanks[rel] = CacheRow(rel, m.is_dir, size, mtime)
             self._cache_blanks[origin] = blanks
             self.loaded_origins.add(origin)
             record.files_scanned = current_files
@@ -1113,6 +1165,7 @@ class Session:
                 purged = False
         if purged and self.mode is Mode.PLEX:
             self.analyze()
+        self._scan_listing = listing or None
         if self.mode is Mode.PLEX and out.records:
             self.save_analysis_cache([o for o, r in out.records.items() if not r.missing])
         return out
@@ -1267,21 +1320,26 @@ class Session:
                 item.errors = [e for e in item.errors if e != message]
         self._conflicts.clear()
 
-    def refresh_plan(self, *, cancel: Callable[[], bool] | None = None) -> OperationPlan:
+    def refresh_plan(self, *, cancel: Callable[[], bool] | None = None,
+                     use_scan_listing: bool = False) -> OperationPlan:
         """Rebuild the plan (read-only), flag conflicting items and cache ``pending_count``.
 
         ``cancel`` is polled between operations: :class:`PlanCancelled` is raised and the previous
         plan stays in place (the caller has a newer request to run).
+        ``use_scan_listing`` answers the existence checks from the folders the last verify just listed
+        (no disk call); any later plan check goes back to the disk.
         """
         with self._plan_lock:
-            return self._refresh_plan_locked(cancel)
+            listing, self._scan_listing = (self._scan_listing if use_scan_listing else None), None
+            return self._refresh_plan_locked(cancel, listing)
 
-    def _refresh_plan_locked(self, cancel: Callable[[], bool] | None) -> OperationPlan:
+    def _refresh_plan_locked(self, cancel: Callable[[], bool] | None,
+                             listing: dict[Path, dict[str, str]] | None = None) -> OperationPlan:
         started = time.perf_counter()
         saved = dict(self._conflicts)
         self._clear_conflicts()  # the old conflict messages must not leak into the new operations
         try:
-            plan = self.build_plan(cancel=cancel)
+            plan = self.build_plan(cancel=cancel, **({"listing": listing} if listing else {}))
         except BaseException:  # cancelled or failed: the previous plan and its conflicts stay in force
             by_id = {i.id: i for i in self.items}
             for item_id, (status, message) in saved.items():

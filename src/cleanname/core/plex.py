@@ -12,13 +12,10 @@ from cleanname.core.config import LibraryRoots, Settings
 from cleanname.core.formatting import (
     apply_word_separator,
     format_episode_stem,
-    format_movie_folder,
-    format_movie_stem,
     MAX_PLEX_PARTS,
-    format_season_folder,
-    format_show_folder,
     format_sidecar_name,
 )
+from cleanname.core import naming_format as nf
 from cleanname.core.library import LibraryEntry, LibraryIndex, LibraryMatch
 from cleanname.core.classify import INLINE_EXTRA_RE
 from cleanname.core.models import (
@@ -131,9 +128,34 @@ def _resolve(
         names = ", ".join(repr(c.folder_name) for c in match.candidates)
         target.needs_review = True
         target.warnings.append(f"ambiguous {kind} folder, candidates: {names}")
-    formatter = format_movie_folder if kind == "movie" else format_show_folder
-    folder = _safe(formatter(title, release.year, release.provider_ids), settings)
+    fields = nf.fields_for(title, release.year, ids=release.provider_ids)
+    folder = _safe(nf.render_kind(
+        settings.naming, "movie_folder" if kind == "movie" else "series_folder", fields), settings)
     return _Resolved(folder, title, release.year)
+
+
+def _season_folder(res: _Resolved, season: int, settings: Settings) -> str:
+    """Season folder name from the season format (and the show it belongs to)."""
+    return nf.season_folder_name(
+        settings.naming, nf.fields_for(res.title, res.year, season=season), settings.clean)
+
+
+def _episode_stem(
+    res: _Resolved, season: int | None, episodes: list[int], settings: Settings, *,
+    episode_title: str | None = None, air_date=None, part: str | None = None,  # noqa: ANN001
+    release: ReleaseInfo | None = None,
+) -> str:
+    """Episode stem from the format; dates and season-less episodes keep the fixed Plex form."""
+    if season is None or not episodes:
+        return format_episode_stem(res.title, res.year, season, episodes,
+                                   episode_title=episode_title, air_date=air_date, part=part)
+    fields = nf.fields_for(
+        res.title, res.year, season=season, episodes=episodes, episode_title=episode_title,
+        ids=release.provider_ids if release else None,
+        resolution=release.resolution if release else None,
+        source=release.source if release else None,
+        languages=release.languages if release else None)
+    return nf.episode_stem(settings.naming, fields, part=part)
 
 
 def _cased(release: ReleaseInfo, settings: Settings) -> ReleaseInfo:
@@ -191,11 +213,12 @@ def build_movie_target(
     target = PlexTarget(root)
     res = _movie_folder(rel, library, settings, target)
     assert res is not None
-    stem = format_movie_stem(
-        res.title, res.year,
+    nf.activate(settings.naming)
+    stem = nf.movie_stem(settings.naming, nf.fields_for(
+        res.title, res.year, ids=rel.provider_ids,
         edition=rel.edition if settings.clean.keep_edition_tags else None,
-        part=rel.part, version=version,
-    )
+        resolution=rel.resolution, source=rel.source, languages=rel.languages,
+    ), part=rel.part, version=version)
     target.folders = [res.folder]
     target.filename = _file_name(stem, ext, settings, target)
     _part_warning(rel.part, target)
@@ -215,6 +238,7 @@ def build_episode_target(
     root = Path(roots.tv)
     if not release.title:
         return _fail(root, "show title unknown", review=True)
+    nf.activate(settings.naming)
     rel = _cased(release, settings)
     target = PlexTarget(root)
     res = _show_folder(rel, library, settings, target)
@@ -224,7 +248,7 @@ def build_episode_target(
         if not rel.episodes and rel.air_date is None:
             target.error = "episode number unknown"
             return target
-        target.folders.append(format_season_folder(rel.season))
+        target.folders.append(_season_folder(res, rel.season, settings))
     elif rel.air_date is not None:
         target.needs_review = True
         target.warnings.append("date-based episode: season unknown, placed at show root — verify")
@@ -232,10 +256,9 @@ def build_episode_target(
         target.error = "season unknown: refusing to invent a season — set it manually"
         target.needs_review = True
         return target
-    stem = format_episode_stem(
-        res.title, res.year, rel.season, rel.episodes,
-        episode_title=rel.episode_title, air_date=rel.air_date, part=rel.part,
-    )
+    stem = _episode_stem(res, rel.season, rel.episodes, settings,
+                         episode_title=rel.episode_title, air_date=rel.air_date, part=rel.part,
+                         release=rel)
     target.filename = _file_name(stem, ext, settings, target)
     _part_warning(rel.part, target)
     return target
@@ -309,7 +332,7 @@ def build_extra_target(
         name = desc
     elif scope is ExtraScope.SEASON:
         assert season is not None
-        target.folders = [res.folder, format_season_folder(season), category.folder_name]
+        target.folders = [res.folder, _season_folder(res, season, settings), category.folder_name]
         name = desc
     else:  # EPISODE: inline next to the episode file
         if episode_stem:
@@ -321,13 +344,13 @@ def build_extra_target(
             air_date = release.air_date or ctx.air_date
             if ep_season is None or not (episodes or air_date):
                 return _fail(root, "cannot build episode name for inline extra", review=True)
-            base = format_episode_stem(
-                res.title, res.year, ep_season, episodes,
+            base = _episode_stem(
+                res, ep_season, episodes, settings,
                 episode_title=release.episode_title or ctx.episode_title, air_date=air_date,
             )
         if ep_season is None:
             return _fail(root, "season unknown for inline extra", review=True)
-        target.folders = [res.folder, format_season_folder(ep_season)]
+        target.folders = [res.folder, _season_folder(res, ep_season, settings)]
         name = base + category.suffix + (str(index) if index is not None else "")
     target.filename = _file_name(name, ext, settings, target)
     return target

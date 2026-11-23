@@ -10,9 +10,31 @@ from cleanname.core.models import SidecarInfo
 
 #: season folder names, English or localised ("Saison 1", "Staffel 01"...), or "Specials" (season 0).
 #: Plex only understands the English word "Season": localised folders are renamed to ``Season NN``.
-SEASON_DIR_RE = re.compile(
+_BASE_SEASON_DIR_RE = re.compile(
     r"^(?:(?:season|saison|staffel|temporada|stagione|seizoen|s[äa]song)[\s._-]*(\d{1,3})|(specials?))$",
     re.I)
+
+
+class _SeasonDirMatcher:
+    """``SEASON_DIR_RE``: the built-in names plus the folders made by the season name format.
+
+    ``extra`` (set by ``naming_format.activate``) holds patterns with a named group ``n``.
+    """
+
+    extra: tuple[re.Pattern[str], ...] = ()
+
+    def match(self, name: str) -> re.Match[str] | None:
+        m = _BASE_SEASON_DIR_RE.match(name)
+        if m is not None:
+            return m
+        for pattern in self.extra:
+            m = pattern.match(name)
+            if m is not None:
+                return m
+        return None
+
+
+SEASON_DIR_RE = _SeasonDirMatcher()
 MAX_PLEX_PARTS = 8
 MAX_EDITION_LENGTH = 32
 _ID_ORDER = ("imdb", "tmdb", "tvdb")
@@ -103,6 +125,8 @@ def season_dir_number(name: str) -> int | None:
     m = SEASON_DIR_RE.match(name.strip())
     if m is None:
         return None
+    if m.re is not _BASE_SEASON_DIR_RE:
+        return int(m.group("n"))
     return 0 if m.group(2) else int(m.group(1))
 
 
