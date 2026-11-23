@@ -58,9 +58,9 @@ from cleanname.core.config import Settings, load_settings, save_settings
 from cleanname.core.executor import ExecutionReport
 from cleanname.core.history import HistoryStore
 from cleanname.core.library_index import IndexResult
-from cleanname.core.models import MediaItem, MediaType, OpState
+from cleanname.core.models import ItemStatus, MediaItem, MediaType, OpState
 from cleanname.core.scanner import ScanResult
-from cleanname.core.session import Session, VerifyResult
+from cleanname.core.session import RowNode, Session, VerifyResult, count_files, is_pending_batch
 from cleanname.ui.finder import reveal_in_finder
 from cleanname.core.shortcut_state import (
     ShortcutRecord,
@@ -125,6 +125,7 @@ def _descendants(node):
             yield child
         yield from _descendants(child)
 
+PARTIAL_APPLY_MS = 300  # streamed rows are applied to the list at most this often
 VIEW_FILES = "files"
 VIEW_FOLDERS = "folders"
 VIEW_SIZES = "sizes"
@@ -181,7 +182,7 @@ class MainWindow(QMainWindow):
         self.session = Session(settings, settings_file=settings_file)
         self.history = history or HistoryStore()
         self._busy = False
-        self._collapsed_groups: set[str] = set()  # virtual show/season rows closed by the user
+        self._collapsed_groups: set[str] = set()  # folder rows closed by the user
         self._plan_gen = 0  # generation of the last change that makes the plan obsolete
         self._naming_dialog: NamingDialog | None = None
         self._plan_stale = False  # the plan is being (re)checked in the background: Apply says Checking…
@@ -217,6 +218,15 @@ class MainWindow(QMainWindow):
         self._expanded: set[str] = set()
         self._auto_seen: set[str] = set()
         self._restoring = False
+        # progressive listing: rows streamed by the worker are applied in batches, without a reset
+        self._streaming = False  # streamed rows are on screen (Apply says "Analysis in progress")
+        self._streamed = False  # the running task streamed rows: its end swaps them for the final ones
+        self._stream_counts: Counter = Counter()  # "Analyzing…" rows per origin (for the central page)
+        self._partials: list[tuple[str | None, list[RowNode]]] = []
+        self._partial_timer = QTimer(self)
+        self._partial_timer.setSingleShot(True)
+        self._partial_timer.setInterval(PARTIAL_APPLY_MS)
+        self._partial_timer.timeout.connect(self._flush_partials)
         self._preferred_view = self._initial_view()  # the user's choice (kept in ui_state)
         self._view = VIEW_FILES if self._preferred_view in _PAGE_VIEWS else self._preferred_view  # opens on Drop
         self._col_widths: dict[str, int] = {
@@ -575,6 +585,7 @@ class MainWindow(QMainWindow):
         self.worker.moveToThread(self._thread)
         self.worker.progress.connect(self._on_progress)
         self.worker.scan_activity.connect(self._on_scan_activity)
+        self.worker.partial_rows.connect(self._on_partial_rows)
         self.worker.scan_finished.connect(self._on_scan_finished)
         self.worker.verify_finished.connect(self._on_verify_finished)
         self.worker.cache_loaded.connect(self._on_cache_loaded)
@@ -888,34 +899,36 @@ class MainWindow(QMainWindow):
             self._col_widths[key] = new
 
     # -- expansion of the files tree -----------------------------------------------------------
-    def _top_level_items(self) -> list[tuple[QModelIndex, MediaItem]]:
+    def _file_rows(self, parent: QModelIndex = QModelIndex()) -> list[tuple[QModelIndex, MediaItem]]:  # noqa: B008
+        """Rows that are files (any depth, below folder rows too), with their proxy index."""
         out = []
-        for row in range(self.proxy.rowCount()):
-            index = self.proxy.index(row, 0)
+        for row in range(self.proxy.rowCount(parent)):
+            index = self.proxy.index(row, 0, parent)
             item = self.model.node_item(self.proxy.mapToSource(index))
             if item is not None:
                 out.append((index, item))
+            if self.proxy.hasChildren(index):
+                out.extend(self._file_rows(index))
         return out
 
     def _track_expansion(self, index: QModelIndex, expanded: bool) -> None:
         if self._restoring:
             return
         group = self.model.group_id(self.proxy.mapToSource(index))
-        if group is not None:  # virtual show/season rows are open unless the user closed them
+        if group is not None:  # folder rows are open unless the user closed them
             (self._collapsed_groups.discard if expanded else self._collapsed_groups.add)(group)
-            return
-        if index.parent().isValid():
             return
         item = self.model.node_item(self.proxy.mapToSource(index))
         if item is not None:
             (self._expanded.add if expanded else self._expanded.discard)(item.id)
 
     def _remember_expanded(self) -> None:
-        for index, item in self._top_level_items():
-            (self._expanded.add if self.tree.isExpanded(index) else self._expanded.discard)(item.id)
+        for index, item in self._file_rows():
+            if self.proxy.hasChildren(index):
+                (self._expanded.add if self.tree.isExpanded(index) else self._expanded.discard)(item.id)
 
     def _after_reset(self) -> None:
-        """Re-expand what was open, and open the groups that need a look (once per group)."""
+        """Re-expand what was open, and open the rows that need a look (once per row)."""
         self._configure_headers()
         for item in self.model.problem_roots():
             if item.id not in self._auto_seen:
@@ -923,15 +936,15 @@ class MainWindow(QMainWindow):
                 self._expanded.add(item.id)
         self._restoring = True
         try:
-            for index, item in self._top_level_items():
+            self._expand_groups(QModelIndex())
+            for index, item in self._file_rows():
                 if item.id in self._expanded and self.proxy.hasChildren(index):
                     self.tree.expand(index)
-            self._expand_groups(QModelIndex())
         finally:
             self._restoring = False
 
     def _expand_groups(self, parent: QModelIndex) -> None:
-        """Open the virtual show/season rows (all levels) that the user did not close."""
+        """Open the folder rows (all levels) that the user did not close."""
         for row in range(self.proxy.rowCount(parent)):
             index = self.proxy.index(row, 0, parent)
             group = self.model.group_id(self.proxy.mapToSource(index))
@@ -1178,6 +1191,8 @@ class MainWindow(QMainWindow):
 
     def _apply_tooltip(self, count: int | None) -> str:
         """Tooltip of Apply: what the N operations are, e.g. « 2 files · 1 folder »."""
+        if self._streaming:
+            return "Analysis in progress"
         base = "Rename the checked items now (⌘↩)"
         offline = self._offline_count()
         if offline:
@@ -1221,7 +1236,7 @@ class MainWindow(QMainWindow):
     def _sync_central(self) -> None:
         """DropZone (nothing dropped), the lists, a notice (empty source) or the Sizes view."""
         kind, path = self._source
-        counts = Counter(i.origin for i in self.session.items)
+        counts = Counter(i.origin for i in self.session.items) + self._stream_counts
         loaded = self.session.loaded_origins
         unloaded = [b for b in self.session.bookmarks if b not in loaded
                     and (self._is_available(b) or self._has_cache(b))]
@@ -1956,6 +1971,58 @@ class MainWindow(QMainWindow):
             dialog.set_counters(activity.folders, activity.files, activity.media)
             dialog.set_current_path(activity.path)
 
+    @Slot(object, object)
+    def _on_partial_rows(self, origin: str | None, rows: list[RowNode]) -> None:
+        """Streamed rows (immutable snapshots from the worker): queued, applied together every 300 ms."""
+        if not self._busy or not rows:
+            return
+        self._streamed = True
+        self._partials.append((origin, rows))
+        if not self._partial_timer.isActive():
+            self._partial_timer.start()
+
+    def _flush_partials(self) -> None:
+        """Apply the queued streamed rows incrementally: inserts and dataChanged, never a reset."""
+        batches, self._partials = self._partials, []
+        if not self._busy or not batches:
+            return
+        started = time.perf_counter()
+        groups = False
+        for origin, rows in batches:
+            if is_pending_batch(rows):
+                self._stream_counts[origin] += count_files(rows)
+            groups = self.model.apply_partial(rows) or groups
+        self._streaming = True
+        if groups:  # new folder rows open like after a reset
+            self._restoring = True
+            try:
+                self._expand_groups(QModelIndex())
+            finally:
+                self._restoring = False
+        self._sync_central()
+        self._refresh_counts()
+        log.debug("streamed rows applied in %.1f ms", (time.perf_counter() - started) * 1000)
+
+    def _finish_streamed(self, rows: list[RowNode]) -> None:
+        """End of a task that streamed rows: the session's own rows replace them, keeping the view.
+
+        Same structure: swapped in place. Otherwise one reset, with selection and scroll restored
+        (expansion is restored by :meth:`_after_reset`).
+        """
+        bar = self.tree.verticalScrollBar()
+        position = bar.value()
+        selected = [item.id for item in (self.model.node_item(self.proxy.mapToSource(i))
+                                         for i in self.tree.selectionModel().selectedRows(0))
+                    if item is not None]
+        if self.model.apply_final(rows):
+            selection = self.tree.selectionModel()
+            for item_id in selected:
+                index = self.proxy.mapFromSource(self.model.index_of_id(item_id))
+                if index.isValid():
+                    selection.select(index, QItemSelectionModel.SelectionFlag.Select
+                                     | QItemSelectionModel.SelectionFlag.Rows)
+            bar.setValue(position)
+
     @Slot(int, int, str)
     def _on_progress(self, done: int, total: int, phase: str) -> None:
         dialog = self._scan_dialog
@@ -1967,10 +2034,10 @@ class MainWindow(QMainWindow):
         if total > 0:
             self.progress_bar.setRange(0, total)
             self.progress_bar.setValue(done)
-            self.progress_label.setText(f"{phase}… {done}/{total}")
+            self.progress_label.setText(f"{phase} {done:,} / {total:,}…")
         else:
             self.progress_bar.setRange(0, 0)
-            self.progress_label.setText(f"{phase}… {done}" if done else f"{phase}…")
+            self.progress_label.setText(f"{phase}… {done:,} files" if done else f"{phase}…")
 
     def _finish_scan_dialog(self, cancelled: bool) -> None:
         dialog = self._scan_dialog
@@ -2147,10 +2214,19 @@ class MainWindow(QMainWindow):
         self._dropped_cache = None
         self._loading.clear()
         goto_all, self._goto_all_after_verify = self._goto_all_after_verify, False
+        self._partial_timer.stop()
+        self._partials.clear()
+        streamed, self._streamed = self._streamed, False
+        self._streaming = False
+        self._stream_counts.clear()
         self._set_busy(False)
         QTimer.singleShot(0, self._run_queued_verify)
         self.model.set_pending(False)
-        self.model.reset(self.worker.take_prebuilt_rows())  # built on the worker: no tree walk here
+        rows = self.worker.take_prebuilt_rows()  # built on the worker: no tree walk here
+        if streamed and not cancelled and rows is not None:
+            self._finish_streamed(rows)
+        else:  # nothing streamed, or cancelled: the streamed rows are rolled back by this one reset
+            self.model.reset(rows)
         self._reset_folders()
         self._on_model_changed()
         if self._history_dialog is not None:
@@ -2214,10 +2290,14 @@ class MainWindow(QMainWindow):
 
     def remove_selected(self) -> None:
         items = self.selected_items()
+        for index in self.tree.selectionModel().selectedRows(0):  # a folder row removes what it holds
+            node = self.proxy.mapToSource(index).internalPointer()
+            if node is not None and node.group is not None:
+                items.extend(n.item for n in _descendants(node))
         if self._busy or not items or self._view != VIEW_FILES or self.tree.is_editing():
             return
         self._begin_edit_task("Removing…")
-        self.worker.remove([i.id for i in self.model.subtree_items(items)])
+        self.worker.remove([i.id for i in self.session.linked_to(self.model.subtree_items(items))])
 
     def _copy(self, field: int) -> None:
         rows = self._selected_rows()
@@ -2235,8 +2315,7 @@ class MainWindow(QMainWindow):
                 node = self.proxy.mapToSource(index).internalPointer()
                 if node is None:
                     continue
-                # a virtual group row (show / season) has no item: its folder may not exist yet,
-                # so fall back on the sources of the episodes below it
+                # a folder row has no item (the folder is real, the files below it are the fallback)
                 fallbacks = [n.item.source for n in _descendants(node)]
                 reveal_in_finder(node.item.source, fallbacks=fallbacks, window=self)
             else:

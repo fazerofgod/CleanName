@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import dataclasses
@@ -10,7 +11,7 @@ import sqlite3
 import threading
 import time
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,7 +28,6 @@ from cleanname.core.cleanup import (
 )
 from cleanname.core.cleanup import detect as cleanup_detect
 from cleanname.core.history import KIND_APPLY, KIND_CLEANUP, KIND_UNDO, BatchSummary, HistoryStore
-from cleanname.core.formatting import SEASON_DIR_RE
 from cleanname.core.inplace import IGNORE, analyze_plex, is_valid_override, split_override
 from cleanname.core.analysis_cache import (
     ROOT_REL, AnalysisCache, CacheDiff, CacheRow, compute_diff, config_fingerprint, item_from_data, item_to_data)
@@ -55,6 +55,7 @@ from cleanname.core.structural import (
 )
 from cleanname.core.rename_rules import Rule
 from cleanname.core.shortcut_state import ShortcutRecord, now_iso
+from cleanname.core.progressive import PROGRESSIVE_MIN_ITEMS, pending_items, plan_chunks
 from cleanname.core.scanner import ScanResult, is_filtered_name, scan
 
 log = logging.getLogger(__name__)
@@ -113,7 +114,6 @@ class UserEdits:
 
 
 GROUP_PREFIX = "group:"
-_SEASON_DIR = SEASON_DIR_RE
 
 
 def is_group_item(item: MediaItem) -> bool:
@@ -123,24 +123,47 @@ def is_group_item(item: MediaItem) -> bool:
 
 @dataclass(slots=True)
 class GroupInfo:
-    """What a virtual group row of the Files list shows: a target show or season folder."""
+    """What a folder row of the Files list shows: a real folder of the disk (its current path)."""
 
-    kind: str  # "show" or "season"
-    episodes: int = 0
-    will_create: bool = False  # the folder does not exist yet (the plan creates it)
+    kind: str = "folder"
+    files: int = 0  # file rows in the folder and its sub-folders (linked files included)
 
 
 @dataclass(slots=True)
 class RowNode:
     """A row of the list: a main video (or orphan file) with its extras and sidecars.
 
-    A virtual group row (``group`` set) holds the episodes headed for one show or season folder;
-    its ``item`` is a stand-in, not a member of the session.
+    A folder row (``group`` set) stands for a real folder of the list: it holds the rows of the
+    files (and sub-folders) that really are in it. Its ``item`` is a stand-in, not a member of the
+    session. Linked files only nest under a main video of the SAME folder.
     """
 
     item: MediaItem
     children: list[RowNode] = field(default_factory=list)
     group: GroupInfo | None = None
+
+
+def walk_rows(rows: Iterable[RowNode]) -> Iterator[RowNode]:
+    """Every row of ``rows`` and below, depth first (folder rows included)."""
+    for row in rows:
+        yield row
+        yield from walk_rows(row.children)
+
+
+def file_rows(rows: Iterable[RowNode]) -> list[RowNode]:
+    """The rows of ``rows`` (and below) that are files of the session, not folder rows."""
+    return [r for r in walk_rows(rows) if r.group is None]
+
+
+def is_pending_batch(rows: list[RowNode]) -> bool:
+    """Are ``rows`` "Analyzing…" rows (streamed before their analysis)?"""
+    files = file_rows(rows)
+    return bool(files) and files[0].item.status is ItemStatus.ANALYZING
+
+
+def count_files(rows: list[RowNode]) -> int:
+    """File rows of ``rows`` (folder rows are not counted)."""
+    return len(file_rows(rows))
 
 
 @dataclass(slots=True)
@@ -993,8 +1016,11 @@ class Session:
         progress: Callable[[int], None] | None = None, allow_exceed_limit: bool = False,
         on_path: Callable[[Path, bool], None] | None = None,
         origins: Mapping[Path, str] | None = None,
+        on_batch: Callable[[str | None, list[MediaItem]], None] | None = None,
     ) -> ScanResult:
         """Scan dropped files/folders (scope = their parent) and add them; analysis is up to the caller.
+
+        ``on_batch(origin, items)``: the items found so far, while scanning (streaming; see scanner).
 
         ``origins`` maps a path to the shortcut it belongs to (new items found in a shortcut);
         any other path is a drop (origin None).
@@ -1003,12 +1029,14 @@ class Session:
         for raw in paths:
             path = Path(raw).expanduser().absolute()
             known = {i.source for i in self.items} | {i.source for i in total.items}
+            origin = (origins or {}).get(path)
             result = scan([path], self.settings, Mode.PLEX, existing=known, cancel=cancel,
-                          progress=progress, allow_exceed_limit=allow_exceed_limit, on_path=on_path)
+                          progress=progress, allow_exceed_limit=allow_exceed_limit, on_path=on_path,
+                          on_batch=(None if on_batch is None
+                                    else lambda items, o=origin: on_batch(o, items)))
             if result.limit_exceeded and not allow_exceed_limit:
                 total.limit_exceeded = True  # nothing is added: the caller asks, then retries
                 continue
-            origin = (origins or {}).get(path)
             for item in result.items:
                 item.scope_root = path.parent
                 item.origin = origin
@@ -1030,8 +1058,14 @@ class Session:
                cancel: threading.Event | None = None,
                on_path: Callable[[Path, bool], None] | None = None,
                on_item: Callable[[MediaItem], None] | None = None,
-               progress: Callable[[int, int], None] | None = None) -> VerifyResult:
+               progress: Callable[[int, int], None] | None = None,
+               on_partial: Callable[[str, list[RowNode], bool], None] | None = None) -> VerifyResult:
         """Scan the bookmarks (folder included) and add every media group found, compliant ones too.
+
+        ``on_partial(origin, rows, flush)`` streams a shortcut not loaded yet (see
+        :meth:`stream_analysis`): rows of "Analyzing…" files while scanning, then the analysed rows
+        of each chunk; ``flush`` marks the end of the chunks. The final analysis below is unchanged
+        and alone decides the session state.
 
         The items get the bookmark as ``origin`` (an item already listed as a drop takes it). The
         result still counts the groups to rename and the compliant ones. A bookmark folder is itself
@@ -1077,8 +1111,17 @@ class Session:
                              if i.origin == str(folder) and not os.path.lexists(i.source)])
                 known = {_real_of(i.source, reals): i for i in self.items}
             current_files = 0
+            streaming = on_partial is not None and str(folder) not in self.loaded_origins
+            batches = 0
+
+            def batch(items: list[MediaItem], origin: str = str(folder)) -> None:
+                nonlocal batches
+                batches += 1
+                on_partial(origin, self.pending_rows(items, origin), False)  # type: ignore[misc]
+
             result = scan([folder], self.settings, Mode.PLEX, cancel=cancel, allow_exceed_limit=True,
-                          folder_behavior="contents" if container else "both", on_path=seen)
+                          folder_behavior="contents" if container else "both", on_path=seen,
+                          on_batch=batch if streaming else None)
             out.folders += 1
             listing.update(result.listing)
             if result.limit_exceeded:  # defensive: shortcuts are scanned without limit
@@ -1091,8 +1134,14 @@ class Session:
             for item in result.items:
                 item.scope_root = folder if container else folder.parent
             self._load_edits(result.items)
+            warm: dict[tuple[Path, Path | None], list[str]] = {}  # folder listings shared by the passes
+            if streaming and (batches or len(result.items) >= PROGRESSIVE_MIN_ITEMS):
+                if not self.stream_analysis(result.items, [folder], origin=str(folder), cancel=cancel,
+                                            progress=progress, on_partial=on_partial,  # type: ignore[arg-type]
+                                            siblings_cache=warm):
+                    break
             if not analyze_plex(result.items, self.settings, parser, cancel=cancel,
-                                progress=progress, on_item=on_item):
+                                progress=progress, on_item=on_item, siblings_cache=warm):
                 break
             analysed.append(result.items)
             self._apply_manual_names(result.items)
@@ -1169,6 +1218,39 @@ class Session:
         if self.mode is Mode.PLEX and out.records:
             self.save_analysis_cache([o for o, r in out.records.items() if not r.missing])
         return out
+
+    def stream_analysis(
+        self, items: list[MediaItem], bases: Iterable[Path], *, origin: str | None,
+        on_partial: Callable[[str | None, list[RowNode], bool], None],
+        cancel: threading.Event | None = None,
+        progress: Callable[[int, int], None] | None = None,
+        siblings_cache: dict[tuple[Path, Path | None], list[str]] | None = None,
+    ) -> bool:
+        """Phase 2 of a progressive listing: analyse independent chunks of freshly scanned ``items``.
+
+        A chunk is a top-level folder under one of ``bases`` (see :func:`plan_chunks`). Each is
+        analysed on a private deep copy, so neither ``items`` nor the session is touched and what is
+        emitted is an immutable snapshot (``on_partial(origin, rows, False)``; ``(origin, [], True)``
+        at the end). Only a preview: the full analysis that follows gives the final state.
+        False when cancelled.
+        """
+        parser = self._context().parser
+        total, done = len(items), 0
+        for chunk in plan_chunks(items, bases, self.settings, parser):
+            copies = copy.deepcopy(chunk)
+            if not analyze_plex(copies, self.settings, parser, cancel=cancel,
+                                siblings_cache=siblings_cache):
+                return False
+            self._apply_manual_names(copies)
+            self._apply_ignores(copies)
+            for item in copies:
+                item.origin = origin
+            on_partial(origin, self.tree(copies), False)
+            done += len(chunk)
+            if progress is not None:
+                progress(done, total)
+        on_partial(origin, [], True)
+        return True
 
     def origin_counts(self, origin: str) -> tuple[int, list[str]]:
         """(groups to rename, relative paths to rename) among the loaded items of a shortcut."""
@@ -1671,10 +1753,39 @@ class Session:
                 item.source = _follow_moves(item.source, by_source)
 
     # -- PLEX mode: views --------------------------------------------------------------------
-    def tree(self) -> list[RowNode]:
-        """Rows: main videos, episodes and orphan files, with extras and sidecars as children."""
-        files = [i for i in self.items if not i.is_dir]
+    def tree(self, items: list[MediaItem] | None = None) -> list[RowNode]:
+        """Rows by the CURRENT folders: a folder row per directory, files inside it.
+
+        A linked file (extra, sample, sidecar) nests under its main video only when both are in
+        the same folder; otherwise it is a row of its own folder. ``items``: rows of a private list
+        (a streamed chunk) instead of the session's.
+        """
+        items = self.items if items is None else items
+        files = [i for i in items if not i.is_dir]
         nodes = {i.id: RowNode(i) for i in files}
+        owners = self.link_owners(files)
+        roots: list[RowNode] = []
+        for i in files:
+            node = nodes[i.id]
+            owner = owners.get(i.id)
+            if owner is not None and owner.source.parent == i.source.parent:
+                nodes[owner.id].children.append(node)
+            else:
+                roots.append(node)
+        for node in nodes.values():
+            node.children.sort(key=lambda n: (n.item.parent_id is None, str(n.item.source).casefold()))
+        return self.nest_in_folders(roots, items)
+
+    def pending_rows(self, items: Iterable[MediaItem], origin: str | None,
+                     extra_drops: Iterable[Path] = ()) -> list[RowNode]:
+        """"Analyzing…" rows of freshly scanned files, already inside their folder rows."""
+        snaps = pending_items(items, origin)
+        return self.nest_in_folders([RowNode(s) for s in snaps], snaps, extra_drops)
+
+    @staticmethod
+    def link_owners(files: list[MediaItem]) -> dict[str, MediaItem]:
+        """Linked file id -> the main video it belongs to (sidecar, extra, sample), wherever it is."""
+        by_id = {i.id: i for i in files}
 
         def is_extra(i: MediaItem) -> bool:
             if i.media_type is MediaType.SAMPLE and i.content_override is None:
@@ -1687,88 +1798,104 @@ class Session:
                     and i.content_override != IGNORE and i.status is not ItemStatus.EXCLUDED
                     and i.role.value == "video")
 
-        mains: dict[str | None, list[MediaItem]] = {}
+        # a main video of the same folder is preferred: a linked file never crosses folders if it can help it
+        mains: dict[tuple[str | None, Path], list[MediaItem]] = {}
+        mains_any: dict[str | None, list[MediaItem]] = {}
         for i in files:
             if is_main(i):
-                mains.setdefault(i.group_id, []).append(i)
-        roots: list[RowNode] = []
+                mains.setdefault((i.group_id, i.source.parent), []).append(i)
+                mains_any.setdefault(i.group_id, []).append(i)
+        out: dict[str, MediaItem] = {}
         for i in files:
-            node = nodes[i.id]
-            if i.parent_id in nodes:
-                nodes[i.parent_id].children.append(node)
-            elif is_extra(i) and mains.get(i.group_id):
+            owner = by_id.get(i.parent_id) if i.parent_id else None
+            if owner is not None:
+                out[i.id] = owner
+            elif is_extra(i) and mains_any.get(i.group_id):
                 key = (i.release.season, tuple(i.release.episodes)) if i.release else None
-                group = sorted(mains[i.group_id], key=lambda m: str(m.source))
-                owner = next((m for m in group if m.release is not None
-                              and (m.release.season, tuple(m.release.episodes)) == key
-                              and key is not None and key != (None, ())), group[0])
-                nodes[owner.id].children.append(node)
-            else:
-                roots.append(node)
-        for node in nodes.values():
-            node.children.sort(key=lambda n: (n.item.parent_id is None, str(n.item.source).casefold()))
-        return self._group_episodes(roots)
-
-    def _group_episodes(self, roots: list[RowNode]) -> list[RowNode]:
-        """Episodes headed for the same show folder go under one virtual row (then one per season).
-
-        Only the target paths and the plan are read (no disk access): the rows are shown by where
-        the files will be, even when they are only moved there at Apply.
-        """
-        to_create = set(self.plan.dirs_to_create) if self.plan is not None else set()
-
-        def groupable(i: MediaItem) -> bool:
-            return (i.media_type is MediaType.EPISODE and i.target_path is not None
-                    and i.role.value == "video" and i.content_override != IGNORE
-                    and i.status is not ItemStatus.EXCLUDED and not i.ignored)
-
-        moved = {i.source: i.target_path for i in self.items if i.is_dir and _changes(i)}
-
-        def final_path(i: MediaItem) -> Path:
-            """Where the file ends up: its target, carried along by the folders renamed or moved above it."""
-            path = i.target_path  # type: ignore[assignment]
-            if moved:
-                for ancestor in i.target_path.parents:  # type: ignore[union-attr]
-                    new = moved.get(ancestor)
-                    if new is not None:
-                        path = new / path.relative_to(ancestor)
-            return path
-
-        shows: dict[Path, RowNode] = {}
-        seasons: dict[Path, RowNode] = {}
-        out: list[RowNode] = []
-        for node in roots:
-            item = node.item
-            if not groupable(item):
-                out.append(node)
-                continue
-            season_dir = final_path(item).parent
-            multi = bool(_SEASON_DIR.match(season_dir.name))
-            show_dir = season_dir.parent if multi else season_dir
-            show = shows.get(show_dir)
-            if show is None:
-                show = shows[show_dir] = self._group_row(show_dir, "show", item, show_dir in to_create)
-                out.append(show)
-            show.group.episodes += 1  # type: ignore[union-attr]
-            holder = show
-            if multi:
-                holder = seasons.get(season_dir)
-                if holder is None:
-                    holder = seasons[season_dir] = self._group_row(
-                        season_dir, "season", item, season_dir in to_create)
-                    show.children.append(holder)
-                holder.group.episodes += 1  # type: ignore[union-attr]
-            holder.children.append(node)
-        for holder in (*shows.values(), *seasons.values()):
-            holder.children.sort(key=lambda n: (n.group is None, str(
-                n.item.target_path or n.item.source).casefold() if n.group is None else n.item.source.name.casefold()))
+                group = sorted(mains.get((i.group_id, i.source.parent)) or mains_any[i.group_id],
+                               key=lambda m: str(m.source))
+                out[i.id] = next((m for m in group if m.release is not None
+                                  and (m.release.season, tuple(m.release.episodes)) == key
+                                  and key is not None and key != (None, ())), group[0])
         return out
 
-    @staticmethod
-    def _group_row(folder: Path, kind: str, first: MediaItem, will_create: bool) -> RowNode:
-        stand_in = MediaItem(source=folder, id=f"{GROUP_PREFIX}{kind}:{folder}", is_dir=True,
-                             status=ItemStatus.UNCHANGED, origin=first.origin)
-        return RowNode(stand_in, [], GroupInfo(kind, 0, will_create))
+    def linked_to(self, items: Iterable[MediaItem]) -> list[MediaItem]:
+        """``items`` and every file linked to them (extras, samples, sidecars), in whatever folder."""
+        wanted = {i.id for i in items}
+        files = [i for i in self.items if not i.is_dir]
+        owners = self.link_owners(files)
+        out = {i.id: i for i in items}
+        changed = True
+        while changed:
+            changed = False
+            for i in files:
+                owner = owners.get(i.id)
+                if owner is not None and owner.id in wanted and i.id not in wanted:
+                    wanted.add(i.id)
+                    out[i.id] = i
+                    changed = True
+        return list(out.values())
+
+    def _folder_base(self, item: MediaItem, drops: list[Path]) -> Path:
+        """The root of the list for ``item``: its shortcut, the dropped folder it is in, or the folder
+        of a dropped file. The root itself is never a row: folder rows start below it."""
+        parent = item.source.parent
+        if item.origin:
+            base = Path(item.origin)
+            return base if base in item.source.parents else parent
+        for path in drops:
+            if path == item.source:
+                return parent
+            if path in item.source.parents:
+                return path
+        return parent
+
+    def nest_in_folders(self, rows: list[RowNode], items: list[MediaItem] | None = None,
+                        extra_drops: Iterable[Path] = ()) -> list[RowNode]:
+        """Put top-level ``rows`` under folder rows, one per real directory between the base of the
+        list (shortcut / dropped folder) and the file. Pure path arithmetic: no disk access."""
+        items = self.items if items is None else items
+        drops = [*self.input_paths, *(Path(p) for p in extra_drops)]
+        dir_targets = {i.source: i for i in items if i.is_dir and _changes(i)}
+        folders: dict[Path, RowNode] = {}
+        out: list[RowNode] = []
+
+        def folder_row(path: Path, base: Path, first: MediaItem) -> RowNode:
+            node = folders.get(path)
+            if node is not None:
+                return node
+            stand_in = MediaItem(source=path, id=f"{GROUP_PREFIX}folder:{path}", is_dir=True,
+                                 status=ItemStatus.UNCHANGED, origin=first.origin)
+            real = dir_targets.get(path)
+            if real is not None:
+                stand_in.target_path = real.target_path
+            node = folders[path] = RowNode(stand_in, [], GroupInfo())
+            if path.parent == base or base not in path.parents:
+                out.append(node)
+            else:
+                folder_row(path.parent, base, first).children.append(node)
+            return node
+
+        for row in rows:
+            item = row.item
+            base = self._folder_base(item, drops)
+            parent = item.source.parent
+            if parent == base or base not in parent.parents:
+                out.append(row)
+            else:
+                folder_row(parent, base, item).children.append(row)
+
+        def finish(node: RowNode) -> int:
+            if node.group is None:
+                return 1 + sum(finish(c) for c in node.children)
+            node.children.sort(key=lambda n: (n.group is None, n.item.source.name.casefold()))
+            node.group.files = sum(finish(c) for c in node.children)
+            return node.group.files
+
+        for node in out:
+            finish(node)
+        out.sort(key=lambda n: (n.group is None, n.item.source.name.casefold()))
+        return out
 
     def folder_rows(self) -> list[FolderRow]:
         """Folders that change, then virtual rows for the folders the plan will create."""

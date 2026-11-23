@@ -31,9 +31,9 @@ def test_organize_targets(root: Path) -> None:
     assert by[f"{M.split('/')[1]}.mkv"].target_path == lib / "Movies/The Matrix (1999)/The Matrix (1999).mkv"
     assert by["Visual.Effects.mkv"].target_path == lib / "Movies/The Matrix (1999)/Featurettes/Visual Effects.mkv"
     bb3 = by["Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv"]
-    assert bb3.target_path == lib / "TV Shows/Breaking Bad (2008)/Season 02/Breaking Bad (2008) - S02E03.mkv"
+    assert bb3.target_path == lib / "TV Shows/Breaking Bad (2008)/Breaking Bad - Saison 2/Breaking Bad (2008) - S02E03.mkv"
     hod = by["House.of.the.Dragon.S01E01.1080p.WEB-DL.DDP5.1.H.264-GROUP.mkv"]
-    assert hod.target_path == lib / "TV Shows/House of the Dragon/Season 01/House of the Dragon - S01E01.mkv"
+    assert hod.target_path == lib / "TV Shows/House of the Dragon/House of the Dragon - Saison 1/House of the Dragon - S01E01.mkv"
 
 
 def test_organize_exclusions_and_errors(root: Path) -> None:
@@ -55,7 +55,7 @@ def test_organize_sidecars_follow_video(root: Path) -> None:
     movies = root / "library/Movies/The Matrix (1999)"
     assert by["English.srt"].target_path == movies / "The Matrix (1999).en.srt"
     assert by[f"{M.split('/')[1]}.nfo"].target_path == movies / "The Matrix (1999).nfo"
-    tv = root / "library/TV Shows/Breaking Bad (2008)/Season 02"
+    tv = root / "library/TV Shows/Breaking Bad (2008)/Breaking Bad - Saison 2"
     stem = "Breaking Bad (2008) - S02E03"
     assert by["Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.fr.srt"].target_path == tv / f"{stem}.fr.srt"
     assert by["Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.en.srt"].target_path == tv / f"{stem}.en.srt"
@@ -80,7 +80,7 @@ def test_extra_of_episode_uses_episode_stem_and_index(tmp_path: Path) -> None:
     ])
     _, items, _, _ = run_pipeline(tmp_path, Mode.ORGANIZE)
     targets = sorted(str(i.target_path.relative_to(tmp_path / "library")) for i in items if i.target_path)
-    base = "TV Shows/Show/Season 01/Show - S01E02"
+    base = "TV Shows/Show/Show - Saison 1/Show - S01E02"
     assert f"{base}.mkv" in targets
     assert f"{base}-featurette.mkv" in targets
     assert f"{base}-interview1.mkv" in targets and f"{base}-interview2.mkv" in targets

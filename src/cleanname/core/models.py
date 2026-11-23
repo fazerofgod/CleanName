@@ -98,6 +98,7 @@ class ItemStatus(str, Enum):
     EXCLUDED = "excluded"
     DONE = "done"
     FAILED = "failed"
+    ANALYZING = "analyzing"  # transient: listed while streaming, not analysed yet (never in a session)
 
 
 class OpType(str, Enum):

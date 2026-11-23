@@ -62,8 +62,7 @@ def test_plex_targets_in_dot_mode() -> None:
     release = ReleaseInfo(media_type=MediaType.EPISODE, title="Breaking Bad", year=2008, season=2,
                           episodes=[3], episode_title="Bit by a Dead Bee")
     t = build_episode_target(release, ".mkv", roots=ROOTS, library=EMPTY, settings=s)
-    # Plex needs the English word "Season" + number: the season folder keeps its space
-    assert t.folders == ["Breaking.Bad.(2008)", "Season 02"]
+    assert t.folders == ["Breaking.Bad.(2008)", "Breaking.Bad.Saison.2"]
     assert t.filename == "Breaking.Bad.(2008).S02E03.Bit.by.a.Dead.Bee.mkv"
     extra = ExtraInfo(category=ExtraCategory.BEHINDTHESCENES, scope=ExtraScope.MOVIE, confidence=1.0, reason="t")
     t = build_extra_target(movie, extra, ".mkv", "x", context=movie, roots=ROOTS, library=EMPTY,

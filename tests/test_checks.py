@@ -93,12 +93,11 @@ def test_parent_and_children_are_tristate(window: MainWindow) -> None:
     _set(window, "Gag Reel.mkv", False)
     assert _state(window, "Gag Reel.mkv") == Qt.CheckState.Unchecked
     assert _state(window, movie) == Qt.CheckState.PartiallyChecked
-    _set(window, movie, False)  # a parent acts on its children
-    assert all(_state(window, n) == Qt.CheckState.Unchecked
-               for n in (movie, "Gag Reel.mkv", "Visual.Effects.mkv", f"{MATRIX}.nfo", "English.srt"))
+    linked = (movie, "Gag Reel.mkv", "Visual.Effects.mkv", f"{MATRIX}.nfo", "English.srt")
+    _set(window, movie, False)  # a parent acts on its linked files, even those listed in other folders
+    assert all(_state(window, n) == Qt.CheckState.Unchecked for n in linked)
     _set(window, movie, True)
-    assert all(_state(window, n) == Qt.CheckState.Checked
-               for n in (movie, "Gag Reel.mkv", "Visual.Effects.mkv", f"{MATRIX}.nfo", "English.srt"))
+    assert all(_state(window, n) == Qt.CheckState.Checked for n in linked)
     assert _state(window, "Dune.2021.2160p.BluRay-GRP.mkv") == Qt.CheckState.Checked
 
 
@@ -220,7 +219,7 @@ def test_a_folder_checked_in_the_folders_view_is_renamed_alone(window: MainWindo
     with wait_worker(qtbot, window.worker.apply_finished):
         window.apply()
     qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
-    assert not (dl / BB).exists() and (dl / "Breaking Bad" / "Season 02").is_dir()
+    assert not (dl / BB).exists() and (dl / "Breaking Bad" / "Breaking Bad - Saison 2").is_dir()
     assert (dl / MATRIX).is_dir()  # nothing else moved
 
 

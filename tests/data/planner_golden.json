@@ -112,7 +112,7 @@
    "<root>/Movies/The Matrix (1999)",
    "<root>/TV/Breaking Bad",
    "<root>/Movies/The Matrix (1999)/Featurettes",
-   "<root>/TV/Breaking Bad/Season 02"
+   "<root>/TV/Breaking Bad/Breaking Bad - Saison 2"
   ],
   "mode": "organize",
   "ops": [
@@ -128,13 +128,13 @@
     "dirs": [
      "<root>/TV",
      "<root>/TV/Breaking Bad",
-     "<root>/TV/Breaking Bad/Season 02"
+     "<root>/TV/Breaking Bad/Breaking Bad - Saison 2"
     ],
     "errors": [],
     "selected": true,
     "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv",
     "state": "blocked",
-    "target": "<root>/TV/Breaking Bad/Season 02/Breaking Bad - S02E03.mkv",
+    "target": "<root>/TV/Breaking Bad/Breaking Bad - Saison 2/Breaking Bad - S02E03.mkv",
     "type": "move",
     "warnings": []
    },
@@ -150,13 +150,13 @@
     "dirs": [
      "<root>/TV",
      "<root>/TV/Breaking Bad",
-     "<root>/TV/Breaking Bad/Season 02"
+     "<root>/TV/Breaking Bad/Breaking Bad - Saison 2"
     ],
     "errors": [],
     "selected": true,
     "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.fr.srt",
     "state": "blocked",
-    "target": "<root>/TV/Breaking Bad/Season 02/Breaking Bad - S02E03.fr.srt",
+    "target": "<root>/TV/Breaking Bad/Breaking Bad - Saison 2/Breaking Bad - S02E03.fr.srt",
     "type": "move",
     "warnings": []
    },
@@ -172,13 +172,13 @@
     "dirs": [
      "<root>/TV",
      "<root>/TV/Breaking Bad",
-     "<root>/TV/Breaking Bad/Season 02"
+     "<root>/TV/Breaking Bad/Breaking Bad - Saison 2"
     ],
     "errors": [],
     "selected": true,
     "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02E04.1080p.BluRay.x264-GROUP.mkv",
     "state": "blocked",
-    "target": "<root>/TV/Breaking Bad/Season 02/Breaking Bad - S02E04.mkv",
+    "target": "<root>/TV/Breaking Bad/Breaking Bad - Saison 2/Breaking Bad - S02E04.mkv",
     "type": "move",
     "warnings": []
    },
@@ -454,7 +454,7 @@
     "selected": true,
     "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP",
     "state": "valid",
-    "target": "<root>/dl/Breaking Bad/Season 02",
+    "target": "<root>/dl/Breaking Bad/Breaking Bad - Saison 2",
     "type": "move",
     "warnings": []
    },
@@ -633,7 +633,7 @@
     "selected": true,
     "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP",
     "state": "valid",
-    "target": "<root>/dl/Breaking Bad/Season 02",
+    "target": "<root>/dl/Breaking Bad/Breaking Bad - Saison 2",
     "type": "move",
     "warnings": []
    },
@@ -784,7 +784,7 @@
     "selected": true,
     "source": "<root>/dl/Breaking.Bad.S02.1080p.BluRay.x264-GROUP",
     "state": "valid",
-    "target": "<root>/dl/Breaking Bad/Season 02",
+    "target": "<root>/dl/Breaking Bad/Breaking Bad - Saison 2",
     "type": "move",
     "warnings": []
    },

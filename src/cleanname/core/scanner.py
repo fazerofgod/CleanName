@@ -7,6 +7,7 @@ import hashlib
 import os
 import stat
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,6 +16,8 @@ from cleanname.core.config import Settings
 from cleanname.core.models import MediaItem, Mode
 
 _CHUNK = 1024 * 1024
+BATCH_SECONDS = 0.4  # ``on_batch`` is called at least this often...
+BATCH_ITEMS = 300  # ...or as soon as this many items were found
 
 
 @dataclass(slots=True)
@@ -54,9 +57,14 @@ class _Scanner:
     def __init__(self, settings: Settings, mode: Mode, existing: set[Path] | None,
                  cancel: threading.Event | None, progress: Callable[[int], None] | None,
                  allow_exceed_limit: bool, folder_behavior: str | None = None,
-                 on_path: Callable[[Path, bool], None] | None = None) -> None:
+                 on_path: Callable[[Path, bool], None] | None = None,
+                 on_batch: Callable[[list[MediaItem]], None] | None = None) -> None:
         self.settings = settings
         self.on_path = on_path
+        self.on_batch = on_batch
+        self._batch_from = 0  # items before this index were already reported
+        self._batch_time = time.monotonic()
+        self.batches = 0
         self.scan = settings.scan
         self.cancel = cancel
         self.progress = progress
@@ -100,6 +108,21 @@ class _Scanner:
         self.result.items.append(MediaItem(source=path, is_dir=is_dir, size=size, mtime=mtime))
         if self.progress is not None:
             self.progress(len(self.result.items))
+        if self.on_batch is not None:
+            self._flush_batch()
+
+    def _flush_batch(self, *, force: bool = False) -> None:
+        """Report the items found since the last report (every ~0.4 s or 300 items, and at the end)."""
+        pending = len(self.result.items) - self._batch_from
+        if pending <= 0 or self.on_batch is None:
+            return
+        now = time.monotonic()
+        if force or pending >= BATCH_ITEMS or now - self._batch_time >= BATCH_SECONDS:
+            batch = self.result.items[self._batch_from:]
+            self._batch_from = len(self.result.items)
+            self._batch_time = now
+            self.batches += 1
+            self.on_batch(batch)
 
     @staticmethod
     def _stat(path: Path, is_dir: bool) -> tuple[int | None, int | None]:
@@ -250,6 +273,8 @@ class _Scanner:
                     self._walk(path, 1, add_folders=True)
         except _Stop:
             pass
+        if self.batches:  # a scan that never streamed has nothing to complete: its result is the whole
+            self._flush_batch(force=True)
         return self.result
 
 
@@ -261,14 +286,18 @@ def scan(
     allow_exceed_limit: bool = False,
     folder_behavior: str | None = None,
     on_path: Callable[[Path, bool], None] | None = None,
+    on_batch: Callable[[list[MediaItem]], None] | None = None,
 ) -> ScanResult:
     """Scan dropped ``paths`` into items (read-only, deterministic, case-insensitive order).
+
+    ``on_batch(items)`` receives the new items every ~0.4 s or 300 items (streaming); a scan that
+    ends before its first batch is due never calls it.
 
     ``folder_behavior`` ("itself", "contents" or "both") overrides the configured one.
     ``on_path(path, is_dir)`` is called for every entry visited (not filtered, not skipped).
     """
     return _Scanner(settings, mode, existing, cancel, progress, allow_exceed_limit,
-                    folder_behavior, on_path).run(list(paths))
+                    folder_behavior, on_path, on_batch).run(list(paths))
 
 
 def _blake2b(path: Path, cancel: threading.Event | None) -> str | None:

@@ -89,7 +89,9 @@ TOKENS: dict[str, list[tuple[str, str]]] = {
 
 #: built-in presets: templates and the word separator they imply (None: unchanged)
 PRESETS: dict[str, dict[str, Any]] = {
-    "Plex (default)": {"templates": dict(DEFAULTS), "word_separator": "space"},
+    "Default": {"templates": dict(DEFAULTS), "word_separator": "space"},
+    "Plex (Season 01)": {"templates": {**DEFAULTS, "season_folder": "Season {season:00}"},
+                         "word_separator": "space"},
     "Plex with dots": {"templates": dict(DEFAULTS), "word_separator": "dot"},
     "Compact (Show.Saison1/Show.S01E01)": {
         "templates": {**DEFAULTS,
@@ -230,8 +232,9 @@ def plex_warnings(templates: Mapping[str, str]) -> list[str]:
     """Non-blocking notes when a format departs from the Plex naming."""
     out: list[str] = []
     season = templates.get("season_folder", "")
-    if not re.fullmatch(r"Season \{season:0+\}", season.strip(), re.I):
-        out.append("Plex may not recognise this season folder (expected \"Season 01\").")
+    if not re.fullmatch(r"(?:.+\s-\s)?(?:Season|Saison)\s\{season(?::0+)?\}", season.strip(), re.I):
+        out.append("Plex may not recognise this season folder (expected \"Season 01\" or "
+                   "\"Show - Saison 1\").")
     ep = templates.get("episode_file", "")
     if not re.search(r"S\{season:0+\}E\{episode:0+\}", ep):
         out.append("Plex may not recognise this episode file (expected S01E01).")

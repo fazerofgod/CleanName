@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -27,7 +27,7 @@ from PySide6.QtWidgets import QFileIconProvider
 
 from cleanname.core.inplace import CONTENT_TYPES
 from cleanname.core.models import ExtraCategory, FileRole, ItemStatus, MediaItem, MediaType
-from cleanname.core.session import FolderRow, GroupInfo, RowNode, Session, is_group_item
+from cleanname.core.session import FolderRow, GroupInfo, RowNode, Session, file_rows, is_group_item
 from cleanname.ui import style
 
 log = logging.getLogger(__name__)
@@ -69,6 +69,7 @@ STATUS_LABELS = {
     ItemStatus.PENDING: "Pending",
     ItemStatus.DONE: "Done",
     ItemStatus.FAILED: "Failed",
+    ItemStatus.ANALYZING: "Analyzing…",
 }
 _STATUS_ORDER = {s: n for n, s in enumerate(STATUS_LABELS)}
 _PROBLEMS = (ItemStatus.REVIEW, ItemStatus.CONFLICT, ItemStatus.ERROR, ItemStatus.FAILED)
@@ -135,7 +136,6 @@ _STATUS_FILTER_SETS = {
 
 
 IGNORED_LABEL = "Ignored"
-GROUP_NEW_NOTE = "will be created"  # virtual show/season row whose folder does not exist yet
 IGNORED_TOOLTIP = "Ignored by you"
 PENDING_CHECK_LABEL = "Checking…"  # disk conflicts of a group changed since the last plan: not known yet
 
@@ -329,7 +329,7 @@ class _Node:
     def __init__(self, item: MediaItem, parent: _Node | None, row: int,
                  group: GroupInfo | None = None) -> None:
         self.item = item
-        self.group = group  # set on a virtual show/season row (its item is a stand-in)
+        self.group = group  # set on a folder row (its item is a stand-in)
         self.parent = parent
         self.children: list[_Node] = []
         self.row = row
@@ -410,6 +410,7 @@ class FileTreeModel(QAbstractItemModel):
         self._pending = False
         self._coalescer = ResetCoalescer(self)
         self._pending_rows: list[RowNode] | None = None
+        self._moves: dict[Path, Path] | None = None  # renamed folders (cache, cleared on refresh)
         self._items = _NodeItems(lambda: self._by_id)
         self.reset()
 
@@ -440,6 +441,7 @@ class FileTreeModel(QAbstractItemModel):
     def reset(self, rows: list[RowNode] | None = None) -> None:
         """Rebuild the tree from ``session.tree()`` (or from ``rows`` already computed)."""
         started = time.perf_counter()
+        self._moves = None
         if rows is None:
             rows = self.session.tree()
         built = time.perf_counter()
@@ -469,10 +471,159 @@ class FileTreeModel(QAbstractItemModel):
     @staticmethod
     def _compute_signature(rows: list[RowNode]) -> tuple:
         def sig(n: RowNode) -> tuple:
-            group = (n.group.episodes, n.group.will_create) if n.group is not None else None
+            group = n.group.files if n.group is not None else None
             return (n.item.id, group, tuple(sig(c) for c in n.children))
 
         return tuple(sig(n) for n in rows)
+
+    # -- streaming (progressive listing) ---------------------------------------------------------
+    @property
+    def node_count(self) -> int:
+        """Rows of every level (virtual group rows included)."""
+        return len(self._by_id)
+
+    @staticmethod
+    def _shape(rows: Iterable) -> tuple:
+        """Structure of RowNodes or _Nodes (ids and nesting only, group figures ignored)."""
+        return tuple((n.item.id, FileTreeModel._shape(n.children)) for n in rows)
+
+    def _renumber(self, nodes: list[_Node]) -> None:
+        for row, node in enumerate(nodes):
+            node.row = row
+
+    def _drop_ids(self, node: _Node) -> None:
+        self._by_id.pop(node.item.id, None)
+        for child in node.children:
+            self._drop_ids(child)
+
+    @staticmethod
+    def _coalesce(rows: list[RowNode]) -> list[RowNode]:
+        """Folder rows of the same folder (several streamed chunks) become one, children joined."""
+        out: list[RowNode] = []
+        known: dict[str, RowNode] = {}
+        for row in rows:
+            if row.group is None:
+                out.append(row)
+                continue
+            first = known.get(row.item.id)
+            if first is None:
+                known[row.item.id] = row = RowNode(row.item, list(row.children), row.group)
+                out.append(row)
+            else:
+                first.children.extend(row.children)
+        for row in known.values():
+            row.children = FileTreeModel._coalesce(row.children)
+        return out
+
+    def apply_partial(self, rows: list[RowNode]) -> bool:
+        """Show streamed rows without a reset: new rows are inserted, "Analyzing…" rows are replaced.
+
+        Rows come inside their folder rows. A folder row already listed takes the new rows into it.
+        An analysed row replaces its "Analyzing…" row in place (``dataChanged``); one that became a
+        child of a main video (same folder) replaces it by removing that row and inserting the new
+        structure. Never downgrades a row already analysed. True when a folder row was added (the
+        view opens it).
+        """
+        touched: list[_Node] = []
+        self._moves = None
+        added = self._merge_level(None, self._coalesce(rows), touched)
+        for node in {id(n): n for n in touched if n.group is not None}.values():  # file counts
+            node.group.files = self._count_files(node)  # type: ignore[union-attr]
+            index = self.createIndex(node.row, 0, node)
+            self.dataChanged.emit(index, self.createIndex(node.row, len(FILE_COLUMNS) - 1, node))
+        return added
+
+    def _count_files(self, node: _Node) -> int:
+        return sum(1 + self._count_files(c) if c.group is None else self._count_files(c)
+                   for c in node.children)
+
+    def _remove_node(self, node: _Node) -> None:
+        siblings = self._roots if node.parent is None else node.parent.children
+        where = QModelIndex() if node.parent is None else self.createIndex(node.parent.row, 0, node.parent)
+        self.beginRemoveRows(where, node.row, node.row)
+        self._drop_ids(node)
+        del siblings[node.row]
+        self._renumber(siblings)
+        self.endRemoveRows()
+
+    def _merge_level(self, parent: _Node | None, rows: list[RowNode], touched: list[_Node]) -> bool:
+        siblings = self._roots if parent is None else parent.children
+        by_group = {n.item.id: n for n in siblings if n.group is not None}
+        swapped: list[_Node] = []
+        fresh: list[RowNode] = []
+        stale: list[_Node] = []
+        added = False
+        deeper: list[tuple[_Node, list[RowNode]]] = []
+        for row in rows:
+            if row.group is not None:
+                known = by_group.get(row.item.id)
+                if known is None:
+                    fresh.append(row)
+                    added = True
+                else:
+                    touched.append(known)
+                    deeper.append((known, row.children))
+                continue
+            node = self._by_id.get(row.item.id)
+            if node is None:
+                fresh.append(row)
+            elif node.item.status is ItemStatus.ANALYZING and row.item.status is not ItemStatus.ANALYZING:
+                if node.parent is parent and not row.children:
+                    node.item = row.item
+                    swapped.append(node)
+                else:  # it became a parent or a child: the "Analyzing…" row leaves, the structure comes
+                    stale.append(node)
+                    fresh.append(row)
+            # else: already listed (analysed, or still analysing): never twice, never downgraded
+        for row in fresh:  # "Analyzing…" rows whose files come back inside this new structure leave
+            for sub in file_rows([row]):
+                old = self._by_id.get(sub.item.id)
+                if old is not None and old.item.status is ItemStatus.ANALYZING:
+                    stale.append(old)
+        unique = {id(n): n for n in stale}.values()
+        for node in sorted(unique, key=lambda n: (n.parent is not None, -n.row)):
+            self._remove_node(node)
+        if swapped:  # one dataChanged per run of neighbouring rows
+            last = len(FILE_COLUMNS) - 1
+            where = QModelIndex() if parent is None else self.createIndex(parent.row, 0, parent)
+            ordered = sorted(node.row for node in swapped)
+            start = prev = ordered[0]
+            for row_no in (*ordered[1:], None):
+                if row_no is not None and row_no == prev + 1:
+                    prev = row_no
+                    continue
+                self.dataChanged.emit(self.index(start, 0, where), self.index(prev, last, where))
+                if row_no is not None:
+                    start = prev = row_no
+        if fresh:
+            where = QModelIndex() if parent is None else self.createIndex(parent.row, 0, parent)
+            first = len(siblings)
+            self.beginInsertRows(where, first, first + len(fresh) - 1)
+            for offset, row in enumerate(fresh):
+                siblings.append(self._build(row, parent, first + offset))
+            self.endInsertRows()
+            if parent is not None:
+                touched.append(parent)
+        for known, children in deeper:
+            added = self._merge_level(known, children, touched) or added
+        return added
+
+    def apply_final(self, rows: list[RowNode]) -> bool:
+        """End of a streamed task: show the session's own rows. Same structure as what was streamed:
+        the rows are swapped in place (no reset); else one reset. True when the model was reset."""
+        if self._shape(rows) != self._shape(self._roots):
+            self.reset(rows)
+            return True
+        stack = list(zip(self._roots, rows, strict=True))
+        while stack:
+            node, row = stack.pop()
+            node.item = row.item
+            node.group = row.group
+            self._by_id[row.item.id] = node
+            stack.extend(zip(node.children, row.children, strict=True))
+        self._signature = self._compute_signature(rows)
+        self.refresh_all()
+        return False
 
     def set_editable(self, editable: bool) -> None:
         """Enable/disable editing (disabled while a task runs)."""
@@ -500,11 +651,12 @@ class FileTreeModel(QAbstractItemModel):
         return [n.item for n in self._roots if n.group is None]
 
     def problem_roots(self) -> list[MediaItem]:
-        """Parent rows that must be shown expanded (a child or itself needs review or has a conflict)."""
+        """Parent rows (any level) that must be shown expanded: a child or itself needs review."""
         def problem(node: _Node) -> bool:
             return node.item.status in _PROBLEMS or any(problem(c) for c in node.children)
 
-        return [n.item for n in self._roots if n.children and problem(n)]
+        return [n.item for n in self._by_id.values()
+                if n.group is None and n.children and problem(n)]
 
     def counts(self, source: tuple[str | None, str | None] = (None, None)) -> dict[str, int]:
         """Rows per status; ``source`` (kind, path) restricts them to one source (see origin_matches)."""
@@ -538,6 +690,7 @@ class FileTreeModel(QAbstractItemModel):
         self.refresh_ids([i.id for i in items])
 
     def refresh_ids(self, ids: list[str]) -> None:
+        self._moves = None
         last = len(FILE_COLUMNS) - 1
         for item_id in ids:
             node = self._by_id.get(item_id)
@@ -548,6 +701,7 @@ class FileTreeModel(QAbstractItemModel):
 
     def _emit_levels(self, last_column: int, roles: list | None = None) -> None:
         """One dataChanged per sibling group, at every level (cheap, whatever the number of rows)."""
+        self._moves = None
         extra = [roles] if roles else []
         if self._roots:
             self.dataChanged.emit(self.index(0, 0), self.index(len(self._roots) - 1, last_column), *extra)
@@ -574,6 +728,8 @@ class FileTreeModel(QAbstractItemModel):
             if node.group is not None:  # a group row only carries its episodes' checks
                 stack.extend(node.children)
                 continue
+            if node.item.status is ItemStatus.ANALYZING:  # not analysed yet: nothing to check
+                continue
             owner = self.session.check_owner(node.item, self._items)
             if owner.id not in found and self.session.is_checkable(owner, self._items):
                 found[owner.id] = owner
@@ -597,6 +753,8 @@ class FileTreeModel(QAbstractItemModel):
         grouped = [i for i in items if is_group_item(i)]
         plain = [i for i in items if not is_group_item(i)]
         chosen = self.subtree_items(items) if include_children else [*plain, *self.subtree_items(grouped)]
+        if include_children:  # the files linked to a video follow it, even from another folder
+            chosen = self.session.linked_to(chosen)
         self.session.set_checked([i for i in chosen if not is_group_item(i)], value)
         self.refresh_checks()
         self.checks_changed.emit()
@@ -649,7 +807,7 @@ class FileTreeModel(QAbstractItemModel):
         return True
 
     def remove_items(self, items: list[MediaItem]) -> None:
-        self.session.remove([i.id for i in self.subtree_items(items)])
+        self.session.remove([i.id for i in self.session.linked_to(self.subtree_items(items))])
         if not self.session.items:
             self.session.clear()
         self.session.refresh_plan()
@@ -691,7 +849,7 @@ class FileTreeModel(QAbstractItemModel):
             return Qt.ItemFlag.NoItemFlags
         flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
         key = FILE_COLUMNS[index.column()]
-        if index.internalPointer().group is not None:  # virtual show/season row: only its check box
+        if index.internalPointer().group is not None:  # folder row: only its check box
             if self._editable and key == COL_ORIGINAL and self._owners([index.internalPointer()]):
                 flags |= Qt.ItemFlag.ItemIsUserCheckable
             return flags
@@ -731,7 +889,7 @@ class FileTreeModel(QAbstractItemModel):
     # -- data --------------------------------------------------------------------------------
     @staticmethod
     def _dimmed(item: MediaItem) -> bool:
-        return item.ignored or item.status in (ItemStatus.UNCHANGED, ItemStatus.EXCLUDED)
+        return item.ignored or item.status in (ItemStatus.UNCHANGED, ItemStatus.EXCLUDED, ItemStatus.ANALYZING)
 
     def data(self, index: QModelIndex | QPersistentModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
@@ -758,6 +916,8 @@ class FileTreeModel(QAbstractItemModel):
         if role == Qt.ItemDataRole.DisplayRole:
             if key == COL_STATUS and item.id in self.session.pending_check:
                 return PENDING_CHECK_LABEL
+            if key == COL_TRANSFORMED:
+                return self.transformed_text(item)
             return self._display(item, key)
         if role == Qt.ItemDataRole.EditRole:
             return item.final_name if key == COL_TRANSFORMED else None
@@ -795,28 +955,27 @@ class FileTreeModel(QAbstractItemModel):
         return None
 
     def _group_data(self, node: _Node, key: str, role: int):
-        """Cells of a virtual show/season row: folder name, episode badge, « will be created » note."""
+        """Cells of a folder row: folder name (and the name it takes when renamed), file badge."""
         group = node.group
         assert group is not None
         name = node.item.source.name
+        target = node.item.target_path
+        renamed = target.name if target is not None and target != node.item.source else name
         if role == SortRole:
             return name.casefold() if key in (COL_ORIGINAL, COL_TRANSFORMED) else ""
         if role == Qt.ItemDataRole.DisplayRole:
             if key == COL_ORIGINAL:
                 return name
             if key == COL_TRANSFORMED:
-                return f"{name}  ·  {GROUP_NEW_NOTE}" if group.will_create else name
+                return renamed
             return None
         if role == Qt.ItemDataRole.CheckStateRole:
             return self._check_state_of_nodes([node]) if key == COL_ORIGINAL else None
         if role == LinkedCountRole:
-            return group.episodes if key == COL_ORIGINAL else 0
+            return group.files if key == COL_ORIGINAL else 0
         if role == Qt.ItemDataRole.ToolTipRole:
-            lines = [f"{'Show' if group.kind == 'show' else 'Season'} folder: {node.item.source}",
-                     f"{group.episodes} episode{'s' if group.episodes != 1 else ''}"]
-            if group.will_create:
-                lines.append(GROUP_NEW_NOTE.capitalize())
-            return "\n".join(lines)
+            return "\n".join([f"Folder: {node.item.source}",
+                              f"{group.files} file{'s' if group.files != 1 else ''}"])
         if role == Qt.ItemDataRole.BackgroundRole:
             return style.parent_tint(style.current_theme())
         if role == Qt.ItemDataRole.FontRole and key in (COL_ORIGINAL, COL_TRANSFORMED):
@@ -828,6 +987,35 @@ class FileTreeModel(QAbstractItemModel):
         if role == ItemRole:
             return node.item
         return None
+
+    # -- transformed name: where the file goes, relative to the folder row it sits in ---------------
+    def _dir_moves(self) -> dict[Path, Path]:
+        if self._moves is None:
+            self._moves = {i.source: i.target_path for i in self.session.items  # type: ignore[misc]
+                           if i.is_dir and i.target_path is not None and i.target_path != i.source}
+        return self._moves
+
+    def _carried(self, path: Path) -> Path:
+        """``path`` after the folders renamed or moved above it."""
+        moves = self._dir_moves()
+        out = path
+        if moves:
+            for ancestor in path.parents:
+                new = moves.get(ancestor)
+                if new is not None:
+                    out = new / path.relative_to(ancestor)
+        return out
+
+    def transformed_text(self, item: MediaItem) -> str:
+        """Final name, with the sub-folders it goes into (``Show - Saison 1/Show - S01E06.mkv``)."""
+        target = item.target_path
+        if target is None:
+            return item.final_name
+        base = self._carried(item.source.parent)
+        try:
+            return self._carried(target).relative_to(base).as_posix()
+        except ValueError:
+            return item.final_name
 
     @staticmethod
     def _display(item: MediaItem, key: str) -> str | None:
@@ -969,7 +1157,8 @@ class ItemFilterProxy(QSortFilterProxyModel):
         if self._path is not None and not path_is_under(item.source, self._path):
             return False
         if self._type == "linked":
-            if not (model.rowCount(index) or source_parent.isValid()):
+            in_folder = isinstance(model, FileTreeModel) and model.group_id(source_parent) is not None
+            if not (model.rowCount(index) or (source_parent.isValid() and not in_folder)):
                 return False
         elif self._type != "all" and type_filter_key(item) != self._type:
             return False

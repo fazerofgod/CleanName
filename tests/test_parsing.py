@@ -131,3 +131,25 @@ def test_composite_never_returns_none() -> None:
 
 def test_get_parser_is_singleton() -> None:
     assert get_parser() is get_parser()
+
+
+@pytest.mark.parametrize("name, season, episodes", [
+    ("HE, OUA-OUA S01-06", 1, [6]),
+    ("Show.S01-06.720p", 1, [6]),
+    ("Show S2-10 Title", 2, [10]),
+    ("Show.S01E01-E03", 1, [1, 2, 3]),
+    ("Show.S01E01-03", 1, [1, 2, 3]),
+])
+def test_season_dash_episode(name, season, episodes):
+    from cleanname.core.parsing import GuessitParser
+    info = GuessitParser().parse(name)
+    assert info is not None and (info.season, info.episodes) == (season, episodes)
+    assert info.title in ("HE, OUA-OUA", "Show")
+
+
+def test_season_range_is_not_an_episode():
+    from cleanname.core.parsing.base import normalize_season_dash_episode as norm
+    assert norm("Show.S01-S03.1080p") == "Show.S01-S03.1080p"
+    assert norm("Show S01-06-07") == "Show S01-06-07"
+    assert norm("Show.S01-06.720p") == "Show.S01E06.720p"
+    assert norm("Show.S01-1080p") == "Show.S01-1080p"

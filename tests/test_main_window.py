@@ -156,7 +156,7 @@ def test_files_folders_toggle_and_rows(window: MainWindow, qtbot, dl: Path) -> N
     assert window.views.currentWidget() is window.folder_view and window.segmented.current() == 1
     model = window.folder_model
     texts = {model.data(model.index(r, 0)): model.data(model.index(r, 1)) for r in range(model.rowCount())}
-    assert texts[BB] == "Breaking Bad/Season 02"
+    assert texts[BB] == "Breaking Bad/Breaking Bad - Saison 2"
     assert texts[MATRIX].startswith("The Matrix (1999)")
     virtual = [r for r in range(model.rowCount()) if model.row_at(r).virtual]
     assert virtual and all(model.data(model.index(r, 0)) == "—" for r in virtual)
@@ -340,8 +340,8 @@ def test_apply_end_to_end_then_undo(window: MainWindow, qtbot, tmp_path: Path, d
     assert (dl / "The Matrix (1999)" / "The Matrix (1999).mkv").is_file()
     assert (dl / "The Matrix (1999)" / "The Matrix (1999).en.srt").is_file()
     assert (dl / "The Matrix (1999)" / "Visual Effects-featurette.mkv").is_file()
-    assert (dl / "Breaking Bad" / "Season 02" / "Breaking Bad - S02E03.mkv").is_file()
-    assert (dl / "Breaking Bad" / "Season 02" / "Breaking Bad - S02E03.fr.srt").is_file()
+    assert (dl / "Breaking Bad" / "Breaking Bad - Saison 2" / "Breaking Bad - S02E03.mkv").is_file()
+    assert (dl / "Breaking Bad" / "Breaking Bad - Saison 2" / "Breaking Bad - S02E03.fr.srt").is_file()
     assert sorted(file_contents(dl).values()) == sorted(before_files.values())  # contents intact
     message = window.statusBar().currentMessage()
     assert message.startswith("Renamed ") and message.endswith(" items · Undo ⌘Z")

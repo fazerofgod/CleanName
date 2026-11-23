@@ -93,11 +93,11 @@ def test_child_under_shortcut_keeps_its_parent(win: MainWindow, two) -> None:
     a, _b = two
     rel = a / "The.Matrix.1999.1080p.BluRay.x264-GROUP"
     mkv, srt = rel / f"{rel.name}.mkv", rel / "Subs" / "English.srt"
-    assert {mkv.name, srt.name} <= _files(win)  # the subtitle is a child row of the video
+    assert {mkv.name, srt.name} <= _files(win)  # the subtitle is a row of its own Subs folder
     win.proxy.set_path_filter(a / "nothing")
     assert _files(win) == set()
-    win.proxy.set_path_filter(srt)  # only the child matches: its parent stays visible
-    assert _files(win) == {mkv.name, srt.name}
+    win.proxy.set_path_filter(srt)  # the subtitle is a row of its Subs folder, not of the video's
+    assert _files(win) == {srt.name}
 
 
 def test_selection_kept_after_refresh_and_persisted(win: MainWindow, two, qtbot, tmp_path: Path) -> None:

@@ -71,6 +71,7 @@ def _build(root: Path, rels: list[str]) -> None:
 def _plan(root: Path):
     """Analyse the library folder (``Movies`` or ``TV Shows``) like a shortcut: deep enough scan."""
     settings = Settings()
+    settings.naming.season_folder = "Season {season:00}"  # the form printed in the Plex docs
     settings.scan.max_depth = 8
     session = Session(settings)
     session.add_paths([root])
@@ -96,3 +97,16 @@ def test_deliberate_normalisations_are_documented(tmp_path: Path, name: str) -> 
     _session, plan = _plan(tmp_path / before.split("/")[0])
     assert [(o.source.relative_to(root).as_posix(), o.target.relative_to(root).as_posix())
             for o in plan.operations] == [(before, after)]
+
+
+def test_default_season_folder_replaces_the_documented_form(tmp_path: Path) -> None:
+    """With the default format, ``Season 02`` becomes ``Show - Saison 2`` (and is then stable)."""
+    rel = "TV Shows/Grey's Anatomy (2005)/Season 02/Grey's Anatomy (2005) - S02E01-E03.avi"
+    _build(tmp_path, [rel])
+    session = Session(Settings())
+    session.settings.scan.max_depth = 8
+    session.add_paths([tmp_path / "TV Shows"])
+    assert session.analyze()
+    plan = session.refresh_plan()
+    assert [o.target.relative_to(tmp_path).as_posix() for o in plan.operations] == [
+        "TV Shows/Grey's Anatomy (2005)/Grey's Anatomy - Saison 2"]

@@ -104,9 +104,9 @@ def test_episode_with_library_year() -> None:
     lib = LibraryIndex.from_folder_names([], ["Breaking Bad (2008)"])
     t = tv(ep(season=2, episodes=[3]), lib)
     assert t.path == Path(
-        "/lib/TV Shows/Breaking Bad (2008)/Season 02/Breaking Bad (2008) - S02E03.mkv")
+        "/lib/TV Shows/Breaking Bad (2008)/Breaking Bad - Saison 2/Breaking Bad (2008) - S02E03.mkv")
     assert t.folder_paths == [Path("/lib/TV Shows/Breaking Bad (2008)"),
-                              Path("/lib/TV Shows/Breaking Bad (2008)/Season 02")]
+                              Path("/lib/TV Shows/Breaking Bad (2008)/Breaking Bad - Saison 2")]
 
 
 def test_episode_title_multi_special() -> None:
@@ -115,7 +115,7 @@ def test_episode_title_multi_special() -> None:
     assert tv(ep(year=2008, season=1, episodes=[1, 2])).filename == (
         "Breaking Bad (2008) - S01E01-E02.mkv")
     t = tv(ep(year=2008, season=0, episodes=[5]))
-    assert t.folders[1] == "Season 00" and t.filename.endswith("S00E05.mkv")
+    assert t.folders[1] == "Breaking Bad - Saison 0" and t.filename.endswith("S00E05.mkv")
 
 
 def test_episode_date_based() -> None:
@@ -124,7 +124,7 @@ def test_episode_date_based() -> None:
     assert t.filename == "Breaking Bad - 2011-11-15.mkv"
     assert "season unknown, placed at show root" in t.warnings[0]
     t = tv(ep(air_date=date(2011, 11, 15), season=8))
-    assert t.folders[1] == "Season 08" and not t.needs_review
+    assert t.folders[1] == "Breaking Bad - Saison 8" and not t.needs_review
 
 
 def test_episode_errors() -> None:
@@ -166,16 +166,16 @@ def test_extra_default_name() -> None:
 
 
 def test_extra_season_trailer() -> None:
-    # documented Plex form: Season NN/Trailers/ (no more "Trailers/Season 02 - Trailer")
+    # documented Plex form: <season folder>/Trailers/ (no more "Trailers/Season 02 - Trailer")
     ctx = ep(year=2008, season=2)
     t = ex("Trailer", extra(ExtraCategory.TRAILER, ExtraScope.SEASON), ctx)
-    assert t.path == Path("/lib/TV Shows/Breaking Bad (2008)/Season 02/Trailers/Trailer.mkv")
+    assert t.path == Path("/lib/TV Shows/Breaking Bad (2008)/Breaking Bad - Saison 2/Trailers/Trailer.mkv")
 
 
 def test_extra_season_bts_and_show() -> None:
     ctx = ep(year=2008, season=1)
     t = ex("Making Of", extra(ExtraCategory.BEHINDTHESCENES, ExtraScope.SEASON), ctx)
-    assert t.folders == ["Breaking Bad (2008)", "Season 01", "Behind The Scenes"]
+    assert t.folders == ["Breaking Bad (2008)", "Breaking Bad - Saison 1", "Behind The Scenes"]
     t = ex("Cast", extra(ExtraCategory.INTERVIEW, ExtraScope.SHOW), ctx)
     assert t.folders == ["Breaking Bad (2008)", "Interviews"]
 
@@ -184,7 +184,7 @@ def test_extra_episode_inline() -> None:
     ctx = ep(title="Game of Thrones", year=2011, season=1, episodes=[1])
     t = ex("x", extra(ExtraCategory.DELETED, ExtraScope.EPISODE), ctx,
            episode_stem="Game of Thrones (2011) - S01E01 - Winter is Coming", index=2)
-    assert t.path == Path("/lib/TV Shows/Game of Thrones (2011)/Season 01/"
+    assert t.path == Path("/lib/TV Shows/Game of Thrones (2011)/Game of Thrones - Saison 1/"
                           "Game of Thrones (2011) - S01E01 - Winter is Coming-deleted2.mkv")
     t = ex("x", extra(ExtraCategory.DELETED, ExtraScope.EPISODE), ctx)
     assert t.filename == "Game of Thrones (2011) - S01E01-deleted.mkv"

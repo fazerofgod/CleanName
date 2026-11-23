@@ -10,7 +10,7 @@ import pytest
 from cleanname.core.config import Settings, load_settings
 from cleanname.core.history import HistoryStore
 from cleanname.core.models import ConflictKind, ItemStatus, MediaItem, Mode, OpState, OpType
-from cleanname.core.session import Session
+from cleanname.core.session import Session, file_rows, walk_rows
 
 MATRIX = "The.Matrix.1999.1080p.BluRay.x264-GROUP"
 BB = "Breaking.Bad.S02.1080p.BluRay.x264-GROUP"
@@ -90,11 +90,11 @@ def test_apply_and_undo_full_scenario(tmp_path: Path) -> None:
         "The Matrix (1999)/Visual Effects-featurette.mkv": 1200,
         "The Matrix (1999)/Bloopers-other.mkv": 333,
         "The Matrix (1999)/Sample/the.matrix.1999.sample.mkv": 77,
-        "Breaking Bad (2008)/Season 01/Breaking Bad (2008) - S01E01.mkv": 903,
-        "Breaking Bad (2008)/Season 02/Breaking Bad (2008) - S02E03.mkv": 901,
-        "Breaking Bad (2008)/Season 02/Breaking Bad (2008) - S02E03.fr.srt": 52,
-        "Breaking Bad (2008)/Season 02/Breaking Bad (2008) - S02E04.mkv": 902,
-        "House of the Dragon/Season 01/House of the Dragon - S01E01.mkv": 904,
+        "Breaking Bad (2008)/Breaking Bad - Saison 1/Breaking Bad (2008) - S01E01.mkv": 903,
+        "Breaking Bad (2008)/Breaking Bad - Saison 2/Breaking Bad (2008) - S02E03.mkv": 901,
+        "Breaking Bad (2008)/Breaking Bad - Saison 2/Breaking Bad (2008) - S02E03.fr.srt": 52,
+        "Breaking Bad (2008)/Breaking Bad - Saison 2/Breaking Bad (2008) - S02E04.mkv": 902,
+        "House of the Dragon/House of the Dragon - Saison 1/House of the Dragon - S01E01.mkv": 904,
         "Dune Part Two (2024)/Dune Part Two (2024).mkv": 4000,
         "notes.txt": 12,
     }
@@ -135,9 +135,9 @@ def test_plan_is_read_only_and_confined(tmp_path: Path) -> None:
     assert dir_ops[MATRIX].op_type is OpType.RENAME
     assert dir_ops[MATRIX].target == dl / "The Matrix (1999)"
     assert dir_ops[BB].op_type is OpType.MOVE
-    assert dir_ops[BB].target == dl / "Breaking Bad (2008)" / "Season 02"
+    assert dir_ops[BB].target == dl / "Breaking Bad (2008)" / "Breaking Bad - Saison 2"
     assert dl / "Dune Part Two (2024)" in plan.dirs_to_create
-    assert dl / "House of the Dragon" / "Season 01" in plan.dirs_to_create
+    assert dl / "House of the Dragon" / "House of the Dragon - Saison 1" in plan.dirs_to_create
     assert {p.name for p in plan.cleanup_dirs} == {"Subs", "Featurettes"}
     assert all(p.parent.name == "The Matrix (1999)" for p in plan.cleanup_dirs)
 
@@ -160,7 +160,7 @@ def test_verify_compliant_then_new_folder(tmp_path: Path) -> None:
         "dl/The Matrix (1999)/The Matrix (1999).mkv": 500,
         "dl/The Matrix (1999)/Visual Effects-featurette.mkv": 90,
         "dl/The Matrix (1999)/Sample/sample.mkv": 9,
-        "dl/Breaking Bad (2008)/Season 01/Breaking Bad (2008) - S01E01.mkv": 80,
+        "dl/Breaking Bad (2008)/Breaking Bad - Saison 1/Breaking Bad (2008) - S01E01.mkv": 80,
         "dl/notes.txt": 3,
     })
     session = make_session(tmp_path, dl)
@@ -245,24 +245,27 @@ def test_merge_conflict_is_skipped_others_pass(tmp_path: Path) -> None:
 def test_tree_and_folder_rows(tmp_path: Path) -> None:
     dl = build(tmp_path / "root")
     session = verified(tmp_path, dl)
-    roots = {n.item.source.name: n for n in session.tree()}
-    matrix = roots[f"{MATRIX}.mkv"]
-    kids = {c.item.source.name: c for c in matrix.children}
-    assert set(kids) == {f"{MATRIX}.nfo", "English.srt", "Visual.Effects.mkv", "Bloopers.mkv",
-                         "the.matrix.1999.sample.mkv"}
-    assert "the.matrix.1999.sample.mkv" not in roots  # a sample is a child of its movie
-    assert "notes.txt" not in roots  # not part of the list (no group)
-    # episodes are listed under virtual show / season rows (by their target folder)
-    show = next(n for n in session.tree() if n.group is not None and n.item.source.name == "Breaking Bad (2008)")
-    season = next(c for c in show.children if c.item.source.name == "Season 02")
-    assert season.group is not None
+    # rows follow the current folders: a folder row per directory, files inside it
+    folders = {n.item.source.name: n for n in walk_rows(session.tree()) if n.group is not None}
+    matrix = folders[MATRIX]
+    names = {c.item.source.name: c for c in matrix.children if c.group is None}
+    assert f"{MATRIX}.mkv" in names
+    kids = {c.item.source.name for c in names[f"{MATRIX}.mkv"].children}
+    assert kids == {f"{MATRIX}.nfo", "Bloopers.mkv"}  # linked files of the SAME folder nest under it
+    sub_folders = {c.item.source.name for c in matrix.children if c.group is not None}
+    assert {"Subs", "Featurettes", "Sample"} <= sub_folders  # sub-items stay in their sub-folder
+    assert [c.item.source.name for c in folders["Subs"].children] == ["English.srt"]
+    assert [c.item.source.name for c in folders["Featurettes"].children] == ["Visual.Effects.mkv"]
+    assert [c.item.source.name for c in folders["Sample"].children] == ["the.matrix.1999.sample.mkv"]
+    assert "notes.txt" not in {r.item.source.name for r in file_rows(session.tree())}  # no group
+    season = folders[BB]
     bb = [n for n in season.children if n.item.source.name.startswith("Breaking.Bad.S02E03")]
     assert [c.item.source.suffix for c in bb[0].children] == [".srt"]
     session.refresh_plan()  # folder_rows never builds the plan on the caller's thread
     rows = session.folder_rows()
     real = {r.path.name: r for r in rows if not r.virtual}
     assert real[MATRIX].target == dl / "The Matrix (1999)"
-    assert real[BB].target == dl / "Breaking Bad (2008)" / "Season 02"
+    assert real[BB].target == dl / "Breaking Bad (2008)" / "Breaking Bad - Saison 2"
     virtual = {r.path for r in rows if r.virtual}
     assert dl / "Dune Part Two (2024)" in virtual
 
@@ -346,9 +349,9 @@ def test_show_root_with_season_folders_and_root_episodes(tmp_path: Path) -> None
     session.apply(history)
     names = {p.relative_to(dl).as_posix() for p in dl.rglob("*") if p.is_file()}
     assert names == {
-        "Some Show (2019)/Season 01/Some Show (2019) - S01E01.mkv",
-        "Some Show (2019)/Season 01/Some Show (2019) - S01E02.mkv",
-        "Some Show (2019)/Season 02/Some Show (2019) - S02E01.mkv",
+        "Some Show (2019)/Some Show - Saison 1/Some Show (2019) - S01E01.mkv",
+        "Some Show (2019)/Some Show - Saison 1/Some Show (2019) - S01E02.mkv",
+        "Some Show (2019)/Some Show - Saison 2/Some Show (2019) - S02E01.mkv",
         "Some Show (2019)/Featurettes/Making Of.mkv",
     }
     assert session.undo_last(history) is not None

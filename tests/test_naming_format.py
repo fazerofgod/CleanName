@@ -90,7 +90,7 @@ def test_preview_sanitises_and_separates() -> None:
     assert out["movie_file"] == "The Matrix - Reloaded (2003) {edition-Director's Cut}"
     dots = nf.preview(nf.DEFAULTS, None, CleanSettings(word_separator="dot"))
     assert dots["episode_file"] == "Marsupilami.(1993).S01E01.Pilot"
-    assert dots["season_folder"] == "Season 01"  # not dotted, as before
+    assert dots["season_folder"] == "Marsupilami.Saison.1"  # the format names the show: dotted
     assert nf.preview({"movie_file": "{bad}"}, None)["movie_file"] == ""
 
 
@@ -114,7 +114,9 @@ def test_presets_valid() -> None:
     for preset in nf.PRESETS.values():
         for kind in nf.KINDS:
             assert nf.validate(preset["templates"][kind], kind) == []
-    assert nf.plex_warnings(nf.PRESETS["Plex (default)"]["templates"]) == []
+    assert nf.plex_warnings(nf.PRESETS["Default"]["templates"]) == []
+    assert nf.plex_warnings(nf.PRESETS["Plex (Season 01)"]["templates"]) == []
+    assert nf.PRESETS["Plex (Season 01)"]["templates"]["season_folder"] == "Season {season:00}"
     warn = nf.plex_warnings(nf.PRESETS["Compact (Show.Saison1/Show.S01E01)"]["templates"])
     assert any("season folder" in w for w in warn)
 
@@ -182,8 +184,31 @@ def test_settings_migration(tmp_path: Path) -> None:
     p = tmp_path / "s.json"
     p.write_text(json.dumps({"version": 2, "default_mode": "plex"}))
     s = load_settings(p)
-    assert s.version == 3 and s.naming == NamingSettings()
-    assert json.loads(p.read_text())["naming"]["season_folder"] == "Season {season:00}"
+    assert s.version == 4 and s.naming == NamingSettings()
+    assert json.loads(p.read_text())["naming"]["season_folder"] == "{Series Title} - Saison {season}"
     p.write_text(json.dumps({"version": 2, "naming": {"season_folder": "  ", "movie_file": "{Movie Title}"}}))
     s = load_settings(p)
-    assert s.naming.season_folder == "Season {season:00}" and s.naming.movie_file == "{Movie Title}"
+    assert s.naming.season_folder == "{Series Title} - Saison {season}" and s.naming.movie_file == "{Movie Title}"
+
+
+def test_migration_v3_new_default_season_folder_unless_customised(tmp_path: Path) -> None:
+    p = tmp_path / "s.json"
+    p.write_text(json.dumps({"version": 3, "naming": {"season_folder": "Season {season:00}"}}))
+    s = load_settings(p)
+    assert s.version == 4 and s.naming.season_folder == "{Series Title} - Saison {season}"
+    p.write_text(json.dumps({"version": 3, "naming": {"season_folder": "S{season:00}"}}))
+    s = load_settings(p)
+    assert s.version == 4 and s.naming.season_folder == "S{season:00}"
+    assert json.loads(p.read_text())["version"] == 4
+
+
+@pytest.mark.parametrize("name, number", [
+    ("HE, OUA-OUA - Saison 1", 1), ("Marsupilami - Saison 12", 12), ("Show - Season 03", 3),
+    ("Season 01", 1), ("Staffel 1", 1), ("Specials", 0)])
+def test_season_dir_recognises_show_dash_saison(name: str, number: int) -> None:
+    assert season_dir_number(name) == number
+
+
+def test_season_dir_rejects_non_season_names() -> None:
+    assert season_dir_number("Marsupilami (1993)") is None
+    assert season_dir_number("Show - Saisonal 1") is None

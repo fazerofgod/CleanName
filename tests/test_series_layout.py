@@ -51,8 +51,9 @@ def _check_final(dl: Path, shows: set[str], videos: int, subs: int = 0) -> None:
     for f in files:
         parts = f.split("/")
         assert len(parts) == 3, f  # Show/Season NN/file
-        assert parts[1] in ("Season 01", "Season 02"), f
-        assert parts[2].startswith(parts[0].split(" (")[0]) and f"S{parts[1][-2:]}E" in parts[2], f
+        show = parts[0].split(" (")[0]
+        assert parts[1] in (f"{show} - Saison 1", f"{show} - Saison 2"), f
+        assert parts[2].startswith(show) and f"S0{parts[1][-1]}E" in parts[2], f
     dirs = {p.relative_to(dl).as_posix() for p in dl.rglob("*") if p.is_dir()}
     assert all(d.count("/") <= 1 for d in dirs), dirs
     # no leftover release folder
@@ -76,14 +77,26 @@ def _dry_run_targets(session: Session, dl: Path) -> set[str]:
 
 
 def _check_tree_rows(session: Session, videos: int) -> None:
+    """Rows follow the current folders: one row per file, each inside its real directory's row."""
     session.refresh_plan()
-    rows = [n for n in _walk(session.tree()) if n.group is None and n.item.role.value == "video"]
+    tree = session.tree()
+    rows = [n for n in _walk(tree) if n.group is None and n.item.role.value == "video"]
     ids = [n.item.id for n in rows]
     assert len(ids) == len(set(ids)) == videos
-    assert not any(is_group_item(n.item) and n.group is None for n in rows)
-    groups = [n for n in _walk(session.tree()) if n.group is not None]
-    assert len([g for g in groups if g.group.kind == "show"]) == 1
-    assert len([g for g in groups if g.group.kind == "season"]) == 2
+    assert not any(is_group_item(i) for i in session.items)
+
+    def check(node, folder) -> None:
+        for child in node.children:
+            if child.group is not None:
+                assert child.item.source.parent == node.item.source
+                check(child, child.item.source)
+            else:
+                assert child.item.source.parent == folder
+                check(child, folder)
+
+    for top in tree:
+        if top.group is not None:
+            check(top, top.item.source)
 
 
 def _run(tmp_path: Path, files: list[str], videos: int, subs: int = 0, empty_dirs=()) -> None:
@@ -92,7 +105,9 @@ def _run(tmp_path: Path, files: list[str], videos: int, subs: int = 0, empty_dir
     shows = {t.split("/")[0] for t in targets}
     assert len(shows) == 1, targets
     show = next(iter(shows))
-    assert all(t.count("/") == 2 and t.split("/")[1] in ("Season 01", "Season 02") for t in targets), targets
+    assert all(t.count("/") == 2 and t.split("/")[1] in (f"{show.split(' (')[0]} - Saison 1",
+                                                       f"{show.split(' (')[0]} - Saison 2")
+               for t in targets), targets
     _check_tree_rows(session, videos)
     report = session.apply(HistoryStore(tmp_path / "history"))
     assert report is not None
@@ -124,7 +139,7 @@ def test_season_pack_folder_single(tmp_path: Path, qapp) -> None:
 
 
 def test_mixed_with_existing_show_folder(tmp_path: Path, qapp) -> None:
-    files = ["Marsupilami (1993)/Season 01/Marsupilami (1993) - S01E01.mkv",
+    files = ["Marsupilami (1993)/Marsupilami - Saison 1/Marsupilami (1993) - S01E01.mkv",
              "Marsupilami.S01E02.mkv"]
     stem = "Marsupilami.S02E01.1080p.WEB-GRP"
     files += [f"{stem}/{stem}.mkv", f"{stem}/{stem}.fr.srt"]

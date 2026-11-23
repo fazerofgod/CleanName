@@ -56,20 +56,19 @@ def test_nothing_exists_logs_and_reports(calls, caplog) -> None:
     assert "does not exist" in caplog.text
 
 
-def test_group_row_reveals_an_episode_below_it(tmp_path: Path, qapp, calls) -> None:
+def test_folder_row_reveals_its_real_folder(tmp_path: Path, qapp, calls) -> None:
     dl = tmp_path / "dl"
-    dl.mkdir()
+    (dl / "Alpha.Show.S01").mkdir(parents=True)
     for n in ("Alpha.Show.S01E01.mkv", "Alpha.Show.S01E02.mkv"):
-        (dl / n).write_bytes(b"x")
+        (dl / "Alpha.Show.S01" / n).write_bytes(b"x")
     session = Session(Settings(), Mode.PLEX, settings_file=tmp_path / "settings.json")
     session.set_bookmarks([dl])
     session.verify()
     session.refresh_plan()
-    nodes = session.tree()
-    group = next(n for n in nodes if n.group is not None)  # "Alpha Show" does not exist yet
-    assert not group.item.source.exists()
+    group = next(n for n in session.tree() if n.group is not None)
+    assert group.item.source == dl / "Alpha.Show.S01" and group.item.source.exists()  # a real folder
     from cleanname.ui.main_window import _descendants
     kids = [n.item.source for n in _descendants(group)]
     assert kids
     assert reveal_in_finder(group.item.source, fallbacks=kids)
-    assert calls[-1][1][1] == str(kids[0])
+    assert calls[-1][1][1] == str(group.item.source)

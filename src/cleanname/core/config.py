@@ -184,12 +184,12 @@ class NamingSettings:
     movie_folder: str = "{Movie Title} ({Release Year})" + _IDS
     movie_file: str = "{Movie Title} ({Release Year}){ {Edition Tags}}"
     series_folder: str = "{Series Title} ({Series Year})" + _IDS
-    season_folder: str = "Season {season:00}"
+    season_folder: str = "{Series Title} - Saison {season}"
     episode_file: str = (
         "{Series Title} ({Series Year}) - S{season:00}E{episode:00}{ - Episode Title}")
 
 
-SETTINGS_VERSION = 3  # 2: verify_shortcuts_on_startup on by default; 3: ``naming`` section
+SETTINGS_VERSION = 4  # 2: verify_shortcuts_on_startup on by default; 3: ``naming`` section; 4: new default season folder
 
 
 @dataclass(slots=True)
@@ -282,6 +282,7 @@ def load_settings(path: Path | None = None) -> Settings:
         if not isinstance(stored, int) or isinstance(stored, bool) or stored < 2:
             _migrate_v1(settings)
         _migrate_v2(settings)
+        _migrate_v3(settings)
         try:
             save_settings(settings, path)  # so the migration is applied only once
         except OSError as exc:
@@ -301,6 +302,16 @@ def _migrate_v2(settings: Settings) -> None:
     for f in dataclasses.fields(default):
         if not str(getattr(settings.naming, f.name)).strip():
             setattr(settings.naming, f.name, getattr(default, f.name))
+    settings.version = 3
+
+
+OLD_SEASON_FOLDER = "Season {season:00}"
+
+
+def _migrate_v3(settings: Settings) -> None:
+    """v3 -> v4: the old default season folder becomes ``{Series Title} - Saison {season}``."""
+    if settings.naming.season_folder.strip() == OLD_SEASON_FOLDER:
+        settings.naming.season_folder = NamingSettings().season_folder
     settings.version = SETTINGS_VERSION
 
 

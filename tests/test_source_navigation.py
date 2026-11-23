@@ -76,7 +76,9 @@ def _names(win: MainWindow) -> set[str]:
     def walk(parent) -> None:
         for row in range(win.proxy.rowCount(parent)):
             index = win.proxy.index(row, 0, parent)
-            names.add(win.model.node_item(win.proxy.mapToSource(index)).source.name)
+            item = win.model.node_item(win.proxy.mapToSource(index))
+            if item is not None:  # folder rows are not files
+                names.add(item.source.name)
             walk(index)
 
     walk(win.proxy.index(-1, -1))

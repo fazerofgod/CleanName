@@ -1165,6 +1165,56 @@
    ],
    "media_type": "episode",
    "source": "hard"
+  },
+  {
+   "name": "HE, OUA-OUA S01-06",
+   "is_dir": false,
+   "title": "HE, OUA-OUA",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    6
+   ],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "Show.Name.S01-06.720p.WEB-GRP",
+   "is_dir": false,
+   "title": "Show Name",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    6
+   ],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "Show Name S2-10 Title",
+   "is_dir": false,
+   "title": "Show Name",
+   "year": null,
+   "season": 2,
+   "episodes": [
+    10
+   ],
+   "media_type": "episode",
+   "source": "new"
+  },
+  {
+   "name": "Show.Name.S01E01-03.1080p.WEB-GRP",
+   "is_dir": false,
+   "title": "Show Name",
+   "year": null,
+   "season": 1,
+   "episodes": [
+    1,
+    2,
+    3
+   ],
+   "media_type": "episode",
+   "source": "new"
   }
  ]
 }

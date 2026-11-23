@@ -14,7 +14,7 @@ import threading
 import unicodedata
 from collections import ChainMap
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from cleanname.core.analysis import is_generic_folder, sidecar_name_for
@@ -744,6 +744,16 @@ def _context_release(run: _Run, v: MediaItem, g: _Group) -> ReleaseInfo | None:
     return merge_context(v.release, base) if base is not None else copy.deepcopy(v.release)
 
 
+def _keeps_folder_spelling(run: _Run, g: _Group, eps: list[MediaItem]) -> bool:
+    """The group's folder is already a clean show name (no year, no release traits) that names the
+    episodes' show: its capitals are the user's choice, not a release shout (``HE, OUA-OUA``)."""
+    if g.root is None or not _is_plex_name(g.root.name):
+        return False
+    key = title_key(run.parse_dir(g.root).title or "")
+    return bool(key) and all(
+        v.release is not None and title_key(v.release.title or "") == key for v in eps)
+
+
 def _series(run: _Run, g: _Group) -> None:
     settings = run.settings
     eps: list[MediaItem] = []
@@ -765,6 +775,8 @@ def _series(run: _Run, g: _Group) -> None:
         return
     for v in eps:
         v.media_type, v.extra = MediaType.EPISODE, None
+    if _keeps_folder_spelling(run, g, eps):  # "HE, OUA-OUA/": the show folder's own spelling stays
+        settings = replace(settings, clean=replace(settings.clean, title_case="preserve"))
     parent = g.parent
     shows = [g.root.name] if g.fixed and g.root is not None else run.show_names(parent, g.root)
     library = LibraryIndex.from_folder_names([], shows)

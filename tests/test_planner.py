@@ -46,14 +46,14 @@ def test_organize_plan(root: Path) -> None:
     assert ops[f"{M}/{MS}.nfo"] == f"{movies}/The Matrix (1999).nfo"
     assert ops[f"{M}/Subs/English.srt"] == f"{movies}/The Matrix (1999).en.srt"
     assert ops[f"{M}/Featurettes/Visual.Effects.mkv"] == f"{movies}/Featurettes/Visual Effects.mkv"
-    tv = "library/TV Shows/Breaking Bad (2008)/Season 02/Breaking Bad (2008) - S02"
+    tv = "library/TV Shows/Breaking Bad (2008)/Breaking Bad - Saison 2/Breaking Bad (2008) - S02"
     bb = "downloads/Breaking.Bad.S02.1080p.BluRay.x264-GROUP/Breaking.Bad.S02"
     assert ops[f"{bb}E03.1080p.BluRay.x264-GROUP.mkv"] == f"{tv}E03.mkv"
     assert ops[f"{bb}E03.1080p.BluRay.x264-GROUP.fr.srt"] == f"{tv}E03.fr.srt"
     assert ops[f"{bb}E03.1080p.BluRay.x264-GROUP.en.srt"] == f"{tv}E03.en.srt"
     assert ops[f"{bb}E04.1080p.BluRay.x264-GROUP.mkv"] == f"{tv}E04.mkv"
     assert ops["downloads/House.of.the.Dragon.S01E01.1080p.WEB-DL.DDP5.1.H.264-GROUP.mkv"] == (
-        "library/TV Shows/House of the Dragon/Season 01/House of the Dragon - S01E01.mkv")
+        "library/TV Shows/House of the Dragon/House of the Dragon - Saison 1/House of the Dragon - S01E01.mkv")
     assert len(ops) == 9  # no sample, no Frieren, no notes.txt, no folders
     assert not any("sample" in k or "Frieren" in k or "notes" in k for k in ops)
     assert plan.blocking_ops() == []
@@ -62,8 +62,8 @@ def test_organize_plan(root: Path) -> None:
         lib / "Movies/The Matrix (1999)",
         lib / "TV Shows/House of the Dragon",
         lib / "Movies/The Matrix (1999)/Featurettes",
-        lib / "TV Shows/Breaking Bad (2008)/Season 02",
-        lib / "TV Shows/House of the Dragon/Season 01",
+        lib / "TV Shows/Breaking Bad (2008)/Breaking Bad - Saison 2",
+        lib / "TV Shows/House of the Dragon/House of the Dragon - Saison 1",
     ]
 
 

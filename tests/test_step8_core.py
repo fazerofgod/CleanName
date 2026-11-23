@@ -46,7 +46,7 @@ def test_bookmark_follows_a_renamed_ancestor(tmp_path: Path) -> None:
     session = _session(tmp_path, show / "Season 1")
     session.verify(bookmarks=[show])
     session.apply(HistoryStore(tmp_path / "history"))
-    assert session.bookmarks == [str(tmp_path / "lib" / "Some Show (2019)" / "Season 01")]
+    assert session.bookmarks == [str(tmp_path / "lib" / "Some Show (2019)" / "Some Show - Saison 1")]
 
 
 def test_container_is_never_renamed(tmp_path: Path) -> None:

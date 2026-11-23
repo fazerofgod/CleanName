@@ -107,7 +107,7 @@ def test_special_override_moves_to_season_00(tmp_path: Path) -> None:
     s.set_content_types([by[f"{show} - S01E05.mkv"].id], "special")
     s.refresh_plan()
     assert targets(s, tmp_path)[f"{show} - S01E05.mkv"] == (
-        f"dl/{show}/Season 00/{show} - S00E05.mkv")
+        f"dl/{show}/Breaking Bad - Saison 0/{show} - S00E05.mkv")
 
 
 def test_special_without_episode_number_is_an_error(tmp_path: Path) -> None:
@@ -126,7 +126,7 @@ def test_specials_folder_is_season_zero(tmp_path: Path) -> None:
     s, _ = analyse(tmp_path, {f"dl/{show}/Specials/Lost.S00E01.mkv": 10,
                               f"dl/{show}/Season 01/{show} - S01E01.mkv": 10})
     t = targets(s, tmp_path)
-    assert t["Specials"] == f"dl/{show}/Season 00"
+    assert t["Specials"] == f"dl/{show}/Lost - Saison 0"
     assert t["Lost.S00E01.mkv"].endswith("Specials/Lost (2004) - S00E01.mkv")  # the folder op renames it
 
 
@@ -134,7 +134,7 @@ def test_detected_special_goes_to_season_00(tmp_path: Path) -> None:
     show = "Lost (2004)"
     s, _ = analyse(tmp_path, {f"dl/{show}/Lost.S00E01.Special.mkv": 10,
                               f"dl/{show}/Season 01/{show} - S01E01.mkv": 10})
-    assert any("Season 00" in v for v in targets(s, tmp_path).values())
+    assert any("Lost - Saison 0" in v for v in targets(s, tmp_path).values())
 
 
 # -- 2. extras scope ---------------------------------------------------------------------------
@@ -196,7 +196,7 @@ def test_localised_season_folder_is_renamed(tmp_path: Path) -> None:
     show = "Dark (2017)"
     s, _ = analyse(tmp_path, {f"dl/{show}/Staffel 1/Dark.S01E01.mkv": 10, f"dl/{show}/Saison 2/Dark.S02E01.mkv": 10})
     t = targets(s, tmp_path)
-    assert t["Staffel 1"] == f"dl/{show}/Season 01" and t["Saison 2"] == f"dl/{show}/Season 02"
+    assert t["Staffel 1"] == f"dl/{show}/Dark - Saison 1" and t["Saison 2"] == f"dl/{show}/Dark - Saison 2"
 
 
 # -- 5. episode parts --------------------------------------------------------------------------
@@ -319,8 +319,11 @@ def test_avengers_grouping_is_one_movie_with_three_extras(tmp_path: Path) -> Non
         "Scènes coupées.mkv": final + "Scènes coupées-deleted.mkv",
         "Documentaires.mkv": final + "Documentaires-featurette.mkv"}
     rows = s.tree()
-    assert len(rows) == 1 and rows[0].item.source.name == "Avengers.Endgame.encore.2019.mkv"
-    assert sorted(c.item.source.name for c in rows[0].children) == [
+    assert len(rows) == 1 and rows[0].group is not None  # the folder row of the release folder
+    assert rows[0].item.source.name == "Avengers.Endgame.2019.VOSTFR"
+    (main,) = rows[0].children
+    assert main.item.source.name == "Avengers.Endgame.encore.2019.mkv"
+    assert sorted(c.item.source.name for c in main.children) == [
         "Bêtisier.mkv", "Documentaires.mkv", "Scènes coupées.mkv"]
 
 

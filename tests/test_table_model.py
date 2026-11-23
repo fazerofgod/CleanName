@@ -69,17 +69,20 @@ def test_columns_have_no_include_column_and_expose_content_type(session: Session
 
 def test_tree_parents_children_and_sample_is_a_child(session: Session) -> None:
     model = FileTreeModel(session)
-    # episodes sit under virtual show/season rows (node_item is None there): movies stay at the root
-    roots = {model.node_item(model.index(r, 0)).source.name: model.index(r, 0)
-             for r in range(model.rowCount()) if model.node_item(model.index(r, 0)) is not None}
-    assert f"{MATRIX}.mkv" in roots and "the.matrix.1999.sample.mkv" not in roots
-    movie = roots[f"{MATRIX}.mkv"]
+    # folder rows (node_item is None) hold the files that really are in the folder
+    folders = {model.data(model.index(r, 0)): model.index(r, 0) for r in range(model.rowCount())
+               if model.node_item(model.index(r, 0)) is None}
+    assert MATRIX in folders
+    movie = _find(model, f"{MATRIX}.mkv")
+    assert model.parent(movie) == folders[MATRIX]
     kids = {model.node_item(model.index(r, 0, movie)).source.name for r in range(model.rowCount(movie))}
-    assert kids == {f"{MATRIX}.nfo", "English.srt", "Visual.Effects.mkv", "Gag Reel.mkv",
-                    "the.matrix.1999.sample.mkv"}
+    assert kids == {f"{MATRIX}.nfo", "Gag Reel.mkv"}  # only linked files of the same folder
+    for name, folder in (("English.srt", "Subs"), ("Visual.Effects.mkv", "Featurettes"),
+                         ("the.matrix.1999.sample.mkv", "Sample")):
+        row = _find(model, name)
+        assert model.data(model.parent(row)) == folder and model.data(model.parent(model.parent(row))) == MATRIX
     child = model.index(0, 0, movie)
     assert model.parent(child) == movie and model.rowCount(child) == 0
-    assert "Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv" not in roots
     episode = _find(model, "Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv")
     assert model.rowCount(episode) == 1  # the .fr.srt
     assert model.data(movie, ItemRole) is model.node_item(movie)
@@ -128,9 +131,8 @@ def test_ignore_removes_the_target_and_restructures_later(session: Session, qtbo
     assert item.status is ItemStatus.EXCLUDED and item.target_path is None
     with qtbot.waitSignal(model.modelReset, timeout=2000):  # structure change: deferred rebuild
         pass
-    roots = [model.node_item(model.index(r, 0)).source.name for r in range(model.rowCount())
-             if model.node_item(model.index(r, 0)) is not None]  # virtual episode groups skipped
-    assert "Gag Reel.mkv" in roots
+    reel = _find(model, "Gag Reel.mkv")  # no longer nested under the movie: a row of the folder
+    assert model.data(model.parent(reel)) == MATRIX
 
 
 def test_manual_transformed_name(session: Session, qtbot) -> None:
@@ -180,7 +182,7 @@ def test_filter_proxy_text_type_status(session: Session) -> None:
     parent = proxy.index(0, 0)
     assert proxy.rowCount(parent) == 1
     proxy.set_text_filter(MATRIX.lower())  # the parent matches: everything below stays
-    assert proxy.rowCount(proxy.index(0, 0)) == 5
+    assert proxy.rowCount(proxy.index(0, 0)) == 4  # the movie, Subs, Featurettes, Sample
     proxy.set_text_filter("")
     proxy.set_status_filter("review")
     assert 0 < proxy.rowCount() < total
@@ -199,7 +201,7 @@ def test_folder_rows_including_virtual(session: Session) -> None:
     rows = {model.row_at(r).path.name: r for r in range(model.rowCount())}
     real = rows[BB]
     assert model.data(model.index(real, 0)) == BB
-    assert model.data(model.index(real, 1)) == "Breaking Bad/Season 02"
+    assert model.data(model.index(real, 1)) == "Breaking Bad/Breaking Bad - Saison 2"
     assert model.flags(model.index(real, 1)) & Qt.ItemFlag.ItemIsEditable
     virtual = [r for r in range(model.rowCount()) if model.row_at(r).virtual]
     assert virtual
@@ -234,7 +236,7 @@ def test_parent_rows_are_highlighted_and_tooltip_lists_problems(session: Session
     name = _col(model, movie, "original")
     assert model.data(name, Qt.ItemDataRole.BackgroundRole) is not None
     assert model.data(name, Qt.ItemDataRole.FontRole).weight() == QFont.Weight.DemiBold
-    assert model.data(name, LinkedCountRole) == 5
+    assert model.data(name, LinkedCountRole) == 2
     assert "extra" in linked_summary(movie.internalPointer())
     child = _find(model, "English.srt")
     assert model.data(_col(model, child, "original"), Qt.ItemDataRole.BackgroundRole) is None
@@ -254,10 +256,17 @@ def test_filter_with_linked_files_keeps_parents_and_children(session: Session) -
     total = proxy.rowCount()
     proxy.set_type_filter("linked")
     assert 0 < proxy.rowCount() < total
-    for r in range(proxy.rowCount()):
-        top = proxy.index(r, 0)
-        assert proxy.rowCount(top) > 0
-    assert any(proxy.rowCount(proxy.index(r, 0)) == 5 for r in range(proxy.rowCount()))
+    shown: list[str] = []
+
+    def walk(parent: QModelIndex) -> None:
+        for r in range(proxy.rowCount(parent)):
+            index = proxy.index(r, 0, parent)
+            shown.append(proxy.data(index))
+            walk(index)
+
+    walk(QModelIndex())
+    assert f"{MATRIX}.mkv" in shown and "Gag Reel.mkv" in shown  # a parent and its linked file
+    assert "English.srt" not in shown  # alone in its Subs folder: not a linked row
 
 
 def test_review_and_conflict_tooltips_start_with_a_reason(tmp_path: Path) -> None:

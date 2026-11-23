@@ -13,7 +13,7 @@ from cleanname.core.config import (
 
 def test_defaults() -> None:
     s = Settings()
-    assert s.version == 3 and s.verify_shortcuts_on_startup and s.default_mode == "clean" and s.review_threshold == 0.6
+    assert s.version == 4 and s.verify_shortcuts_on_startup and s.default_mode == "clean" and s.review_threshold == 0.6
     assert s.scan.max_depth == 3 and s.scan.max_items == 2000
     assert s.scan.folder_drop_behavior["organize"] == "contents"
     assert "mkv" in s.extensions.video and s.extensions.metadata == ["nfo"]
@@ -67,7 +67,7 @@ def test_invalid_types_use_defaults(caplog: pytest.LogCaptureFixture) -> None:
         s = load_settings()
     assert s.review_threshold == 0.6 and s.scan.max_depth == 3
     assert s.scan.exclude_patterns == Settings().scan.exclude_patterns
-    assert s.clean == Settings().clean and s.version == 3
+    assert s.clean == Settings().clean and s.version == 4
     assert "Invalid type" in caplog.text
 
 
@@ -120,8 +120,8 @@ def test_migration_v1_turns_startup_check_on_once() -> None:
     p.parent.mkdir(parents=True)
     p.write_text(json.dumps({"version": 1, "verify_shortcuts_on_startup": False, "default_mode": "plex"}))
     s = load_settings()
-    assert s.verify_shortcuts_on_startup is True and s.version == 3 and s.default_mode == "plex"
-    assert json.loads(p.read_text())["version"] == 3  # persisted: applied only once
+    assert s.verify_shortcuts_on_startup is True and s.version == 4 and s.default_mode == "plex"
+    assert json.loads(p.read_text())["version"] == 4  # persisted: applied only once
     s.verify_shortcuts_on_startup = False  # the user unticks the box in Settings
     save_settings(s)
     assert load_settings().verify_shortcuts_on_startup is False

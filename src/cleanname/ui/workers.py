@@ -18,7 +18,8 @@ from cleanname.core.history import HistoryStore
 from cleanname.core.library_index import IndexResult, LibraryIndex
 from cleanname.core.models import FileRole, MediaItem
 from cleanname.core.planner import PlanCancelled
-from cleanname.core.session import RowNode, Session
+from cleanname.core.progressive import PROGRESSIVE_MIN_ITEMS
+from cleanname.core.session import RowNode, Session, is_pending_batch
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +32,7 @@ PHASE_CLEANUP = "Cleaning"
 _PROGRESS_INTERVAL = 0.05
 _INDEX_PROGRESS_INTERVAL = 0.1
 _FLUSH_INTERVAL = 0.1  # names scanned are sent to the UI in batches at this pace
+_PARTIAL_INTERVAL = 0.5  # analysed chunks are sent to the UI at most this often
 
 
 @dataclass(slots=True)
@@ -78,6 +80,8 @@ class AnalysisWorker(QObject):
     progress = Signal(int, int, str)
     scan_activity = Signal(object)  # ScanActivity (batched every ~100 ms)
     scan_finished = Signal(object)  # ScanResult of an add (before the analysis)
+    #: streaming (origin or None for a drop, rows): immutable snapshots built here, never session items
+    partial_rows = Signal(object, object)
     verify_finished = Signal(object)  # VerifyResult
     apply_finished = Signal(object)  # ExecutionReport
     auto_cleanup_finished = Signal(object)  # (CleanupReport, ExecutionReport | None), before the renames
@@ -113,6 +117,10 @@ class AnalysisWorker(QObject):
         self._buffer = ScanActivity()
         self._last_flush = 0.0
         self._phase = ""
+        self._drop_paths: list[Path] = []  # dropped paths of the running add (not yet in the session)
+        self._partial_buffer: list[RowNode] = []  # analysed rows waiting for the next send
+        self._partial_sent = 0.0
+        self._batch_count = 0  # scan batches streamed by the running task
         self.prebuilt_rows: list[RowNode] | None = None  # set by a task before ``finished``
         self._latest_gen = 0  # newest plan generation wanted (written by the UI thread, read here)
         self._request_add.connect(self._run_add)
@@ -227,7 +235,48 @@ class AnalysisWorker(QObject):
             buf.folders += 1
         else:
             buf.files += 1
+            self._emit_progress(buf.files, 0, PHASE_SCAN)  # "Scanning… N files" in the footer
         self._flush_activity()
+
+    def _on_batch(self, origin: str | None, items: list[MediaItem]) -> None:
+        """Scan batch (streaming): the new files are listed at once as "Analyzing…" rows."""
+        rows = self.session.pending_rows(items, origin, self._drop_paths)
+        if rows:
+            self._batch_count += 1
+            self.partial_rows.emit(origin, rows)
+
+    def _stream_added(self, items: list[MediaItem], paths: list[Path], origins: object) -> bool:
+        """Phase 2 of an add: analyse the new items chunk by chunk (previews only); False if cancelled."""
+        if not (self._batch_count or len(items) >= PROGRESSIVE_MIN_ITEMS):
+            return True
+        known = origins if isinstance(origins, dict) else {}
+        absolute = [Path(p).expanduser().absolute() for p in paths]
+        by_origin: dict[str | None, list[MediaItem]] = {}
+        for item in items:
+            by_origin.setdefault(item.origin, []).append(item)
+        for origin, group in by_origin.items():
+            bases = [p for p in absolute if p.is_dir() and known.get(p) == origin]
+            if not self.session.stream_analysis(
+                    group, bases, origin=origin, on_partial=self._stream_partial, cancel=self._cancel,
+                    progress=self._analyze_progress):
+                return False
+        return True
+
+    def _stream_partial_or_batch(self, origin: str | None, rows: list[RowNode], flush: bool) -> None:
+        """Session callback of a verify: "Analyzing…" rows go out at once, analysed ones are throttled."""
+        if rows and is_pending_batch(rows):
+            self.partial_rows.emit(origin, rows)
+        else:
+            self._stream_partial(origin, rows, flush)
+
+    def _stream_partial(self, origin: str | None, rows: list[RowNode], flush: bool) -> None:
+        """Analysed chunks (streaming): sent together at most every 0.5 s; ``flush`` sends the rest."""
+        self._partial_buffer.extend(rows)
+        now = time.monotonic()
+        if self._partial_buffer and (flush or now - self._partial_sent >= _PARTIAL_INTERVAL):
+            batch, self._partial_buffer = self._partial_buffer, []
+            self._partial_sent = now
+            self.partial_rows.emit(origin, batch)
 
     def _on_item(self, item: MediaItem) -> None:
         if item.role is FileRole.VIDEO and not item.is_dir:
@@ -260,13 +309,15 @@ class AnalysisWorker(QObject):
         session = self.session
         try:
             self._reset_activity()
+            self._batch_count = 0
+            self._drop_paths = [p for p in paths if not (origins if isinstance(origins, dict) else {}).get(p)]
             self._emit_progress(0, 0, PHASE_SCAN, force=True)
             before = {i.id for i in session.items}
             previous_paths = list(session.input_paths)
             result = session.add_paths(
                 paths, cancel=self._cancel, allow_exceed_limit=allow_exceed_limit,
                 progress=lambda n: self._emit_progress(n, 0, PHASE_SCAN), on_path=self._on_path,
-                origins=origins if isinstance(origins, dict) else None)
+                origins=origins if isinstance(origins, dict) else None, on_batch=self._on_batch)
             self._flush_activity(force=True)
             self.scan_finished.emit(result)
             if result.limit_exceeded and not allow_exceed_limit:
@@ -279,8 +330,9 @@ class AnalysisWorker(QObject):
             self._emit_progress(0, len(session.items), PHASE_ANALYZE, force=True)
             self._buffer.media = 0
             self._phase = PHASE_ANALYZE
-            ok = session.analyze(cancel=self._cancel, on_item=self._on_item,
-                                 progress=self._analyze_progress)
+            ok = self._stream_added(result.items, paths, origins)
+            ok = ok and session.analyze(cancel=self._cancel, on_item=self._on_item,
+                                        progress=self._analyze_progress)
             self._flush_activity(force=True)
             if not ok:  # cancelled: roll the addition back
                 self._rollback(before, previous_paths)
@@ -438,9 +490,10 @@ class AnalysisWorker(QObject):
         try:
             self._reset_activity()
             self._emit_progress(0, 0, PHASE_VERIFY, force=True)
+            self._batch_count = 0
             result = self.session.verify(
                 bookmarks, cancel=self._cancel, on_path=self._on_path, on_item=self._on_item,
-                progress=self._analyze_progress)
+                progress=self._analyze_progress, on_partial=self._stream_partial_or_batch)
             self._flush_activity(force=True)
             self.session.refresh_plan(cancel=self._stopping.is_set, use_scan_listing=True)
             self.verify_finished.emit(result)

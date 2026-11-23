@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from cleanname.core.models import ReleaseInfo
 from cleanname.core.parsing.base import ReleaseParser, reading_key
 from cleanname.core.parsing.guessit_adapter import GuessitParser
@@ -38,7 +40,8 @@ class CompositeParser:
 
     An optional ``second_opinion`` parser reads the same name when ``primary`` succeeded: it never
     changes the reading, only the confidence (and a warning on disagreement). Never returns None.
-    Not thread-safe by design: use it from a single worker thread.
+    guessit / rebulk keep shared mutable state: ``parse`` is serialised by a lock, so two sessions
+    (two windows, a leftover worker thread) can never run the engine at the same time.
     """
 
     name = "composite"
@@ -54,8 +57,13 @@ class CompositeParser:
         self.fallback = fallback
         self.second_opinion = second_opinion
         self.second_opinion_enabled = second_opinion_enabled
+        self._lock = threading.RLock()
 
     def parse(self, stem: str, *, is_dir: bool = False) -> ReleaseInfo:
+        with self._lock:
+            return self._parse(stem, is_dir)
+
+    def _parse(self, stem: str, is_dir: bool) -> ReleaseInfo:
         for parser in (self.primary, self.fallback):
             try:
                 info = parser.parse(stem, is_dir=is_dir)
@@ -94,7 +102,7 @@ def _make_second_opinion() -> ReleaseParser | None:
 
 
 def get_parser(second_opinion: bool = True) -> CompositeParser:
-    """Lazy singleton (guessit's first call is slow). Use from a single worker thread.
+    """Lazy singleton (guessit's first call is slow); its ``parse`` is thread-safe (serialised).
 
     ``second_opinion`` (``Settings.parsing.second_opinion``) switches the optional neurelease
     second opinion on or off; it has no effect when neurelease is not installed.

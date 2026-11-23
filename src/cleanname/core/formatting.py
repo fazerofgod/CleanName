@@ -11,7 +11,8 @@ from cleanname.core.models import SidecarInfo
 #: season folder names, English or localised ("Saison 1", "Staffel 01"...), or "Specials" (season 0).
 #: Plex only understands the English word "Season": localised folders are renamed to ``Season NN``.
 _BASE_SEASON_DIR_RE = re.compile(
-    r"^(?:(?:season|saison|staffel|temporada|stagione|seizoen|s[äa]song)[\s._-]*(\d{1,3})|(specials?))$",
+    r"^(?:(?:season|saison|staffel|temporada|stagione|seizoen|s[äa]song)[\s._-]*(\d{1,3})|(specials?)"
+    r"|.+\s-\s(?:season|saison)\s*(\d{1,3}))$",
     re.I)
 
 
@@ -127,7 +128,7 @@ def season_dir_number(name: str) -> int | None:
         return None
     if m.re is not _BASE_SEASON_DIR_RE:
         return int(m.group("n"))
-    return 0 if m.group(2) else int(m.group(1))
+    return 0 if m.group(2) else int(m.group(1) or m.group(3))
 
 
 def format_season_folder(season: int) -> str:
