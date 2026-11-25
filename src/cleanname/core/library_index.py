@@ -23,11 +23,12 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterable
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from cleanname.core import volumes
+from cleanname.core import fastwalk, volumes
 from cleanname.core.config import app_support_dir
 
 log = logging.getLogger(__name__)
@@ -39,6 +40,8 @@ STATUS_MISSING = "missing"  # root folder absent (unmounted volume, deleted fold
 STATUS_CANCELLED = "cancelled"
 STATUS_ERROR = "error"  # root present but unreadable
 _MAX_ATTEMPTS = 3  # walks restarted when CleanName renamed something under the shortcut meanwhile
+WALK_WORKERS = 8  # folders listed at once under /Volumes (latency-bound: about 4x on SMB), see core/fastwalk.py
+LOCAL_WALK_WORKERS = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries(
@@ -294,47 +297,44 @@ class LibraryIndex:
         batch: list[tuple] = []
         unreadable: list[str] = []
         count = errors = 0
-        stack: list[tuple[str, str]] = [(str(root), "")]  # (absolute folder, relative folder)
+        top = str(root)
         root_failed = False
-        while stack:
-            if cancel is not None and cancel.is_set():
-                return None
-            folder, rel_folder = stack.pop()
-            try:
-                with os.scandir(folder) as it:
-                    entries = list(it)
-            except OSError:
-                errors += 1
-                if rel_folder:
-                    unreadable.append(rel_folder)
-                else:
-                    root_failed = True
-                continue
-            for entry in entries:
+        workers = WALK_WORKERS if volumes.volume_root(top) is not None else LOCAL_WALK_WORKERS
+        # Folders are listed concurrently with their attributes (no stat per entry): the latency of a network
+        # volume overlaps instead of adding up. Hidden folders (and .cleanname-*) are never entered.
+        listings = fastwalk.walk(top, workers=workers, cancel=cancel, descend=lambda e: not e.name.startswith("."))
+        with closing(listings):
+            for folder, listing in listings:
                 if cancel is not None and cancel.is_set():
                     return None
-                name = entry.name
-                if name.startswith("."):  # hidden and .cleanname-*
-                    continue
-                try:
-                    if entry.is_symlink():
-                        continue
-                    st = entry.stat(follow_symlinks=False)
-                    is_dir = entry.is_dir(follow_symlinks=False)
-                except OSError:
+                rel_folder = folder[len(top):].lstrip("/")
+                if isinstance(listing, OSError):
                     errors += 1
+                    if rel_folder:
+                        unreadable.append(rel_folder)
+                    else:
+                        root_failed = True
                     continue
-                rel = f"{rel_folder}/{name}" if rel_folder else name
-                batch.append((rel, int(is_dir), 0 if is_dir else st.st_size,
-                              st.st_mtime_ns, st.st_dev, st.st_ino))
-                count += 1
-                if is_dir:
-                    stack.append((entry.path, rel))
-                if progress is not None:
-                    progress(count, entry.path)
-                if len(batch) >= BATCH_SIZE:
-                    conn.executemany(insert, batch)
-                    batch.clear()
+                for entry in listing:
+                    if cancel is not None and cancel.is_set():
+                        return None
+                    name = entry.name
+                    if name.startswith(".") or entry.is_symlink:  # hidden and .cleanname-*; links are not followed
+                        continue
+                    if entry.mtime_ns is None or entry.dev is None or entry.ino is None:  # unreadable entry
+                        errors += 1
+                        continue
+                    rel = f"{rel_folder}/{name}" if rel_folder else name
+                    batch.append((rel, int(entry.is_dir), 0 if entry.is_dir else entry.size or 0,
+                                  entry.mtime_ns, entry.dev, entry.ino))
+                    count += 1
+                    if progress is not None:
+                        progress(count, entry.path)
+                    if len(batch) >= BATCH_SIZE:
+                        conn.executemany(insert, batch)
+                        batch.clear()
+        if cancel is not None and cancel.is_set():  # the walk ends quietly when cancelled: it is not a complete one
+            return None
         if batch:
             conn.executemany(insert, batch)
         return count, errors, unreadable, root_failed

@@ -4,6 +4,24 @@ All notable changes to CleanName are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-11-25
+
+### Added
+- `core/fastwalk.py`: directory listing built for network volumes. The attributes come with the listing
+  (`getattrlistbulk`, with a `scandir` + `lstat` fallback) and folders are listed concurrently on daemon threads
+  (`walk`, `DirLister`). Measured on SMB over a VPN: about 68 ms per folder with `scandir` + `stat` against 9-13 ms
+  with both; a flat folder of 588 movies went from 6.7 ms to about 1 ms per entry. Same values as `stat` (type,
+  size, dates, inode, device) on the 165 entries compared.
+- `scripts/bench_walk.py`: read-only benchmark of the listing on a volume.
+
+### Changed
+- The library index walks concurrently (8 folders at once under `/Volumes`, 2 elsewhere) and no longer makes a
+  `stat` per entry; the rows it stores are identical to the previous ones.
+
+### Tests
+- Added `tests/test_fastwalk.py` and `tests/test_library_index_walk.py` (same rows as a plain walk, concurrency,
+  quiet cancel).
+
 ## [0.1.1] - 2026-11-25
 
 ### Fixed
