@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 from cleanname.core import cleanup_view as view
+from cleanname.core import volume_state
 from cleanname.core.cleanup import DELETE, QUARANTINE, CleanupCandidate, CleanupReport, whole_root_kind
 from cleanname.core.history import HistoryStore
 from cleanname.core.session import Session
@@ -442,7 +443,7 @@ class CleanupDialog(QDialog):
         for root in roots:
             kind = whole_root_kind(root, settings)
             if kind == "volume":
-                name = Path(root).resolve().name
+                name = (Path(root) if volume_state.on_volume(root) else Path(root).resolve()).name  # no stat on a volume
                 text = (f"{root} is the root of volume {name}. Every sub-folder will be scanned "
                         "(this can take a while on a network volume).")
             elif kind == "protected":

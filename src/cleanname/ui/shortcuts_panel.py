@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from cleanname.core import volume_state
 from cleanname.ui import style
 from cleanname.ui.table_model import file_icon
 from cleanname.ui.widgets import ControlButton
@@ -412,7 +413,7 @@ class ShortcutsPanel(QWidget):
         if not mime.hasUrls():
             return []
         paths = [Path(u.toLocalFile()) for u in mime.urls() if u.isLocalFile()]
-        return [p for p in paths if p.is_dir()]
+        return [p for p in paths if volume_state.ui_is_dir(p)]  # on a volume: the monitor's answer, no stat
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
         if self._enabled and self._dropped_folders(event.mimeData()):

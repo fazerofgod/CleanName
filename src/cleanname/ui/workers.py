@@ -12,7 +12,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QFileSystemWatcher, QObject, QThread, QTimer, Signal, Slot
 
-from cleanname.core import volumes
+from cleanname.core import volume_state, volumes
 from cleanname.core.cleanup import CleanupReport, quarantine_roots, list_quarantine
 from cleanname.core.history import HistoryStore
 from cleanname.core.library_index import IndexResult, LibraryIndex
@@ -794,16 +794,23 @@ class _VolumeChecker(QObject):
 class VolumeMonitor(QObject):
     """Knows which shortcut folders are reachable, without touching the disk on the UI thread.
 
-    :meth:`check` asks a background thread to test the paths; ``availability_changed(path, ok)``
-    is emitted (UI thread) when the answer for a path differs from the last known one.
-    :meth:`recheck_unavailable` retests the unreachable ones (the window calls it every
-    :attr:`INTERVAL_MS`) and so does a watcher on ``/Volumes`` (a mount or unmount retests everything).
+    The answers live in :attr:`state` (a :class:`~cleanname.core.volume_state.VolumeStateCache`: any
+    thread reads it, no I/O). :meth:`check` / :meth:`refresh` ask a background thread to test the paths
+    (one probe per volume, then the folders of a reachable one); ``availability_changed(path, ok)`` is
+    emitted (UI thread) when the answer for a path differs from the last known one.
+    :meth:`start_polling` retests the reachable ones every :attr:`POLL_MS` and the unreachable ones every
+    :attr:`INTERVAL_MS`, and a watcher on ``/Volumes`` retests everything on a mount or an unmount.
     :meth:`remount` silently mounts network volumes again (Keychain credentials) in that thread.
     ``volume_info(path, url, dev)`` reports what a reachable shortcut is mounted from.
     With ``synchronous`` (tests) everything runs inline.
     """
 
+    #: unreachable shortcuts are retested this often (a dead NAS is not hammered)
     INTERVAL_MS = 30_000
+    #: reachable ones too, sooner: a mount that died silently (VPN drop) is noticed
+    POLL_MS = 10_000
+    #: a path asked for is not asked again for this many seconds (its answer is on the way)
+    REQUEST_TTL = 20.0
     #: folder watched for mounts and unmounts (None: no watcher; tests disable it)
     WATCH_DIR: str | None = "/Volumes"
     #: tests set it to True: the checks run inline, in the calling thread
@@ -817,6 +824,9 @@ class VolumeMonitor(QObject):
     remount_started = Signal(str)
     remount_finished = Signal(str, bool)
     _remount_answer = Signal(object)  # from a remount thread to the UI thread
+    #: every answer of a check, as {path: reachable} (after the signals above): the window remounts on the first
+    checked = Signal(object)
+    _refresh_request = Signal(object)  # from any thread to the UI thread (see :meth:`refresh`)
     #: parallel remounts (one per volume, never more than this at once)
     REMOUNT_THREADS = 3
 
@@ -824,7 +834,10 @@ class VolumeMonitor(QObject):
                  checker: Callable[[list[str]], dict[str, bool]] | None = None) -> None:
         super().__init__(parent)
         self.checker = checker or self._probe
-        self.known: dict[str, bool] = {}  # last answer per path (UI thread only)
+        self.state = volume_state.VolumeStateCache()  # last answers: any thread reads them, no I/O
+        volume_state.use(self.state)  # what the widgets without a reference to the monitor read
+        self._requested: dict[str, float] = {}  # path -> when it was asked, until answered (UI thread only)
+        self._poll: QTimer | None = None
         #: device each path was last seen on (recorded in the state file; read by the checking thread)
         self.hints: dict[str, int | None] = {}
         self._learned: dict[str, int | None] = {}
@@ -836,6 +849,7 @@ class VolumeMonitor(QObject):
         self._watcher = None
         self._debounce: QTimer | None = None
         self._remount_answer.connect(self._apply_remount)
+        self._refresh_request.connect(self._enqueue)
 
     # -- checks (the checking thread) --------------------------------------------------------
     @staticmethod
@@ -863,11 +877,17 @@ class VolumeMonitor(QObject):
     def _probe_volume(self, paths: list[str]) -> dict[str, bool]:
         out: dict[str, bool] = {}
         key = self._volume_key(paths[0])
-        if key != paths[0] and not volumes.is_available(key):  # the volume itself is gone: all of them are
-            for path in paths:
-                out[path] = False
-                self._learned.pop(path, None)
-            return out
+        if key != paths[0]:
+            was = self.state.volume(key)
+            up = volumes.is_available(key)
+            self.state.set_volume(key, up)  # published at once: every folder of this volume reads it
+            if was is not up:  # first answer or a change: the folders already known on it follow
+                paths = [*paths, *(p for p in self.state.paths() if p not in paths and self._volume_key(p) == key)]
+            if not up:  # the volume itself is gone: all of them are
+                for path in paths:
+                    out[path] = False
+                    self._learned.pop(path, None)
+                return out
         for path in paths:
             hint = self.hints.get(path)
             ok = volumes.is_available(path, hint)
@@ -939,6 +959,8 @@ class VolumeMonitor(QObject):
 
     def stop(self, timeout_ms: int = 2000) -> bool:
         """Stop the checking thread (False if a blocked disk call keeps it alive; remounts end by themselves)."""
+        if self._poll is not None:
+            self._poll.stop()
         if self._pool is not None:
             pool, self._pool = self._pool, None
             pool.shutdown(wait=False, cancel_futures=True)
@@ -959,27 +981,68 @@ class VolumeMonitor(QObject):
         self._watcher.directoryChanged.connect(lambda _p: self._debounce.start())
 
     def is_available(self, path: str) -> bool:
-        """Last known answer; a path not checked yet counts as available (no disk call)."""
-        return self.known.get(str(path), True)
+        """Last known answer, from the cache (no disk call, any thread). A path nobody has tested yet counts
+        as available and is asked for in the background (not with inline checks: a read must not re-enter the UI)."""
+        known = self.state.get(path)
+        if known is None:
+            if not self.synchronous:
+                self.refresh([str(path)])
+            return True
+        return known
 
     def is_known(self, path: str) -> bool:
         """Has the path been tested at least once?"""
-        return str(path) in self.known
+        return self.state.answered(path) is not None
 
     def check(self, paths: list[str]) -> None:
         paths = [str(p) for p in paths]
         if not paths:
             return
+        self._requested.update(dict.fromkeys(paths, time.monotonic()))
         if self.synchronous:
             self._apply(self.checker(paths))
         elif self._runner is not None or self._checker_obj is None:
             self._start().request.emit(paths)
 
+    def refresh(self, paths: list[str]) -> None:
+        """Ask for fresh answers without blocking, from any thread: the check runs in the background and
+        ``availability_changed`` reports a difference. A path already asked for lately is skipped."""
+        paths = [str(p) for p in paths]
+        if paths:
+            self._refresh_request.emit(paths)
+
+    @Slot(object)
+    def _enqueue(self, paths: list[str]) -> None:  # UI thread
+        now = time.monotonic()
+        todo = [p for p in paths if p not in self._requested or now - self._requested[p] >= self.REQUEST_TTL]
+        if todo:
+            self.check(todo)
+
+    def forget(self, paths: list[str]) -> None:
+        """Drop paths nobody watches any more (dropped files): they are no longer retested."""
+        self.state.forget(paths)
+        for path in paths:
+            self._requested.pop(str(path), None)
+
+    def start_polling(self) -> None:
+        """Retest in the background: reachable folders every :attr:`POLL_MS`, unreachable ones every
+        :attr:`INTERVAL_MS` (not with inline checks, which the tests drive by hand)."""
+        if self.synchronous or self._poll is not None:
+            return
+        self._poll = QTimer(self)
+        self._poll.setInterval(self.POLL_MS)
+        self._poll.timeout.connect(self._poll_due)
+        self._poll.start()
+
+    def _poll_due(self) -> None:
+        slack = 0.9  # a tick a little early still finds the answer due
+        self.refresh(self.state.due(self.POLL_MS / 1000 * slack, self.INTERVAL_MS / 1000 * slack))
+
     def recheck_unavailable(self) -> None:
-        self.check([p for p, ok in self.known.items() if not ok])
+        self.check(self.state.paths(ok=False))
 
     def recheck_all(self) -> None:
-        self.check(list(self.known))
+        self.check(self.state.paths())
 
     def remount(self, targets: dict[str, str], *, only_offline: bool = True) -> None:
         """Mount the network volumes of ``targets`` ({shortcut: URL}) again, then retest them.
@@ -1006,13 +1069,14 @@ class VolumeMonitor(QObject):
         for path, (url, dev) in found.items():
             self.volume_info.emit(path, url, dev)
         for path, ok in result.items():
-            previous = self.known.get(path)
+            self._requested.pop(path, None)
+            previous = self.state.set_path(path, ok)
             if previous != ok:
-                self.known[path] = ok
                 if previous is None:
                     self.availability_known.emit(path, ok)
                 if previous is not None or not ok:  # a first "available" answer is the default
                     self.availability_changed.emit(path, ok)
+        self.checked.emit(result)
 
 
 class WorkerThread:

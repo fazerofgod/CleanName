@@ -52,7 +52,7 @@ from PySide6.QtWidgets import (
 )
 
 from cleanname import __version__
-from cleanname.core import naming_format, volumes
+from cleanname.core import naming_format, volume_state, volumes
 from cleanname.core.cleanup import CleanupReport
 from cleanname.core.config import Settings, load_settings, save_settings
 from cleanname.core.executor import ExecutionReport
@@ -607,23 +607,24 @@ class MainWindow(QMainWindow):
         self.volumes.availability_changed.connect(self._on_availability_changed)
         self.volumes.volume_info.connect(self._on_volume_info)
         self.volumes.availability_known.connect(self._on_availability_known)
+        self.volumes.checked.connect(self._on_volumes_checked)
         self.volumes.remount_started.connect(self._on_remount_started)
         self.volumes.remount_finished.connect(self._on_remount_finished)
         self._startup_waiting: set[str] = set()  # shortcuts whose first reachability answer the startup check awaits
         self._manual_reconnect = False
+        self._remount_waiting: dict[str, str] = {}  # shortcut -> mount URL, until the monitor's first answer for it
+        self._remounted: set[str] = set()  # volumes already mounted again at this launch
         for path in self.session.bookmarks:
             record = self.shortcut_state.get(path)
             if record is not None:
                 self.volumes.hints[path] = record.dev
         self.session.is_origin_available = self._is_available  # cached answer: no disk call from a worker
         self.volumes.watch(lambda: self.volumes.recheck_all())
-        self._volume_timer = QTimer(self)
-        self._volume_timer.setInterval(VolumeMonitor.INTERVAL_MS)
-        self._volume_timer.timeout.connect(self.volumes.recheck_unavailable)
-        self._volume_timer.start()
+        self.volumes.start_polling()  # reachable shortcuts every 10 s, unreachable ones every 30 s
 
     def _is_available(self, path: str) -> bool:
-        """Last known reachability of a shortcut (never a disk call; unknown counts as available)."""
+        """Last known reachability of a shortcut, read from the monitor's cache: never a disk call (unknown
+        counts as available and is asked for in the background)."""
         return self.volumes.is_available(str(path))
 
     def _has_cache(self, path: str) -> bool:
@@ -632,13 +633,32 @@ class MainWindow(QMainWindow):
         return path in self._cached_at_launch or (self._is_available(path) and self.session.has_cache(path))
 
     def _launch_remount(self) -> None:
-        """Once per launch: mount again, silently, the network shortcuts that are not reachable."""
-        urls = {}
+        """Once per launch: mount again, silently, the network shortcuts the monitor finds unreachable. Its
+        first answer decides (:meth:`_on_volumes_checked`); the remount makes no probe of its own."""
         for path in self.session.bookmarks:
             record = self.shortcut_state.get(path)
             if record is not None and record.mount_url:
-                urls[path] = record.mount_url
-        self.volumes.remount(urls, only_offline=True)
+                self._remount_waiting[path] = record.mount_url
+        self._remount_down([p for p in self._remount_waiting if self.volumes.is_known(p)])  # answered already
+        self.volumes.refresh(list(self._remount_waiting))  # the others: asked, unless their check is on its way
+
+    @Slot(object)
+    def _on_volumes_checked(self, result: dict) -> None:
+        self._remount_down(list(result))
+
+    def _remount_down(self, paths: list[str]) -> None:
+        """Mount again, once per volume, the awaited shortcuts among ``paths`` that were found unreachable."""
+        down: dict[str, str] = {}
+        for path in paths:
+            url = self._remount_waiting.pop(path, None)
+            if url and volume_state.volume_key(path) not in self._remounted and not self.volumes.is_available(path):
+                down[path] = url
+        keys = {volume_state.volume_key(p) for p in down}
+        for path in [p for p in self._remount_waiting if volume_state.volume_key(p) in keys]:
+            down[path] = self._remount_waiting.pop(path)  # the volume's other shortcuts: tested again once it is mounted
+        self._remounted.update(keys)
+        if down:
+            self.volumes.remount(down, only_offline=False)
 
     def reconnect_shortcuts(self, paths: list[str]) -> None:
         """Reconnect action: mount the volumes of these shortcuts again (in the background)."""
@@ -683,7 +703,10 @@ class MainWindow(QMainWindow):
 
     @Slot(str, bool)
     def _on_availability_known(self, path: str, available: bool) -> None:
-        """First answer for a shortcut: the startup check that waited for it can go on."""
+        """First answer for a path: the startup check that waited for it can go on; a dropped one is sorted."""
+        if not self._closed and self._dropped_cache is not None and Path(path) in self._dropped_cache[0]:
+            self._dropped_cache = None  # folder or not: recomputed from the answer
+            self._update_actions()
         if path in self._startup_waiting:
             self._startup_waiting.discard(path)
             if not self._startup_waiting and not self._closed:
@@ -1212,10 +1235,16 @@ class MainWindow(QMainWindow):
         return lambda item: item.id in accepted
 
     def _dropped_dirs(self) -> list[Path]:
-        """Dropped folders; the answer is kept until the next task ends (no disk access on a repaint)."""
+        """Dropped folders; the answer is kept until the next task ends (no disk access on a repaint). On a
+        volume, a folder is what the monitor found reachable: asked in the background, left out until then."""
         paths = tuple(self.session.input_paths)
         if self._dropped_cache is None or self._dropped_cache[0] != paths:
-            self._dropped_cache = (paths, [p for p in paths if p.is_dir()])
+            old = self._dropped_cache[0] if self._dropped_cache else ()
+            self.volumes.forget([str(p) for p in old if p not in paths and volume_state.on_volume(p)])
+            dirs = [p for p in paths if volume_state.ui_is_dir(p, unknown=False)]
+            self._dropped_cache = (paths, dirs)
+            self.volumes.refresh([str(p) for p in paths if volume_state.on_volume(p) and not self.volumes.is_known(str(p))])
+            return list(self._dropped_cache[1] if self._dropped_cache else dirs)
         return list(self._dropped_cache[1])
 
     def _source_roots(self) -> list[Path] | None:
@@ -1709,7 +1738,7 @@ class MainWindow(QMainWindow):
         """Save folders as shortcuts (persisted in the settings); returns the ones that are new."""
         added = []
         for folder in folders:
-            if Path(folder).is_dir():
+            if volume_state.ui_is_dir(folder):  # on a volume: the monitor's answer, never a stat
                 key = str(Path(folder).expanduser().absolute())
                 if key not in self.session.bookmarks:
                     added.append(key)
@@ -1720,7 +1749,7 @@ class MainWindow(QMainWindow):
     def add_and_scan_shortcuts(self, folders: list[Path]) -> None:
         """Add folders, select the first one, scan the new ones (queued while busy) and index them."""
         new = self.add_shortcuts(folders)
-        first = next((str(Path(f).expanduser().absolute()) for f in folders if Path(f).is_dir()), None)
+        first = next((str(Path(f).expanduser().absolute()) for f in folders if volume_state.ui_is_dir(f)), None)
         self._queued_verify.extend(p for p in new if p not in self._queued_verify)
         if first is not None:
             self.shortcuts.select_path(first)  # a new shortcut is already queued: no second verification
@@ -2542,7 +2571,6 @@ class MainWindow(QMainWindow):
         def left() -> int:
             return max(0, int((deadline - time.monotonic()) * 1000))
 
-        self._volume_timer.stop()
         self.worker.abort()
         self._thread.quit()
         self._index_runner.request_stop()

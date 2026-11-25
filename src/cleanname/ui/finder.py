@@ -9,20 +9,23 @@ from pathlib import Path
 
 from PySide6.QtCore import QProcess
 
+from cleanname.core import volume_state
+
 log = logging.getLogger(__name__)
 
 
 def resolve_reveal_path(path: str | os.PathLike[str], fallbacks: Iterable[str | os.PathLike[str]] = ()) -> Path | None:
     """The path to show: ``path`` itself, else the first existing fallback (e.g. the source of a
     virtual group row's first child), else the nearest existing parent. ``lexists``: a broken
-    symlink is still shown, and a single stat keeps a network volume responsive."""
+    symlink is still shown. A path under /Volumes is never stat'ed here (UI thread): only one on a volume
+    known to be unreachable is refused, and Finder itself tells what it cannot show."""
     for candidate in (path, *fallbacks):
         p = Path(candidate)
-        if os.path.lexists(p):
+        if volume_state.ui_lexists(p):
             return p
     for candidate in (path, *fallbacks):
         for parent in Path(candidate).parents:
-            if parent != Path(parent.anchor) and os.path.lexists(parent):
+            if parent != Path(parent.anchor) and volume_state.ui_lexists(parent):
                 return parent
     return None
 
