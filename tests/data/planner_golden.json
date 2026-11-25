@@ -107,8 +107,6 @@
   "dirs_to_create": [
    "<root>/Movies",
    "<root>/TV",
-   "<root>/Movies/Dune (2021)",
-   "<root>/Movies/Gag Reel",
    "<root>/Movies/The Matrix (1999)",
    "<root>/TV/Breaking Bad",
    "<root>/Movies/The Matrix (1999)/Featurettes",
@@ -192,14 +190,13 @@
     ],
     "depends_on": false,
     "dirs": [
-     "<root>/Movies",
-     "<root>/Movies/Dune (2021)"
+     "<root>/Movies"
     ],
     "errors": [],
     "selected": true,
     "source": "<root>/dl/Dune.2021.2160p.BluRay-GRP.mkv",
     "state": "blocked",
-    "target": "<root>/Movies/Dune (2021)/Dune (2021).mkv",
+    "target": "<root>/Movies/Dune (2021).mkv",
     "type": "move",
     "warnings": []
    },
@@ -237,14 +234,13 @@
     ],
     "depends_on": false,
     "dirs": [
-     "<root>/Movies",
-     "<root>/Movies/Gag Reel"
+     "<root>/Movies"
     ],
     "errors": [],
     "selected": true,
     "source": "<root>/dl/The.Matrix.1999.1080p.BluRay.x264-GROUP/Gag Reel.mkv",
     "state": "blocked",
-    "target": "<root>/Movies/Gag Reel/Gag Reel.mkv",
+    "target": "<root>/Movies/Gag Reel.mkv",
     "type": "move",
     "warnings": [
      "year missing",

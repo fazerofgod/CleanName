@@ -4,6 +4,19 @@ All notable changes to CleanName are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-11-25
+
+### Changed
+- Organize mode: a movie no longer gets a folder of its own by default. A lone movie goes straight into the movies
+  root (`Movies/Title (Year).ext`). It gets a folder (`Movies/Title (Year)/...`) only when other files come with
+  it: a subtitle, a `.nfo`, artwork, an extra (featurette, behind the scenes...) or a sample. A folder that the
+  library already holds for that movie is still reused. Each movie decides for itself.
+  Not applied yet to the in-place organizer (`core/inplace.py`), which still builds one folder per movie.
+
+### Tests
+- Added `tests/test_movie_folders.py`; regenerated `tests/data/planner_golden.json` (only lone movies changed:
+  `Dune (2021)` and `Gag Reel` are no longer in a folder of their own).
+
 ## [0.2.0] - 2026-11-25
 
 ### Added

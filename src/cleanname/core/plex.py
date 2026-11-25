@@ -93,6 +93,7 @@ class _Resolved:
     folder: str
     title: str
     year: int | None
+    existing: bool = False  # the folder is one the library already holds
 
 
 def _fail(root: Path, message: str, review: bool = False) -> PlexTarget:
@@ -123,7 +124,7 @@ def _resolve(
         entry: LibraryEntry = match.entry
         target.traces.append(RuleTrace(
             "library-match", title, entry.folder_name, f"{kind} {match.kind}: existing folder reused"))
-        return _Resolved(entry.folder_name, entry.title, entry.year)
+        return _Resolved(entry.folder_name, entry.title, entry.year, existing=True)
     if match.kind == "ambiguous":
         names = ", ".join(repr(c.folder_name) for c in match.candidates)
         target.needs_review = True
@@ -201,9 +202,13 @@ def build_personal_name(stem: str, ext: str, settings: Settings) -> str:
 
 def build_movie_target(
     release: ReleaseInfo, ext: str, *, roots: LibraryRoots, library: LibraryIndex,
-    settings: Settings, version: str | None = None,
+    settings: Settings, version: str | None = None, with_folder: bool = True,
 ) -> PlexTarget:
-    """``<movies>/Title (Year)/Title (Year)[ {edition-X}][ - ptN][ - version].ext``."""
+    """``<movies>/Title (Year)/Title (Year)[ {edition-X}][ - ptN][ - version].ext``.
+
+    ``with_folder=False``: no folder of its own, the file goes straight into the movies root
+    (``<movies>/Title (Year)[ ...].ext``), unless the library already holds a folder for that movie.
+    """
     if not roots.movies:
         return _fail(Path(), "movies root is not configured")
     root = Path(roots.movies)
@@ -219,7 +224,11 @@ def build_movie_target(
         edition=rel.edition if settings.clean.keep_edition_tags else None,
         resolution=rel.resolution, source=rel.source, languages=rel.languages,
     ), part=rel.part, version=version)
-    target.folders = [res.folder]
+    if with_folder or res.existing:
+        target.folders = [res.folder]
+    else:
+        target.traces.append(RuleTrace("movie-no-folder", release.title or "", root.name,
+                                       "no associated file: placed directly in the movies root"))
     target.filename = _file_name(stem, ext, settings, target)
     _part_warning(rel.part, target)
     if res.year is None:
