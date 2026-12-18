@@ -13,13 +13,13 @@ L'application est en anglais ; cette documentation est en français.
 
 | Besoin | Commande |
 |---|---|
-| Double-clic depuis le Finder | `CleanName.command` (journal : `~/Library/Logs/CleanName/launcher.log`) |
+| Double-clic depuis le Finder | `_Run_CleanName.command` (journal : `~/Library/Logs/CleanName/launcher.log`) |
 | Terminal | `./run.sh` |
 | Préparer l'environnement sans lancer | `./run.sh --setup-only` |
 | Lancer les tests | `./run.sh --test` |
-| Construire une application | `scripts/build_app.sh` → `dist/CleanName.app` |
+| Construire l'application (`.dmg`) | `_Build_CleanName.command` (voir « Construire et publier ») |
 
-Au premier lancement, `run.sh` crée `.venv` et installe les dépendances (`pip install -e ".[dev]"`). `scripts/build_app.sh` construit l'application avec PyInstaller, puis exécute `dist/CleanName.app/Contents/MacOS/CleanName --self-test` et échoue si le code de sortie est non nul. Rien n'est copié dans `/Applications`.
+Au premier lancement, `run.sh` crée `.venv` et installe les dépendances (`pip install -e ".[dev]"`).
 
 Le second avis optionnel `neurelease` s'installe à part : `.venv/bin/pip install -e ".[neural]"`. Il n'est pas inclus dans l'application empaquetée (voir « Limites »).
 
@@ -127,10 +127,10 @@ Prérequis : Python 3.12 « universal2 » (installeur python.org) et Rosetta (po
 
 | Besoin | Commande |
 |---|---|
-| Construire les deux `.dmg` (double-clic) | `build_CleanName.command` → `dist/CleanName v<version> (Apple Silicon).dmg` et `(Intel).dmg` |
+| Construire les deux `.dmg` (double-clic) | `_Build_CleanName.command` → `dist/CleanName v<version> (Apple Silicon).dmg` et `(Intel).dmg` |
 | Une seule architecture | `bash packaging/build_app.sh` (Apple Silicon, dans `build/`) ou `bash packaging/build_app.sh --intel` (Rosetta, dans `build-intel/`) |
-| Publier une release GitHub (double-clic) | `publish_CleanName.command` (essai à blanc : `bash packaging/publish_release.sh --dry-run`) |
-| Signature Apple + notarisation (une fois) | `signature_Apple_CleanName.command` (compte Apple Developer requis) |
+| Commit + push, puis release GitHub proposée (double-clic) | `_PushGit_CleanName.command` (release seule à blanc : `bash packaging/publish_release.sh --dry-run`) |
+| Signature Apple + notarisation (une fois) | `_AppleSign_CleanName.command` (compte Apple Developer requis) |
 
 - La version vient de `pyproject.toml` (lue par `packaging/app.conf`) ; `src/cleanname/__init__.py` doit être identique, sinon le build s'arrête. Le build utilise `packaging/CleanName.spec` et un environnement `build*/.venv-build` par architecture (PySide6 6.12 : binaires compilés pour macOS 26 minimum, donc `MIN_OS="26.0"` dans `app.conf`).
 - Sans identité Developer ID, les `.dmg` sont signés « ad hoc » et non notarisés (un `Lisez-moi.txt` dans l'image explique l'ouverture). Avec elle, ils sont notarisés automatiquement.

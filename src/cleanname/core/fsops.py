@@ -12,6 +12,7 @@ import os
 import secrets
 import shutil
 import threading
+import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 
@@ -51,7 +52,9 @@ def is_case_only(src: Path, dst: Path) -> bool:
     """Same folder, names equal ignoring case, and both paths are the very same file."""
     if src.parent != dst.parent or src.name == dst.name:
         return False
-    if src.name.casefold() != dst.name.casefold():
+    # NFC first: a name read from SMB is often NFD while the planned name is NFC.
+    if (unicodedata.normalize("NFC", src.name).casefold()
+            != unicodedata.normalize("NFC", dst.name).casefold()):
         return False
     try:
         return os.path.samefile(src, dst)
@@ -140,7 +143,8 @@ def copy_verify_move(
         raise OSError(errno.EINVAL, "source is not a regular file", str(src))
     if os.path.lexists(dst):
         raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst))
-    size = src.stat().st_size
+    before = src.stat()
+    size = before.st_size
     if shutil.disk_usage(dst.parent).free < size + FREE_SPACE_MARGIN:
         raise OSError(errno.ENOSPC, "not enough free space on destination", str(dst.parent))
     partial = dst.parent / _partial_name(dst.name)
@@ -176,6 +180,9 @@ def copy_verify_move(
             if check.digest() != digest.digest():
                 raise OSError(errno.EIO, "checksum mismatch after copy", str(partial))
         _check_cancel(cancel)
+        now = src.stat()
+        if (now.st_size, now.st_mtime_ns) != (size, before.st_mtime_ns):
+            raise OSError(errno.EBUSY, "source changed during copy", str(src))
         rename_no_replace(partial, dst)
     except BaseException:
         try:
@@ -184,7 +191,15 @@ def copy_verify_move(
             pass
         raise
     _fsync_dir(dst.parent)
-    src.unlink()
+    try:
+        src.unlink()
+    except BaseException:
+        # Source cannot be removed (read-only share...): drop our verified copy so no duplicate is left.
+        try:
+            dst.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def make_dirs(path: Path, *, on_create: Callable[[Path], None] | None = None,

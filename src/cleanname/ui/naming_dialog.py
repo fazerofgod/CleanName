@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from cleanname.core import naming_format as nf
 from cleanname.core.config import CleanSettings, NamingSettings
+from cleanname.ui import style
 
 CUSTOM = "Custom"
 DEBOUNCE_MS = 300
@@ -79,7 +80,7 @@ class NamingDialog(QDialog):
 
         self.warning_label = QLabel()
         self.warning_label.setWordWrap(True)
-        self.warning_label.setStyleSheet("color: #b36b00;")
+        style.themed_label_color(self.warning_label, lambda t: t.orange)
         root.addWidget(self.warning_label)
         note = QLabel("Nothing is renamed here: use Apply in the main window afterwards.")
         note.setEnabled(False)
@@ -131,7 +132,7 @@ class NamingDialog(QDialog):
         preview.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         preview.setWordWrap(True)
         error = QLabel()
-        error.setStyleSheet("color: #c0392b;")
+        style.themed_label_color(error, lambda t: t.red)
         error.setWordWrap(True)
         error.hide()
         box.addWidget(preview)

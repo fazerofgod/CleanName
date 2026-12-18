@@ -27,7 +27,7 @@ from cleanname.core import cleanup_view as view
 from cleanname.core.history import HistoryStore
 from cleanname.core.session import Session
 from cleanname.ui import style
-from cleanname.ui.cleanup_dialog import WARNING_COLOR, TypedConfirmDialog
+from cleanname.ui.cleanup_dialog import TypedConfirmDialog
 from cleanname.ui.widgets import ApplyButton, ControlButton
 from cleanname.ui.workers import CleanupWorker, WorkerThread
 
@@ -83,7 +83,7 @@ class EmptyQuarantineDialog(QDialog):
         self.status_label = QLabel("Looking for quarantined files…")
         self.status_label.setWordWrap(True)
         self.warning_label = QLabel("Permanent — cannot be undone")
-        self.warning_label.setStyleSheet(f"color: {WARNING_COLOR}; font-weight: 600;")
+        style.themed_label_color(self.warning_label, lambda t: t.red, " font-weight: 600;")
         self.close_button = ControlButton("Close")
         self.empty_button = ApplyButton("Empty Quarantine…")
         self.empty_button.setEnabled(False)

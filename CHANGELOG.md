@@ -4,6 +4,27 @@ All notable changes to CleanName are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Non publié]
+
+### Fixed
+- Cross-volume move (`fsops.copy_verify_move`): a source modified during the copy (size or mtime changed) is
+  refused and left intact; when the source cannot be removed after the copy, the copy is removed so no duplicate
+  is left behind.
+- `fsops.is_case_only` compares NFC names, like the planner (which now reuses it): an NFD name read from SMB
+  with only a case change is renamed in two steps instead of failing with "target exists".
+- Error and warning texts in the Naming, Preferences, Clean Up and Quarantine dialogs use the theme's red/orange
+  (readable in dark mode); light-theme dimmed text reaches 5:1 contrast (was 3.7:1).
+- Undo Last Apply asks with named buttons ("Undo" / "Cancel"), Cancel by default.
+
+### Removed
+- Dead `core/availability.py`, the old `scripts/build_app.sh` and the empty `src/cleanname/.py`.
+
+### Changed
+- Root launchers renamed: `_Run_CleanName.command` (was `CleanName.command`), `_Build_CleanName.command`,
+  `_AppleSign_CleanName.command`; `publish_CleanName.command` replaced by `_PushGit_CleanName.command`
+  (commit + push, then optional GitHub release). Added `handover_CleanName.md` and
+  `packaging/create_signing_identity.sh`.
+
 ## [0.3.0] - 2026-11-25
 
 ### Changed

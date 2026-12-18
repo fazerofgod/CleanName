@@ -99,6 +99,49 @@ def test_rename_case_only(tmp_path: Path) -> None:
     assert not [p for p in tmp_path.iterdir() if p.name.startswith(fsops.TMP_PREFIX)]
 
 
+def test_case_only_rename_of_an_nfd_name(tmp_path: Path) -> None:
+    if not _case_insensitive(tmp_path):
+        pytest.skip("case-sensitive filesystem")
+    src = _write(tmp_path / "e\u0301cole.mkv", b"E")  # NFD, as often read from SMB
+    dst = tmp_path / "\u00c9cole.mkv"  # NFC with an upper-case first letter
+    assert fsops.is_case_only(src, dst)
+    fsops.rename_no_replace(src, dst)
+    assert dst.read_bytes() == b"E"
+
+
+def test_copy_verify_move_refuses_a_source_changed_during_copy(tmp_path: Path) -> None:
+    src = _write(tmp_path / "a" / "movie.mkv", b"x" * 10)
+    dst = tmp_path / "b" / "movie.mkv"
+    dst.parent.mkdir()
+
+    def touch(copied: int, size: int) -> None:
+        if copied == size:  # the source is still being written by someone else
+            os.utime(src, ns=(1, 10**18))
+
+    with pytest.raises(OSError, match="source changed"):
+        fsops.copy_verify_move(src, dst, progress=touch)
+    assert src.read_bytes() == b"x" * 10
+    assert list(dst.parent.iterdir()) == []
+
+
+def test_copy_verify_move_leaves_no_duplicate_when_source_cannot_be_removed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    src = _write(tmp_path / "a" / "movie.mkv", b"M")
+    dst = tmp_path / "b" / "movie.mkv"
+    dst.parent.mkdir()
+    real_unlink = Path.unlink
+
+    def unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == src:
+            raise PermissionError(errno.EACCES, "read-only share", str(self))
+        real_unlink(self, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(PermissionError):
+        fsops.copy_verify_move(src, dst)
+    assert src.read_bytes() == b"M"
+    assert list(dst.parent.iterdir()) == []
+
 def test_copy_verify_move_success_preserves_content_and_mtime(tmp_path: Path) -> None:
     src = _write(tmp_path / "src.bin", os.urandom(50_000))
     os.utime(src, ns=(1_600_000_000_000_000_000, 1_600_000_000_000_000_000))

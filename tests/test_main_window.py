@@ -348,7 +348,7 @@ def test_apply_end_to_end_then_undo(window: MainWindow, qtbot, tmp_path: Path, d
     assert message.startswith("Renamed ") and message.endswith(" items · Undo ⌘Z")
     assert window.apply_button.text() == "Nothing to apply" and not window.apply_button.isEnabled()
 
-    monkeypatch.setattr(window, "_ask", lambda title, text: asked.append(text) or True)
+    monkeypatch.setattr(window, "_ask", lambda title, text, confirm="": asked.append(text) or True)
     asked: list[str] = []
     with wait_worker(qtbot, window.worker.undo_finished):
         window.act_undo.trigger()
@@ -368,7 +368,7 @@ def test_undo_declined_or_nothing_to_undo(window: MainWindow, qtbot, tmp_path: P
         window.apply()
     _idle(window, qtbot)
     snapshot = file_contents(dl)
-    monkeypatch.setattr(window, "_ask", lambda title, text: False)
+    monkeypatch.setattr(window, "_ask", lambda title, text, confirm="": False)
     window.undo_last()
     assert not window.is_busy and file_contents(dl) == snapshot
 
@@ -442,7 +442,7 @@ def test_remove_from_list_does_not_touch_disk(window: MainWindow, qtbot, tmp_pat
 def test_limit_exceeded_asks_then_rescans(window: MainWindow, qtbot, dl: Path, monkeypatch) -> None:
     window.settings.scan.max_items = 3
     questions: list[str] = []
-    monkeypatch.setattr(window, "_ask", lambda title, text: questions.append(text) or True)
+    monkeypatch.setattr(window, "_ask", lambda title, text, confirm="": questions.append(text) or True)
     with wait_worker(qtbot, window.worker.finished):
         window.add_paths([dl])
     qtbot.waitUntil(lambda: not window.is_busy and len(window.session.items) > 3, timeout=30000)
@@ -451,7 +451,7 @@ def test_limit_exceeded_asks_then_rescans(window: MainWindow, qtbot, dl: Path, m
 
 def test_limit_exceeded_declined_adds_nothing(window: MainWindow, qtbot, dl: Path, monkeypatch) -> None:
     window.settings.scan.max_items = 3
-    monkeypatch.setattr(window, "_ask", lambda title, text: False)
+    monkeypatch.setattr(window, "_ask", lambda title, text, confirm="": False)
     with wait_worker(qtbot, window.worker.finished):
         window.add_paths([dl])
     _idle(window, qtbot)

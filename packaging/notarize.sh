@@ -84,7 +84,7 @@ not_notarized_warning() {
   ⚠ APP NON NOTARISÉE PAR APPLE
     Sur ce Mac elle s'ouvre normalement. Sur un autre Mac, après un téléchargement (Safari, NAS…),
     macOS affichera « Apple ne peut pas vérifier qu'il ne contient pas de logiciels malveillants ».
-    Pour que cela n'arrive plus : double-cliquez sur « signature_Apple_CleanName.command »
+    Pour que cela n'arrive plus : double-cliquez sur « _AppleSign_CleanName.command »
     (compte Apple Developer requis, une seule fois), puis relancez le build.
     En attendant, sur l'autre Mac : voir « Lisez-moi.txt » dans l'image disque.
 TXT

@@ -196,7 +196,7 @@ dmg_version() {
 }
 
 if [[ $VIRTUAL -eq 0 ]]; then
-  for f in "$LOCAL_ARM" "$LOCAL_INTEL"; do [[ -f "$f" ]] || die "image manquante : $f (lancez build_CleanName.command)."; done
+  for f in "$LOCAL_ARM" "$LOCAL_INTEL"; do [[ -f "$f" ]] || die "image manquante : $f (lancez _Build_CleanName.command)."; done
   for f in "$LOCAL_ARM" "$LOCAL_INTEL"; do
     v="$(dmg_version "$f")"
     [[ "$v" == "$VERSION" ]] || die "$(basename "$f") contient la version « $v » (pyproject.toml : $VERSION). Reconstruisez les deux images."

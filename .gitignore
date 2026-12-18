@@ -9,6 +9,6 @@ dist/
 .coverage
 htmlcov/
 
-# Packaging (build_CleanName.command)
+# Packaging (_Build_CleanName.command)
 build-intel/
 *.dmg

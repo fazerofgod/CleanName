@@ -70,5 +70,5 @@ else
 fi
 
 echo
-echo "C'est prêt : chaque build (build_CleanName.command) signera, notarisera et agrafera"
+echo "C'est prêt : chaque build (_Build_CleanName.command) signera, notarisera et agrafera"
 echo "automatiquement les deux versions. Plus aucune alerte de sécurité sur les autres Mac."

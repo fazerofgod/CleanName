@@ -181,7 +181,7 @@ def _make_theme(dark: bool) -> Theme:
     window, text = QColor("#F5F5F7"), QColor("#1D1D1F")
     return Theme(
         dark=False, accent=QColor(ACCENT_LIGHT), accent_hover=QColor("#0A6CE0"),
-        accent_pressed=QColor("#0559C0"), text=text, dim=blend(text, window, 0.45),
+        accent_pressed=QColor("#0559C0"), text=text, dim=blend(text, window, 0.35),
         window=window, sidebar=QColor("#EEEEF1"), base=QColor("#FFFFFF"),
         header_top=QColor("#FCFCFD"), header_bottom=QColor("#F1F1F4"),
         separator=_rgba(0, 0, 0, 0.10),
@@ -698,6 +698,11 @@ class ThemeWatcher(ThemeHook):
 
     def __init__(self, widget: QWidget, build: Callable[[Theme], str]) -> None:
         super().__init__(widget, lambda theme: widget.setStyleSheet(build(theme)))
+
+
+def themed_label_color(label: QWidget, pick: Callable[[Theme], QColor], extra: str = "") -> None:
+    """Colour ``label`` text with ``pick(theme)``, following light/dark switches."""
+    ThemeHook(label, lambda t: label.setStyleSheet(f"color: {css(pick(t))};{extra}"))
 
 
 # -- vector status icons -------------------------------------------------------------------------

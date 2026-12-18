@@ -277,7 +277,7 @@ sign_app() {
       echo "Ticket agrafé : Gatekeeper accepte l'app même hors ligne."
     else
       echo "Profil de notarisation « $NOTARY_PROFILE » absent ou refusé : app signée mais NON notarisée."
-      echo "  Pour le créer : signature_Apple_CleanName.command (ou bash packaging/setup_notarization.sh)."
+      echo "  Pour le créer : _AppleSign_CleanName.command (ou bash packaging/setup_notarization.sh)."
     fi
     return
   fi

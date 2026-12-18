@@ -6,7 +6,7 @@
 # Prérequis : Rosetta et un Python 3.12 universal2 (installeur python.org).
 # Options transmises à packaging/build_app.sh : --install, --no-dmg
 # Signature Apple : si ce Mac a un certificat Developer ID et un profil de notarisation
-# (signature_Apple_CleanName.command, une fois), les deux versions sont notarisées automatiquement.
+# (_AppleSign_CleanName.command, une fois), les deux versions sont notarisées automatiquement.
 cd "$(dirname "$0")" || exit 1
 pause() { read -r -p "Appuyez sur Entrée pour fermer…" _; }
 # shellcheck source=/dev/null
@@ -46,7 +46,7 @@ report "Intel" $intel
 if [[ $arm -eq 0 || $intel -eq 0 ]]; then
   echo "   Transmettez le .dmg tel quel (jamais le .app seul : il arriverait « endommagé »)."
   if [[ $notarized -eq 0 ]]; then
-    echo "   Pour supprimer l'alerte pour de bon : signature_Apple_CleanName.command (compte Apple"
+    echo "   Pour supprimer l'alerte pour de bon : _AppleSign_CleanName.command (compte Apple"
     echo "   Developer requis, une seule fois), puis relancez ce build. En attendant : Lisez-moi.txt du .dmg."
   fi
   open dist 2>/dev/null || true

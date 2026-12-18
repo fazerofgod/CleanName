@@ -8,7 +8,7 @@ from cleanname import __version__
 from cleanname.app import main
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS = [ROOT / "run.sh", ROOT / "CleanName.command"]
+SCRIPTS = [ROOT / "run.sh", ROOT / "_Run_CleanName.command"]
 
 
 def test_self_test(capsys):

@@ -2460,11 +2460,14 @@ class MainWindow(QMainWindow):
         notes = self._pending_message.rstrip(".")
         self._pending_message = f"{summary} · {notes[:1].lower()}{notes[1:]}" if notes else summary
 
-    def _ask(self, title: str, text: str) -> bool:
-        answer = QMessageBox.question(self, title, text,
-                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                      QMessageBox.StandardButton.Yes)
-        return answer == QMessageBox.StandardButton.Yes
+    def _ask(self, title: str, text: str, confirm: str = "Continue") -> bool:
+        box = QMessageBox(QMessageBox.Icon.Question, title, text, parent=self)
+        yes = box.addButton(confirm, QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() is yes
 
     def _show_error(self, text: str) -> None:
         QMessageBox.critical(self, "CleanName", text)
@@ -2528,7 +2531,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Nothing to undo.", 6000)
             return
         count = batch.counts.get("done", 0)
-        if not self._ask("Undo Last Apply", f"Undo the last Apply ({_plural(count, 'operation')})?"):
+        if not self._ask("Undo Last Apply", f"Undo the last Apply ({_plural(count, 'operation')})?", "Undo"):
             return
         self._executing = True
         self._begin_task("Undoing")

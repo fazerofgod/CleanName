@@ -102,7 +102,7 @@ class PreferencesDialog(QDialog):
         self.tabs.addTab(self._parsing_tab(), "Parsing")
         self.tabs.addTab(self._cleanup_tab(), "Cleanup")
         self.error_label = QLabel()
-        self.error_label.setStyleSheet("color: #c0392b;")
+        style.themed_label_color(self.error_label, lambda t: t.red)
         self.error_label.setWordWrap(True)
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.RestoreDefaults | QDialogButtonBox.StandardButton.Cancel
@@ -213,7 +213,7 @@ class PreferencesDialog(QDialog):
         self.cleanup_mode_note.setWordWrap(True)
         self.cleanup_action_combo = _combo(_CLEANUP_ACTIONS)
         self.cleanup_action_warning = QLabel("Permanent — cannot be undone")
-        self.cleanup_action_warning.setStyleSheet("color: #d93025; font-weight: 600;")
+        style.themed_label_color(self.cleanup_action_warning, lambda t: t.red, " font-weight: 600;")
         self.cleanup_depth_spin = QSpinBox()
         self.cleanup_depth_spin.setRange(0, 100)
         self.cleanup_depth_spin.setSpecialValueText("0 (unlimited)")

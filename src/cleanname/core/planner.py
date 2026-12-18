@@ -15,6 +15,7 @@ from cleanname.core.analysis import sidecar_follows, sidecar_name_for
 from cleanname.core.associations import split_sidecar_suffix
 from cleanname.core.config import LibraryRoots, ExtensionSettings, Settings
 from cleanname.core.formatting import format_sidecar_name
+from cleanname.core.fsops import is_case_only
 from cleanname.core.library import LibraryIndex
 from cleanname.core.models import (
     Conflict,
@@ -501,19 +502,6 @@ def _sidecar_op(video: MediaItem, sidecar: MediaItem, video_dest: Path | None,
 
 # -- validation ---------------------------------------------------------------------------------
 
-def _same_file(a: Path, b: Path) -> bool:
-    try:
-        return os.path.samefile(a, b)
-    except OSError:
-        return False
-
-
-def _is_case_only(source: Path, target: Path) -> bool:
-    """Same folder, names equal ignoring case, and both paths are the very same file."""
-    return (source.parent == target.parent and source.name != target.name
-            and _nfc(source.name).casefold() == _nfc(target.name).casefold()
-            and _same_file(source, target))
-
 
 def _under(path: str, root: str) -> bool:
     return Path(path).is_relative_to(Path(root))
@@ -574,7 +562,7 @@ def revalidate(plan: OperationPlan, settings: Settings, *, roots: LibraryRoots |
             op.conflicts.append(Conflict(ConflictKind.SOURCE_MISSING, f"source no longer exists: {source}"))
 
         if probe.lexists(target):
-            if _is_case_only(source, target):
+            if is_case_only(source, target):
                 op.warnings.append(CASE_ONLY_WARNING)
             else:
                 op.conflicts.append(Conflict(ConflictKind.TARGET_EXISTS, f"target already exists: {target}"))

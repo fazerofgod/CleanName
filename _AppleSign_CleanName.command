@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Double-clic, une seule fois : prépare la signature « Developer ID » et la notarisation Apple, pour que les
-# apps construites par build_CleanName.command s'ouvrent sur tous les Mac sans alerte de sécurité.
+# apps construites par _Build_CleanName.command s'ouvrent sur tous les Mac sans alerte de sécurité.
 cd "$(dirname "$0")" || exit 1
 bash packaging/setup_notarization.sh; rc=$?
 [[ $rc -eq 0 ]] || echo "❌ Configuration incomplète (code $rc)."

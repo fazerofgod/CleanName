@@ -46,7 +46,6 @@ from cleanname.ui.widgets import ApplyButton, ControlButton, ElidedLabel, Segmen
 from cleanname.ui.workers import CleanupActivity, CleanupWorker, WorkerThread
 
 DELETE_WORD = "delete"
-WARNING_COLOR = "#d93025"
 MAX_LOG_LINES = 3000
 _COLUMNS = ["Name", "Location", "Size", "Rule", "Action"]
 _REPORT_COLUMNS = ["Name", "Location", "Status", "Message"]
@@ -73,7 +72,7 @@ class TypedConfirmDialog(QDialog):
         self.text_label = QLabel(text)
         self.text_label.setWordWrap(True)
         self.warning_label = QLabel("Permanent — cannot be undone")
-        self.warning_label.setStyleSheet(f"color: {WARNING_COLOR}; font-weight: 600;")
+        style.themed_label_color(self.warning_label, lambda t: t.red, " font-weight: 600;")
         self.edit = QLineEdit()
         self.edit.setPlaceholderText(f"Type “{DELETE_WORD}” to confirm")
         self.cancel_button = ControlButton("Cancel")
@@ -316,7 +315,7 @@ class CleanupDialog(QDialog):
         self.action_control.set_current(_ACTIONS.index(self.action))
         self.action_control.selected.connect(lambda i: self.set_action(_ACTIONS[i]))
         self.warning_label = QLabel("Permanent — cannot be undone")
-        self.warning_label.setStyleSheet(f"color: {WARNING_COLOR}; font-weight: 600;")
+        style.themed_label_color(self.warning_label, lambda t: t.red, " font-weight: 600;")
         self.close_button = ControlButton("Close")
         self.clean_button = ApplyButton("Clean 0 Files")
         self.clean_button.setEnabled(False)
