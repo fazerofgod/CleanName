@@ -39,12 +39,26 @@ from PySide6.QtWidgets import (
 from cleanname.ui import style
 
 
-class ControlButton(QPushButton):
+class _NamedButton(QPushButton):
+    """Painted button: the accessible name follows the text (or the tooltip for glyph-only buttons)."""
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        super().setText(text)
+        self.setAccessibleName(text)
+
+    def setToolTip(self, tip: str) -> None:  # noqa: N802
+        super().setToolTip(tip)
+        if not self.text():
+            self.setAccessibleName(tip)
+
+
+class ControlButton(_NamedButton):
     """Gradient button painted by the design (text or a vector glyph: menu, plus, minus)."""
 
     def __init__(self, text: str = "", *, glyph: str | None = None, size: int | None = None,
                  radius: float = style.CONTROL_RADIUS, parent: QWidget | None = None) -> None:
         super().__init__(text, parent)
+        self.setAccessibleName(text)
         self._glyph = glyph
         self._radius = radius
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -78,11 +92,12 @@ class ControlButton(QPushButton):
         p.end()
 
 
-class ApplyButton(QPushButton):
+class ApplyButton(_NamedButton):
     """Blue pill with a gradient and a bluish shadow; semi-bold white text."""
 
     def __init__(self, text: str = "Apply", parent: QWidget | None = None) -> None:
         super().__init__(text, parent)
+        self.setAccessibleName(text)
         font = QFont(self.font())
         font.setWeight(QFont.Weight.DemiBold)
         self.setFont(font)
@@ -178,11 +193,12 @@ class SearchField(QLineEdit):
         super().paintEvent(event)
 
 
-class _SegmentButton(QPushButton):
+class _SegmentButton(_NamedButton):
     """Checkable label of the segmented control (the control paints the background)."""
 
     def __init__(self, text: str, parent: QWidget | None = None) -> None:
         super().__init__(text, parent)
+        self.setAccessibleName(text)
         self.setCheckable(True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -214,6 +230,7 @@ class SegmentedControl(QWidget):
     def __init__(self, labels: list[str], parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("segmented")
+        self.setAccessibleName("View")
         self.setFixedHeight(style.CONTROL_HEIGHT)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(2, 2, 2, 3)

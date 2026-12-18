@@ -636,6 +636,8 @@ class MainWindow(QMainWindow):
         self.dock = QDockWidget("Details", self)
         self.dock.setObjectName("detailsDock")
         self.dock.setWidget(self.details)
+        self.setTabOrder(self.shortcuts.list, self.tree)
+        self.setTabOrder(self.tree, self.details)
         self.dock.setAllowedAreas(Qt.DockWidgetArea.RightDockWidgetArea)
         self.dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)

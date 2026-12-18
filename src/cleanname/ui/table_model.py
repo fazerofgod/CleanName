@@ -995,6 +995,8 @@ class FileTreeModel(QAbstractItemModel):
             if key != COL_ORIGINAL:
                 return None
             return self.check_state_of_items([item])
+        if role == Qt.ItemDataRole.AccessibleTextRole and key == COL_STATUS:  # status is colour + text
+            return self.data(index, Qt.ItemDataRole.DisplayRole)
         if role == Qt.ItemDataRole.DisplayRole:
             if key == COL_STATUS and item.id in self.session.pending_check:
                 return PENDING_CHECK_LABEL

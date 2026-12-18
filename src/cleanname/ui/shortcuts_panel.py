@@ -266,6 +266,7 @@ class ShortcutsPanel(QWidget):
             head.setData(MissingRole, False)
             head.setIcon(folder_icon)
             head.setToolTip("Every shortcut")
+            head.setData(Qt.ItemDataRole.AccessibleTextRole, ALL_LABEL)
             self.list.addItem(head)
             for path in paths:
                 item = QListWidgetItem(Path(path).name or path)
@@ -274,6 +275,9 @@ class ShortcutsPanel(QWidget):
                 item.setData(MissingRole, path in missing)
                 item.setIcon(alert if path in missing else folder_icon)
                 item.setToolTip(tooltips.get(path) or (f"{path} (offline)" if path in missing else path))
+                item.setData(Qt.ItemDataRole.AccessibleTextRole, item.text())
+                item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, "offline" if path in missing else
+                             (f"{badges[path]} to rename" if badges.get(path) else ""))
                 self.list.addItem(item)
         finally:
             self.list.blockSignals(False)

@@ -123,6 +123,7 @@ class SunburstChart(QWidget):
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.valueChanged.connect(self._on_fade)
         self._anim.finished.connect(self._end_fade)
+        self.setAccessibleName("Folder sizes")
         style.ThemeHook(self, lambda _t: self._invalidate_pixmap())
 
     # -- data and zoom -----------------------------------------------------------------------
@@ -191,6 +192,8 @@ class SunburstChart(QWidget):
             kids = self._stack[0].children
             self._hue_count = max(len(kids), 1)
             self._hues = {id(c): i for i, c in enumerate(kids)}
+        node = self.current
+        self.setAccessibleDescription(f"{node.name}, {human_size(node.size)}" if node else "No folder")
         self._mouse_hl = self._row_hl = None
         self._paths = []
         self._paths_size = QSize()
@@ -616,6 +619,7 @@ class SizeList(QListWidget):
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, row)
             item.setToolTip(f"{row.name} — {human_size(row.size)}")
+            item.setData(Qt.ItemDataRole.AccessibleTextRole, f"{row.name}, {human_size(row.size)}, {row.percent}")
             self.addItem(item)
         self.scrollToTop()
 
