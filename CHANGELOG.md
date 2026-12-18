@@ -15,11 +15,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Error and warning texts in the Naming, Preferences, Clean Up and Quarantine dialogs use the theme's red/orange
   (readable in dark mode); light-theme dimmed text reaches 5:1 contrast (was 3.7:1).
 - Undo Last Apply asks with named buttons ("Undo" / "Cancel"), Cancel by default.
+- A subtitle with exactly the video's stem (`Dr.No.srt` next to `Dr.No.mkv`) follows its video; the last word
+  was read as a language (`No` = Norwegian, `Man`...) and the subtitle stayed unlinked.
+- Invisible format marks (zero-width space, LRM/RLM, bidi overrides such as U+202E, BOM) are removed from names;
+  ZWJ/ZWNJ are kept.
+
+### Added
+- Accessibility: painted buttons and segments expose their text (or tooltip) to VoiceOver; status cells, shortcut
+  items (offline, "N to rename") and the sizes view (chart and list rows) have accessible text; explicit tab
+  order shortcuts → table → details.
 
 ### Removed
 - Dead `core/availability.py`, the old `scripts/build_app.sh` and the empty `src/cleanname/.py`.
 
 ### Changed
+- `core/library_index.LibraryIndex` renamed `FolderIndex` (`core/library.LibraryIndex` is the in-memory matcher).
 - Root launchers renamed: `_Run_CleanName.command` (was `CleanName.command`), `_Build_CleanName.command`,
   `_AppleSign_CleanName.command`; `publish_CleanName.command` replaced by `_PushGit_CleanName.command`
   (commit + push, then optional GitHub release). Added `handover_CleanName.md` and

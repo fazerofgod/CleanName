@@ -126,8 +126,12 @@ def associate(items: list[MediaItem]) -> None:
         stem = path.stem
         base, info = split_sidecar_suffix(stem) if is_sub else (stem, SidecarInfo())
 
-        # a) same folder, same base stem
-        same = [v for v in by_dir.get(path.parent, []) if _key(v.source.stem) == _key(base)]
+        # a) same folder, same base stem; the full stem first, so Dr.No.srt next to Dr.No.mkv is not "Dr" in Norwegian
+        same = [v for v in by_dir.get(path.parent, []) if _key(v.source.stem) == _key(stem)] if is_sub else []
+        if same:
+            info = SidecarInfo()
+        else:
+            same = [v for v in by_dir.get(path.parent, []) if _key(v.source.stem) == _key(base)]
         if same:
             _link(item, same[0], info, "a", CONF_SAME_STEM)
             continue

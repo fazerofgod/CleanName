@@ -82,3 +82,11 @@ def test_images_only_rule_a_and_orphans() -> None:
     orphan = _item("/x/lonely.srt", FileRole.SUBTITLE)
     associate([video, poster, orphan])
     assert poster.parent_id is None and orphan.parent_id is None and not video.linked_ids
+
+
+def test_rule_a_full_stem_wins_over_a_language_lookalike() -> None:
+    video = _item("/d/Dr.No.mkv", FileRole.VIDEO)
+    sub = _item("/d/Dr.No.srt", FileRole.SUBTITLE)
+    associate([video, sub])
+    assert sub.parent_id == video.id
+    assert sub.sidecar is not None and sub.sidecar.lang is None

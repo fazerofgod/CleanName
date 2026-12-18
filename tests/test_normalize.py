@@ -77,3 +77,8 @@ def test_truncate_name_ascii_and_accents() -> None:
 ])
 def test_split_extension(name: str, is_dir: bool, expected: tuple[str, str]) -> None:
     assert split_extension(name, is_dir, KNOWN) == expected
+
+
+def test_sanitize_component_drops_invisible_format_marks() -> None:
+    assert sanitize_component("Film\u200b\u202egpj\ufeff.mkv") == "Filmgpj.mkv"
+    assert sanitize_component("\U0001F468\u200d\U0001F469") == "\U0001F468\u200d\U0001F469"  # ZWJ emoji kept

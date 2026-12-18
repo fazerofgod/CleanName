@@ -25,7 +25,9 @@ SMALL_WORDS: frozenset[str] = frozenset({
 #: Elided prefixes kept in lower case (``d'Amélie``).
 _ELISION_PREFIXES: frozenset[str] = frozenset({"d", "l", "j", "qu", "c", "n", "s", "m", "t"})
 _ROMAN = re.compile(r"^(?:II|III|IV|V|VI|VII|VIII|IX|X|XI|XII|XIII|XIV|XV|XVI|XVII|XVIII|XIX|XX)$", re.I)
-_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# C0/C1 controls plus invisible format marks (zero-width space, LRM/RLM, bidi embeddings/overrides/isolates, BOM);
+# ZWJ/ZWNJ are kept: emoji sequences and Persian/Indic scripts need them.
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 _PORTABLE_FORBIDDEN = re.compile(r"[?*<>|]")
 
 
