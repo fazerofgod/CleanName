@@ -16,7 +16,7 @@ from PySide6.QtCore import QFileSystemWatcher, QObject, Qt, QThread, QTimer, Sig
 from cleanname.core import volume_state, volumes
 from cleanname.core.cleanup import CleanupReport, quarantine_roots, list_quarantine
 from cleanname.core.history import HistoryStore
-from cleanname.core.library_index import IndexResult, LibraryIndex
+from cleanname.core.library_index import IndexResult, FolderIndex
 from cleanname.core.models import FileRole, MediaItem
 from cleanname.core.planner import PlanCancelled
 from cleanname.core.progressive import PROGRESSIVE_MIN_ITEMS
@@ -959,7 +959,7 @@ class IndexWorker(QObject):
     """Walks the shortcut folders into the library index, on its own thread.
 
     It never touches the ``Session`` or its items: it only reads the shortcut paths it is given and
-    writes the (thread-safe) :class:`LibraryIndex`. Call :meth:`index` and :meth:`cancel` from the UI thread.
+    writes the (thread-safe) :class:`FolderIndex`. Call :meth:`index` and :meth:`cancel` from the UI thread.
     """
 
     progress = Signal(str, int, str)  # shortcut, entries so far, current path (at most every 0.1 s)
@@ -970,8 +970,8 @@ class IndexWorker(QObject):
 
     _request_index = Signal(object)
 
-    def __init__(self, index: LibraryIndex, parent: QObject | None = None, *,
-                 diff_of: Callable[[str, LibraryIndex], object] | None = None) -> None:
+    def __init__(self, index: FolderIndex, parent: QObject | None = None, *,
+                 diff_of: Callable[[str, FolderIndex], object] | None = None) -> None:
         super().__init__(parent)
         self.index_store = index
         self._diff_of = diff_of  # compares the fresh index with the analysis cache (read-only)

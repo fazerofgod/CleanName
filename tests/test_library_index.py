@@ -11,14 +11,14 @@ import pytest
 
 from cleanname.core.config import Settings, app_support_dir
 from cleanname.core.history import HistoryStore
-from cleanname.core.library_index import LibraryIndex
+from cleanname.core.library_index import FolderIndex
 from cleanname.core.session import Session
 from helpers import build_plex_tree, make_tree
 
 
 @pytest.fixture
-def idx(tmp_path: Path) -> LibraryIndex:
-    index = LibraryIndex(tmp_path / "state" / "index.sqlite")
+def idx(tmp_path: Path) -> FolderIndex:
+    index = FolderIndex(tmp_path / "state" / "index.sqlite")
     yield index
     index.close()
 
@@ -36,11 +36,11 @@ def write(path: Path, size: int) -> None:
 
 
 def test_default_path_is_isolated_by_cleanname_home() -> None:
-    assert LibraryIndex().path == app_support_dir() / "library_index.sqlite"
-    assert "cleanname_home" in str(LibraryIndex().path)
+    assert FolderIndex().path == app_support_dir() / "library_index.sqlite"
+    assert "cleanname_home" in str(FolderIndex().path)
 
 
-def test_baseline_then_new_then_removed(idx: LibraryIndex, shortcut: Path) -> None:
+def test_baseline_then_new_then_removed(idx: FolderIndex, shortcut: Path) -> None:
     first = idx.index_shortcut(shortcut)
     assert first.complete and first.diff.baseline and first.diff.empty
     assert first.entries == 8  # 4 files + folders a, a/sub, b, empty
@@ -61,7 +61,7 @@ def test_baseline_then_new_then_removed(idx: LibraryIndex, shortcut: Path) -> No
     assert summary.complete and summary.entries == fourth.entries and summary.errors == 0
 
 
-def test_hidden_cleanname_and_symlinks_are_ignored(idx: LibraryIndex, tmp_path: Path) -> None:
+def test_hidden_cleanname_and_symlinks_are_ignored(idx: FolderIndex, tmp_path: Path) -> None:
     root = tmp_path / "lib"
     make_tree(root, ["real.mkv", ".hidden", ".cleanname-quarantine/x.mkv", ".git/config"])
     outside = tmp_path / "outside"
@@ -72,7 +72,7 @@ def test_hidden_cleanname_and_symlinks_are_ignored(idx: LibraryIndex, tmp_path: 
     assert idx.relpaths(root) == {"real.mkv"} and result.total_size == 0
 
 
-def test_hard_links_counted_once_in_total(idx: LibraryIndex, tmp_path: Path) -> None:
+def test_hard_links_counted_once_in_total(idx: FolderIndex, tmp_path: Path) -> None:
     root = tmp_path / "lib"
     write(root / "a.bin", 1000)
     os.link(root / "a.bin", root / "b.bin")
@@ -83,7 +83,7 @@ def test_hard_links_counted_once_in_total(idx: LibraryIndex, tmp_path: Path) -> 
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permissions")
-def test_unreadable_folder_is_an_error_not_a_crash(idx: LibraryIndex, shortcut: Path) -> None:
+def test_unreadable_folder_is_an_error_not_a_crash(idx: FolderIndex, shortcut: Path) -> None:
     idx.index_shortcut(shortcut)
     locked = shortcut / "a"
     locked.chmod(0)
@@ -96,7 +96,7 @@ def test_unreadable_folder_is_an_error_not_a_crash(idx: LibraryIndex, shortcut: 
     assert idx.summary(shortcut).errors >= 1
 
 
-def test_missing_root_keeps_previous_index(idx: LibraryIndex, shortcut: Path, tmp_path: Path) -> None:
+def test_missing_root_keeps_previous_index(idx: FolderIndex, shortcut: Path, tmp_path: Path) -> None:
     idx.index_shortcut(shortcut)
     before = idx.relpaths(shortcut)
     moved = tmp_path / "gone"
@@ -106,7 +106,7 @@ def test_missing_root_keeps_previous_index(idx: LibraryIndex, shortcut: Path, tm
     assert idx.relpaths(shortcut) == before and idx.summary(shortcut) is not None
 
 
-def test_cancelled_walk_changes_nothing(idx: LibraryIndex, shortcut: Path) -> None:
+def test_cancelled_walk_changes_nothing(idx: FolderIndex, shortcut: Path) -> None:
     idx.index_shortcut(shortcut)
     before = idx.relpaths(shortcut)
     make_tree(shortcut, ["more/x.mkv"])
@@ -116,7 +116,7 @@ def test_cancelled_walk_changes_nothing(idx: LibraryIndex, shortcut: Path) -> No
     assert idx.index_shortcut(shortcut).diff.new_files == ["more/x.mkv"]  # still new afterwards
 
 
-def test_remap_rename_of_file_and_folder(idx: LibraryIndex, shortcut: Path) -> None:
+def test_remap_rename_of_file_and_folder(idx: FolderIndex, shortcut: Path) -> None:
     idx.index_shortcut(shortcut)
     (shortcut / "a/one.mkv").rename(shortcut / "a/One (2020).mkv")
     idx.remap(shortcut / "a/one.mkv", shortcut / "a/One (2020).mkv")
@@ -127,7 +127,7 @@ def test_remap_rename_of_file_and_folder(idx: LibraryIndex, shortcut: Path) -> N
     assert "A Folder/sub/two.mkv" in idx.relpaths(shortcut)
 
 
-def test_remap_into_new_folder_and_out_of_shortcut(idx: LibraryIndex, shortcut: Path, tmp_path: Path) -> None:
+def test_remap_into_new_folder_and_out_of_shortcut(idx: FolderIndex, shortcut: Path, tmp_path: Path) -> None:
     idx.index_shortcut(shortcut)
     (shortcut / "new/deep").mkdir(parents=True)
     (shortcut / "b/three.mkv").rename(shortcut / "new/deep/three.mkv")
@@ -140,7 +140,7 @@ def test_remap_into_new_folder_and_out_of_shortcut(idx: LibraryIndex, shortcut: 
     assert diff.empty
 
 
-def test_remap_shortcut_and_forget(idx: LibraryIndex, shortcut: Path, tmp_path: Path) -> None:
+def test_remap_shortcut_and_forget(idx: FolderIndex, shortcut: Path, tmp_path: Path) -> None:
     idx.index_shortcut(shortcut)
     renamed = tmp_path / "lib2"
     shortcut.rename(renamed)
@@ -152,7 +152,7 @@ def test_remap_shortcut_and_forget(idx: LibraryIndex, shortcut: Path, tmp_path: 
     assert idx.index_shortcut(renamed).diff.baseline  # forgotten: back to a silent baseline
 
 
-def test_remap_follows_a_moved_shortcut_folder(idx: LibraryIndex, shortcut: Path, tmp_path: Path) -> None:
+def test_remap_follows_a_moved_shortcut_folder(idx: FolderIndex, shortcut: Path, tmp_path: Path) -> None:
     idx.index_shortcut(shortcut)
     parent = tmp_path / "container"
     parent.mkdir()
@@ -161,7 +161,7 @@ def test_remap_follows_a_moved_shortcut_folder(idx: LibraryIndex, shortcut: Path
     assert idx.index_shortcut(parent / "lib").diff.empty
 
 
-def test_tree_sizes_aggregates_and_orders(idx: LibraryIndex, tmp_path: Path) -> None:
+def test_tree_sizes_aggregates_and_orders(idx: FolderIndex, tmp_path: Path) -> None:
     root = tmp_path / "lib"
     write(root / "small/a.bin", 10)
     write(root / "big/x/y/z.bin", 500)
@@ -182,7 +182,7 @@ def test_tree_sizes_aggregates_and_orders(idx: LibraryIndex, tmp_path: Path) -> 
     assert idx.tree_sizes(root, "mid.bin").is_dir is False
 
 
-def test_fifty_thousand_entries(idx: LibraryIndex, tmp_path: Path) -> None:
+def test_fifty_thousand_entries(idx: FolderIndex, tmp_path: Path) -> None:
     root = tmp_path / "big"
     for d in range(50):
         folder = root / f"d{d:02d}"
@@ -204,7 +204,7 @@ def test_verify_does_not_truncate_large_shortcut(tmp_path: Path) -> None:
     root = tmp_path / "dl"
     for i in range(2100):  # more than the default scan.max_items (2000)
         write(root / "Extras" / f"note {i:04d}.txt", 1)
-    session = Session(Settings(), settings_file=tmp_path / "s.json", library_index=LibraryIndex(tmp_path / "i.sqlite"))
+    session = Session(Settings(), settings_file=tmp_path / "s.json", library_index=FolderIndex(tmp_path / "i.sqlite"))
     session.set_bookmarks([root])
     result = session.verify()
     assert result.files_scanned >= 2100 and not result.truncated
@@ -213,7 +213,7 @@ def test_verify_does_not_truncate_large_shortcut(tmp_path: Path) -> None:
 
 def test_session_apply_and_undo_keep_index_in_step(tmp_path: Path) -> None:
     dl = build_plex_tree(tmp_path / "root")
-    index = LibraryIndex(tmp_path / "i.sqlite")
+    index = FolderIndex(tmp_path / "i.sqlite")
     session = Session(Settings(), settings_file=tmp_path / "s.json", library_index=index)
     session.set_bookmarks([dl])
     assert index.index_shortcut(dl).diff.baseline
@@ -231,7 +231,7 @@ def test_session_apply_and_undo_keep_index_in_step(tmp_path: Path) -> None:
 
 
 def test_session_remove_bookmark_forgets_and_renamed_bookmark_follows(tmp_path: Path) -> None:
-    index = LibraryIndex(tmp_path / "i.sqlite")
+    index = FolderIndex(tmp_path / "i.sqlite")
     root = tmp_path / "lib"
     make_tree(root, ["x.mkv"])
     session = Session(Settings(), settings_file=tmp_path / "s.json", library_index=index)

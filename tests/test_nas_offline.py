@@ -10,7 +10,7 @@ import pytest
 from cleanname.core import volumes
 from cleanname.core.config import Settings
 from cleanname.core.history import HistoryStore
-from cleanname.core.library_index import STATUS_MISSING, LibraryIndex
+from cleanname.core.library_index import STATUS_MISSING, FolderIndex
 from cleanname.core.models import ItemStatus
 from cleanname.core.session import MSG_CHANGED, MSG_MISSING, Session
 from cleanname.core.shortcut_state import (
@@ -89,7 +89,7 @@ def test_empty_stale_mountpoint_does_not_wipe_the_index(tmp_path: Path) -> None:
     lib = tmp_path / "lib"
     (lib / "a").mkdir(parents=True)
     (lib / "a" / "one.mkv").write_bytes(b"x")
-    index = LibraryIndex(tmp_path / "idx.sqlite")
+    index = FolderIndex(tmp_path / "idx.sqlite")
     assert index.index_shortcut(lib).complete
     assert index.entry_count(lib) == 2
     (lib / "a" / "one.mkv").unlink()

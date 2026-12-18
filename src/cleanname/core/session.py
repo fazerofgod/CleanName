@@ -33,7 +33,7 @@ from cleanname.core.history import KIND_APPLY, KIND_CLEANUP, KIND_UNDO, BatchSum
 from cleanname.core.inplace import IGNORE, analyze_plex, is_valid_override, split_override
 from cleanname.core.analysis_cache import (
     ROOT_REL, AnalysisCache, CacheDiff, CacheRow, compute_diff, config_fingerprint, item_from_data, item_to_data)
-from cleanname.core.library_index import LibraryIndex
+from cleanname.core.library_index import FolderIndex
 from cleanname.core.user_edits import SavedEdit, UserEditsStore
 from cleanname.core.models import (
     ExtraCategory,
@@ -257,7 +257,7 @@ class Session:
 
     def __init__(self, settings: Settings, mode: Mode = Mode.PLEX,
                  rename_rules: list[Rule] | None = None, *, settings_file: Path | None = None,
-                 library_index: LibraryIndex | None = None) -> None:
+                 library_index: FolderIndex | None = None) -> None:
         self.settings = settings
         self._library_index = library_index  # injected, or created on first use
         self._cache: AnalysisCache | None = None  # analysed content of the shortcuts (created on first use)
@@ -325,10 +325,10 @@ class Session:
         return {o for o in {o for o in origins if o} if not self.is_origin_available(o)}
 
     @property
-    def library_index(self) -> LibraryIndex:
+    def library_index(self) -> FolderIndex:
         """Index of the shortcut trees (default location, created lazily; no I/O until used)."""
         if self._library_index is None:
-            self._library_index = LibraryIndex()
+            self._library_index = FolderIndex()
         return self._library_index
 
     @property
@@ -500,7 +500,7 @@ class Session:
         if dirty:
             self._apply_ignores(self.items)
 
-    def cache_diff(self, origin: str, index: LibraryIndex) -> CacheDiff | None:
+    def cache_diff(self, origin: str, index: FolderIndex) -> CacheDiff | None:
         """Changes of a shortcut since its cache was written (read-only; None: no valid cache)."""
         try:
             keys = self.analysis_cache.keys(origin, self.cache_fingerprint())
@@ -657,7 +657,7 @@ class Session:
         self._remember(chosen)
         return [i for i in scope if self._fingerprint(i) != before[i.id]]
 
-    def _index_call(self, what: str, call: Callable[[LibraryIndex], None]) -> None:
+    def _index_call(self, what: str, call: Callable[[FolderIndex], None]) -> None:
         """Run an index update; the index is only a cache, so a failure never breaks a rename."""
         try:
             call(self.library_index)

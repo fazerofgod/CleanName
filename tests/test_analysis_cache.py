@@ -31,9 +31,9 @@ def _snapshot(session: Session) -> dict:
 
 
 def _diff(session: Session, dl: Path):
-    from cleanname.core.library_index import LibraryIndex
+    from cleanname.core.library_index import FolderIndex
 
-    index = LibraryIndex(session.analysis_cache.path.parent / "idx.sqlite")
+    index = FolderIndex(session.analysis_cache.path.parent / "idx.sqlite")
     index.index_shortcut(str(dl))
     keys = session.analysis_cache.keys(str(dl), session.cache_fingerprint())
     return compute_diff(keys, index.entries(str(dl)), session.scan_accepts)

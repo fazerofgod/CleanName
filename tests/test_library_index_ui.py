@@ -8,7 +8,7 @@ import pytest
 from PySide6.QtCore import QThread
 
 from cleanname.core.config import Settings
-from cleanname.core.library_index import LibraryIndex
+from cleanname.core.library_index import FolderIndex
 from cleanname.ui.main_window import MainWindow
 from cleanname.ui.workers import IndexWorker, WorkerThread
 from helpers import make_tree, wait_worker
@@ -25,7 +25,7 @@ def shortcuts(tmp_path: Path) -> list[Path]:
 
 
 def test_index_worker_runs_on_its_own_thread(qtbot, tmp_path: Path, shortcuts: list[Path]) -> None:
-    index = LibraryIndex(tmp_path / "i.sqlite")
+    index = FolderIndex(tmp_path / "i.sqlite")
     worker = IndexWorker(index)
     runner = WorkerThread(worker, None, "test-index")
     results, ends = [], []

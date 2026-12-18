@@ -1,7 +1,7 @@
 """The « Sizes » view: sunburst of the shortcut sizes, breadcrumb, list of the biggest items.
 
 It follows the shortcut selected in the sidebar (None: « All », every shortcut is a part of the first
-ring). Sizes come from the library index (``LibraryIndex.tree_sizes``); the SQLite read runs in a
+ring). Sizes come from the library index (``FolderIndex.tree_sizes``); the SQLite read runs in a
 worker thread and the last result of each shortcut is kept, so coming back is immediate.
 """
 
@@ -19,7 +19,7 @@ from PySide6.QtCore import QObject, Qt, Signal, Slot
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QSlider, QStackedWidget, QVBoxLayout, QWidget
 
 from cleanname.core.cleanup_view import human_size
-from cleanname.core.library_index import IndexSummary, LibraryIndex, SizeNode
+from cleanname.core.library_index import IndexSummary, FolderIndex, SizeNode
 from cleanname.core.sunburst_layout import all_root
 from cleanname.ui import style
 from cleanname.ui.sunburst import BreadcrumbBar, SizeList, SizeRow, SunburstChart, percent_text
@@ -64,7 +64,7 @@ class SizesWorker(QObject):
     loaded = Signal(int, object)  # request id, {shortcut: SizeResult}
     _request = Signal(int, object, object)
 
-    def __init__(self, index_provider: Callable[[], LibraryIndex], parent: QObject | None = None) -> None:
+    def __init__(self, index_provider: Callable[[], FolderIndex], parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._index_provider = index_provider
         self._stopped = threading.Event()
@@ -89,7 +89,7 @@ class SizesWorker(QObject):
         self.loaded.emit(request_id, results)
 
     @staticmethod
-    def _load_one(index: LibraryIndex, path: str, known: tuple | None) -> SizeResult:
+    def _load_one(index: FolderIndex, path: str, known: tuple | None) -> SizeResult:
         try:
             if not Path(path).is_dir():
                 return SizeResult(STATE_MISSING)
@@ -140,7 +140,7 @@ class SizesView(QWidget):
         self.chart.scale = value / 100
         self.scale_changed.emit(self.chart.scale)
 
-    def __init__(self, index_provider: Callable[[], LibraryIndex],
+    def __init__(self, index_provider: Callable[[], FolderIndex],
                  bookmarks_provider: Callable[[], list[str]], parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._index_provider = index_provider

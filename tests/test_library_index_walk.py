@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from cleanname.core import fastwalk, volumes
-from cleanname.core.library_index import LibraryIndex
+from cleanname.core.library_index import FolderIndex
 
 STAGING = "CREATE TEMP TABLE staging(relpath TEXT PRIMARY KEY, is_dir INTEGER, size INTEGER, mtime_ns INTEGER, dev INTEGER, ino INTEGER)"
 
@@ -65,7 +65,7 @@ def test_the_walk_gives_the_rows_of_a_plain_walk(tmp_path: Path) -> None:
     root.mkdir()
     _tree(root)
     conn = _staging()
-    count, errors, unreadable, root_failed = LibraryIndex._walk(root, conn, None, None)
+    count, errors, unreadable, root_failed = FolderIndex._walk(root, conn, None, None)
     rows = _rows(conn)
     assert rows == _expected(root)
     assert (count, errors, unreadable, root_failed) == (len(rows), 0, [], False)
@@ -95,7 +95,7 @@ def test_folders_of_a_network_volume_are_listed_concurrently(tmp_path: Path, mon
     monkeypatch.setattr(volumes, "volume_root", lambda path: Path("/Volumes/Fake"))  # as if under /Volumes
     conn = _staging()
     start = time.monotonic()
-    count, errors, _unreadable, _failed = LibraryIndex._walk(root, conn, None, None)
+    count, errors, _unreadable, _failed = FolderIndex._walk(root, conn, None, None)
     elapsed = time.monotonic() - start
     assert (count, errors) == (60, 0)
     assert elapsed < 31 * 0.05 / 2.5, f"{elapsed:.2f} s: the folders were listed one after the other"
@@ -108,7 +108,7 @@ def test_cancel_stops_the_walk_and_its_threads(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setattr(volumes, "volume_root", lambda path: Path("/Volumes/Fake"))
     cancel = threading.Event()
     start = time.monotonic()
-    walked = LibraryIndex._walk(root, _staging(), cancel, lambda n, p: cancel.set())
+    walked = FolderIndex._walk(root, _staging(), cancel, lambda n, p: cancel.set())
     assert walked is None and time.monotonic() - start < 1.0
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline and any(t.name.startswith("cleanname-walk") for t in threading.enumerate()):
@@ -122,5 +122,5 @@ def test_a_cancel_set_before_the_walk_changes_nothing(tmp_path: Path) -> None:
     cancel = threading.Event()
     cancel.set()
     conn = _staging()
-    assert LibraryIndex._walk(root, conn, cancel, None) is None
+    assert FolderIndex._walk(root, conn, cancel, None) is None
     assert _rows(conn) == {}

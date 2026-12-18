@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import os
 import re
-import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 
@@ -29,6 +28,7 @@ from cleanname.core.models import (
     OpType,
     OpState,
 )
+from cleanname.core.normalize import to_nfc as _nfc
 from cleanname.core.plex import build_movie_target
 
 _SIDECAR_ROLES = (FileRole.SUBTITLE, FileRole.METADATA, FileRole.IMAGE)
@@ -45,10 +45,6 @@ class PlanCancelled(Exception):
 def _check(cancel: Callable[[], bool] | None) -> None:
     if cancel is not None and cancel():
         raise PlanCancelled
-
-
-def _nfc(text: str) -> str:
-    return unicodedata.normalize("NFC", text)
 
 
 def _key(path: Path) -> str:

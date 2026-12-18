@@ -41,7 +41,7 @@ from cleanname.core.models import (
     ReleaseInfo,
     SidecarInfo,
 )
-from cleanname.core.normalize import sanitize_component, split_extension, truncate_name
+from cleanname.core.normalize import sanitize_component, split_extension, to_nfc as _nfc, truncate_name
 from cleanname.core.parsing import ReleaseParser
 from cleanname.core.parsing import memo as parse_memo
 from cleanname.core.plex import (
@@ -75,10 +75,6 @@ SPECIAL_NEEDS_EPISODE = ("special needs an episode number "
 _SEASON_DIR = SEASON_DIR_RE
 _PLEX_TAGS = re.compile(r"\s*(?:\((?:19|20)\d{2}\)|\{[^}]*\})")
 _SIDECAR_ROLES = (FileRole.SUBTITLE, FileRole.METADATA, FileRole.IMAGE)
-
-
-def _nfc(text: str) -> str:
-    return unicodedata.normalize("NFC", text)
 
 
 def _same_key(a: str, b: str) -> bool:

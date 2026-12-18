@@ -150,7 +150,7 @@ def _subtree(rel: str) -> tuple[str, tuple[str, ...]]:
     return "(relpath = ? OR (relpath > ? AND relpath < ?))", (rel, rel + "/", rel + "0")
 
 
-class LibraryIndex:
+class FolderIndex:
     """SQLite snapshot of the shortcut trees (see the module docstring)."""
 
     def __init__(self, path: Path | str | None = None) -> None:

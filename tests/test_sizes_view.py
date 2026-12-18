@@ -12,7 +12,7 @@ from PySide6.QtGui import QMouseEvent, QPixmap
 from PySide6.QtWidgets import QApplication
 
 from cleanname.core.config import Settings
-from cleanname.core.library_index import LibraryIndex, SizeNode
+from cleanname.core.library_index import FolderIndex, SizeNode
 from cleanname.core.sunburst_layout import OTHER_NAME
 from cleanname.ui import style
 from cleanname.ui.main_window import SIZES_DISABLED_TIP, VIEWS, MainWindow
@@ -167,12 +167,12 @@ def make_files(root: Path, files: dict[str, int]) -> None:
 
 
 @pytest.fixture
-def lib(tmp_path: Path) -> tuple[LibraryIndex, Path, Path]:
+def lib(tmp_path: Path) -> tuple[FolderIndex, Path, Path]:
     a, b = tmp_path / "films", tmp_path / "series"
     make_files(a, {"Dune (2021)/Dune (2021).mkv": 4000, "Dune (2021)/Dune (2021).srt": 100,
                    "The Matrix (1999)/The Matrix (1999).mkv": 3000})
     make_files(b, {"Show/S01/e1.mkv": 2000, "Show/S01/e2.mkv": 2000, "Other/o.mkv": 500})
-    index = LibraryIndex(tmp_path / "idx.sqlite")
+    index = FolderIndex(tmp_path / "idx.sqlite")
     index.index_shortcut(a)
     index.index_shortcut(b)
     yield index, a, b
@@ -323,7 +323,7 @@ def test_error_state_is_readable(qtbot, tmp_path: Path) -> None:
 
 
 def test_no_shortcuts_state(qtbot) -> None:
-    widget = SizesView(lambda: LibraryIndex(), lambda: [])
+    widget = SizesView(lambda: FolderIndex(), lambda: [])
     qtbot.addWidget(widget)
     widget.set_active(True)
     assert widget.state == "no_shortcuts" and not widget.rescan_button.isEnabled()
