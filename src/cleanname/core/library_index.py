@@ -431,6 +431,20 @@ class LibraryIndex:
         return {r[0]: (bool(r[1]), r[2], r[3]) for r in self._connect().execute(
             "SELECT relpath, is_dir, size, mtime_ns FROM entries WHERE shortcut=?", (str(shortcut),))}
 
+    def entries_for(self, shortcut: str | Path, relpaths: Iterable[str]) -> dict[str, tuple[bool, int, int]]:
+        """Like :meth:`entries`, but only for ``relpaths`` (indexed lookups, not the whole shortcut)."""
+        wanted = list(dict.fromkeys(relpaths))
+        out: dict[str, tuple[bool, int, int]] = {}
+        conn = self._connect()
+        for start in range(0, len(wanted), 500):
+            chunk = wanted[start:start + 500]
+            marks = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                    f"SELECT relpath, is_dir, size, mtime_ns FROM entries WHERE shortcut=? AND relpath IN ({marks})",
+                    (str(shortcut), *chunk)):
+                out[r[0]] = (bool(r[1]), r[2], r[3])
+        return out
+
     def tree_sizes(self, shortcut: str | Path, rel: str = "", depth: int = 4) -> SizeNode:
         """Aggregated sizes under ``rel`` down to ``depth`` levels (deeper sizes fold into their
         ancestor at that depth); children are sorted by decreasing size, then name."""

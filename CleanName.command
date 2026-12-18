@@ -22,6 +22,11 @@ mkdir -p "$LOG_DIR" 2>/dev/null
 echo "=== $(date '+%Y-%m-%d %H:%M:%S') : lancement depuis $(pwd) ===" >> "$LOG_FILE" 2>/dev/null
 
 echo "CleanName : démarrage…"
+# Runs the source tree directly (nothing to rebuild after a change): show which revision is launched.
+if command -v git >/dev/null 2>&1 && REV=$(git log -1 --format='%h %s' 2>/dev/null); then
+  [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ] && REV="$REV (+ modifications locales)"
+  echo "Version source : $REV" | tee -a "$LOG_FILE"
+fi
 echo
 ./run.sh "$@" 2>&1 | tee -a "$LOG_FILE"
 code=${PIPESTATUS[0]}

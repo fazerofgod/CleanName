@@ -18,6 +18,7 @@ from cleanname.core.models import (
     MediaItem,
     MediaType,
     ReleaseInfo,
+    SidecarInfo,
 )
 from cleanname.core.normalize import EXTRA_KNOWN_EXTENSIONS, split_extension
 from cleanname.core.parsing import ReleaseParser, get_parser
@@ -169,6 +170,30 @@ def detect_extra(path: Path, release: ReleaseInfo | None, settings: Settings) ->
     return _keyword_extra(path, release, scope, settings)
 
 
+def _parser_input(item: MediaItem, role: FileRole,
+                  exts: frozenset[str]) -> tuple[str, bool, SidecarInfo | None] | None:
+    """(text, is_dir, sidecar) given to the release parser for ``item``; None: nothing is parsed."""
+    if role not in (FileRole.SUBTITLE, FileRole.VIDEO, FileRole.FOLDER):
+        return None
+    stem, _ext = split_extension(item.source.name, item.is_dir, exts)
+    if role is FileRole.SUBTITLE:
+        base, sidecar = split_sidecar_suffix(stem)
+        return base, False, sidecar
+    return stem, item.is_dir, None
+
+
+def parser_inputs(item: MediaItem, settings: Settings,
+                  exts: frozenset[str] | None = None) -> list[tuple[bool, str]]:
+    """The exact ``(is_dir, text)`` the parser receives for ``item`` (what the parse memo is keyed by).
+
+    A subtitle gives its name without the sidecar suffix (never a folder); a video or a folder gives
+    its stem; any other role gives nothing. :func:`classify_item` uses the same rule.
+    """
+    role = file_role(item.source, item.is_dir, settings)
+    found = _parser_input(item, role, exts if exts is not None else known_extensions(settings))
+    return [] if found is None else [(found[1], found[0])]
+
+
 def classify_item(item: MediaItem, settings: Settings, parser: ReleaseParser | None = None, *,
                   reuse_release: bool = False) -> None:
     """Fill role, sidecar, release, media type, extra, confidence, warnings and status.
@@ -178,7 +203,7 @@ def classify_item(item: MediaItem, settings: Settings, parser: ReleaseParser | N
     """
     path = item.source
     item.role = file_role(path, item.is_dir, settings)
-    stem, _ext = split_extension(path.name, item.is_dir, known_extensions(settings))
+    parsed = _parser_input(item, item.role, known_extensions(settings))
     previous = item.release if reuse_release else None
     item.release = None
     item.extra = None
@@ -190,11 +215,13 @@ def classify_item(item: MediaItem, settings: Settings, parser: ReleaseParser | N
             return copy.deepcopy(previous)
         return (parser or get_parser(settings.parsing.second_opinion)).parse(text, **kwargs)
 
-    if item.role is FileRole.SUBTITLE:
-        base, item.sidecar = split_sidecar_suffix(stem)
-        release = parse(base)
-    elif item.role in (FileRole.VIDEO, FileRole.FOLDER):
-        release = parse(stem, is_dir=item.is_dir)
+    if parsed is not None:
+        text, is_dir, sidecar = parsed
+        if item.role is FileRole.SUBTITLE:
+            item.sidecar = sidecar
+            release = parse(text)
+        else:
+            release = parse(text, is_dir=is_dir)
     item.release = release
 
     if release is None:  # metadata, images, unknown files: nothing to parse

@@ -15,6 +15,8 @@ from PySide6.QtCore import (
     QObject,
     QAbstractItemModel,
     QAbstractTableModel,
+    QDateTime,
+    QLocale,
     QModelIndex,
     QPersistentModelIndex,
     QSortFilterProxyModel,
@@ -26,7 +28,7 @@ from PySide6.QtGui import QFont, QGuiApplication, QIcon
 from PySide6.QtWidgets import QFileIconProvider
 
 from cleanname.core.inplace import CONTENT_TYPES
-from cleanname.core.models import ExtraCategory, FileRole, ItemStatus, MediaItem, MediaType
+from cleanname.core.models import ExtraCategory, FileRole, ItemStatus, MediaItem, MediaType, valid_added
 from cleanname.core.session import FolderRow, GroupInfo, RowNode, Session, file_rows, is_group_item
 from cleanname.ui import style
 
@@ -45,10 +47,12 @@ COL_CONTENT = "content"
 COL_STATUS = "status"
 COL_CONFIDENCE = "confidence"
 COL_WARNINGS = "warnings"
+COL_ADDED = "added"
 
-FILE_COLUMNS = [COL_ORIGINAL, COL_TRANSFORMED, COL_CONTENT, COL_STATUS, COL_CONFIDENCE, COL_WARNINGS]
+FILE_COLUMNS = [COL_ORIGINAL, COL_TRANSFORMED, COL_CONTENT, COL_STATUS, COL_CONFIDENCE, COL_WARNINGS,
+                COL_ADDED]
 #: columns shown by default (the others are enabled through View > Columns)
-DEFAULT_VISIBLE_COLUMNS = [COL_ORIGINAL, COL_TRANSFORMED, COL_CONTENT]
+DEFAULT_VISIBLE_COLUMNS = [COL_ORIGINAL, COL_TRANSFORMED, COL_CONTENT, COL_ADDED]
 
 HEADERS = {
     COL_ORIGINAL: "Original name",
@@ -57,6 +61,7 @@ HEADERS = {
     COL_STATUS: "Status",
     COL_CONFIDENCE: "Confidence",
     COL_WARNINGS: "Warnings",
+    COL_ADDED: "Date Added",
 }
 
 STATUS_LABELS = {
@@ -321,6 +326,23 @@ def relative_label(path: Path, base: Path) -> str:
         return path.as_posix()
 
 
+ADDED_TOOLTIP = "Creation date on the volume (when the file arrived in this folder)"
+
+
+def _added_datetime(ns: int) -> QDateTime:
+    return QDateTime.fromMSecsSinceEpoch(ns // 1_000_000)
+
+
+def added_text(ns: int | None, *, long: bool = False) -> str | None:
+    """A creation date (ns) in the system locale's short (or long) format; None when unknown or not a
+    real date (an out-of-range value would overflow ``QDateTime``)."""
+    ns = valid_added(ns)
+    if ns is None:
+        return None
+    fmt = QLocale.FormatType.LongFormat if long else QLocale.FormatType.ShortFormat
+    return QLocale().toString(_added_datetime(ns), fmt)
+
+
 # -- files tree ------------------------------------------------------------------------------
 
 class _Node:
@@ -408,6 +430,8 @@ class FileTreeModel(QAbstractItemModel):
         self._editable = True
         self._deferred = False
         self._pending = False
+        self._check_overlay: dict[Path, bool] = {}  # source path -> displayed check while a task runs
+        self._check_sink: Callable[[list[Path], bool, bool], None] | None = None
         self._coalescer = ResetCoalescer(self)
         self._pending_rows: list[RowNode] | None = None
         self._moves: dict[Path, Path] | None = None  # renamed folders (cache, cleared on refresh)
@@ -421,6 +445,13 @@ class FileTreeModel(QAbstractItemModel):
     def set_pending(self, pending: bool) -> None:
         """A short background edit is running: content types can still be chosen (they are queued)."""
         self._pending = pending
+
+    def set_check_queue(self, overlay: dict[Path, bool],
+                        sink: Callable[[list[Path], bool, bool], None] | None) -> None:
+        """``overlay`` is shown before the session's checks. While a task runs ``sink(paths, value,
+        linked)`` receives the toggles instead of the session (None: they go straight to it)."""
+        self._check_overlay = overlay
+        self._check_sink = sink
 
     def set_coalescer(self, coalescer: ResetCoalescer) -> None:
         self._coalescer = coalescer
@@ -528,14 +559,49 @@ class FileTreeModel(QAbstractItemModel):
         self._moves = None
         added = self._merge_level(None, self._coalesce(rows), touched)
         for node in {id(n): n for n in touched if n.group is not None}.values():  # file counts
-            node.group.files = self._count_files(node)  # type: ignore[union-attr]
+            node.group.files, node.group.added = self._aggregate(node)  # type: ignore[union-attr]
             index = self.createIndex(node.row, 0, node)
             self.dataChanged.emit(index, self.createIndex(node.row, len(FILE_COLUMNS) - 1, node))
         return added
 
-    def _count_files(self, node: _Node) -> int:
-        return sum(1 + self._count_files(c) if c.group is None else self._count_files(c)
-                   for c in node.children)
+    def _aggregate(self, node: _Node) -> tuple[int, int | None]:
+        """(file rows, most recent ``added``) of a row's descendants (a file row counts itself)."""
+        count, newest = (1, valid_added(node.item.added)) if node.group is None else (0, None)
+        for child in node.children:
+            n, a = self._aggregate(child)
+            count += n
+            if a is not None and (newest is None or a > newest):
+                newest = a
+        return count, newest
+
+    def refresh_added(self) -> None:
+        """The ``added`` dates changed (background backfill): recompute the folder rows' newest
+        date and repaint the column, at every level."""
+        for root in self._roots:
+            self._refresh_group_added(root)
+        column = FILE_COLUMNS.index(COL_ADDED)
+        self._emit_levels_range(column, column, [Qt.ItemDataRole.DisplayRole, SortRole])
+
+    def _refresh_group_added(self, node: _Node) -> int | None:
+        newest = valid_added(node.item.added) if node.group is None else None
+        for child in node.children:
+            a = self._refresh_group_added(child)
+            if a is not None and (newest is None or a > newest):
+                newest = a
+        if node.group is not None:
+            node.group.added = newest
+        return newest
+
+    def _emit_levels_range(self, first: int, last: int, roles: list) -> None:
+        stack: list[_Node | None] = [None]
+        while stack:
+            node = stack.pop()
+            kids = self._roots if node is None else node.children
+            if not kids:
+                continue
+            parent = QModelIndex() if node is None else self.createIndex(node.row, 0, node)
+            self.dataChanged.emit(self.index(0, first, parent), self.index(len(kids) - 1, last, parent), roles)
+            stack.extend(kids)
 
     def _remove_node(self, node: _Node) -> None:
         siblings = self._roots if node.parent is None else node.parent.children
@@ -660,8 +726,9 @@ class FileTreeModel(QAbstractItemModel):
 
     def counts(self, source: tuple[str | None, str | None] = (None, None)) -> dict[str, int]:
         """Rows per status; ``source`` (kind, path) restricts them to one source (see origin_matches)."""
+        pins = self.session.drop_pins
         items = [n.item for n in self._by_id.values()  # every row, children included (not groups)
-                 if n.group is None and origin_matches(*source, n.item.origin)]
+                 if n.group is None and origin_matches(*source, n.item.origin, n.item.id in pins)]
         count = lambda *s: sum(1 for i in items if i.status in s)  # noqa: E731
         return {"total": len(items), "ready": count(ItemStatus.READY),
                 "review": count(ItemStatus.REVIEW),
@@ -745,7 +812,9 @@ class FileTreeModel(QAbstractItemModel):
 
     def _check_state_of_nodes(self, nodes: list[_Node], include_children: bool = True) -> Qt.CheckState | None:
         owners = self._owners(nodes, include_children)
-        return to_check_state([self.session.is_checked(o, self._items) for o in owners])
+        overlay = self._check_overlay
+        return to_check_state([overlay[o.source] if o.source in overlay
+                               else self.session.is_checked(o, self._items) for o in owners])
 
     def set_items_checked(self, items: list[MediaItem], value: bool, *,
                           include_children: bool = True) -> None:
@@ -753,6 +822,15 @@ class FileTreeModel(QAbstractItemModel):
         grouped = [i for i in items if is_group_item(i)]
         plain = [i for i in items if not is_group_item(i)]
         chosen = self.subtree_items(items) if include_children else [*plain, *self.subtree_items(grouped)]
+        if self._check_sink is not None:  # a task runs: shown now, given to the session when it ends
+            owners = {self.session.check_owner(i, self._items).source
+                      for i in chosen if not is_group_item(i) and i.status is not ItemStatus.ANALYZING}
+            if owners:
+                self._check_overlay.update(dict.fromkeys(owners, value))
+                self._check_sink(sorted(owners), value, include_children)
+                self.refresh_checks()
+                self.checks_changed.emit()
+            return
         if include_children:  # the files linked to a video follow it, even from another folder
             chosen = self.session.linked_to(chosen)
         self.session.set_checked([i for i in chosen if not is_group_item(i)], value)
@@ -850,23 +928,27 @@ class FileTreeModel(QAbstractItemModel):
         flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
         key = FILE_COLUMNS[index.column()]
         if index.internalPointer().group is not None:  # folder row: only its check box
-            if self._editable and key == COL_ORIGINAL and self._owners([index.internalPointer()]):
+            if self._checks_open() and key == COL_ORIGINAL and self._owners([index.internalPointer()]):
                 flags |= Qt.ItemFlag.ItemIsUserCheckable
             return flags
         item = index.internalPointer().item
         if (self._editable and key == COL_TRANSFORMED) or (
                 (self._editable or self._pending) and key == COL_CONTENT and is_video(item)):
             flags |= Qt.ItemFlag.ItemIsEditable
-        if self._editable and key == COL_ORIGINAL and self._owners([index.internalPointer()]):
+        if self._checks_open() and key == COL_ORIGINAL and self._owners([index.internalPointer()]):
             flags |= Qt.ItemFlag.ItemIsUserCheckable
         return flags
+
+    def _checks_open(self) -> bool:
+        """Check boxes work: directly, or (while a task runs) through the queue."""
+        return self._editable or self._check_sink is not None
 
     def setData(self, index: QModelIndex | QPersistentModelIndex, value,
                 role: int = Qt.ItemDataRole.EditRole) -> bool:
         if not index.isValid():
             return False
         if role == Qt.ItemDataRole.CheckStateRole:
-            if FILE_COLUMNS[index.column()] != COL_ORIGINAL or not self._editable:
+            if FILE_COLUMNS[index.column()] != COL_ORIGINAL or not self._checks_open():
                 return False
             self.set_items_checked([index.internalPointer().item], is_checked_value(value))
             return True
@@ -962,18 +1044,26 @@ class FileTreeModel(QAbstractItemModel):
         target = node.item.target_path
         renamed = target.name if target is not None and target != node.item.source else name
         if role == SortRole:
+            if key == COL_ADDED:  # never an int Qt cannot hold (it would leave an OverflowError pending)
+                added = valid_added(group.added)
+                return -1 if added is None else added
             return name.casefold() if key in (COL_ORIGINAL, COL_TRANSFORMED) else ""
         if role == Qt.ItemDataRole.DisplayRole:
             if key == COL_ORIGINAL:
                 return name
             if key == COL_TRANSFORMED:
                 return renamed
+            if key == COL_ADDED:
+                return added_text(group.added)
             return None
         if role == Qt.ItemDataRole.CheckStateRole:
             return self._check_state_of_nodes([node]) if key == COL_ORIGINAL else None
         if role == LinkedCountRole:
             return group.files if key == COL_ORIGINAL else 0
         if role == Qt.ItemDataRole.ToolTipRole:
+            text = added_text(group.added, long=True) if key == COL_ADDED else None
+            if text is not None:
+                return f"{text}\n{ADDED_TOOLTIP}"
             return "\n".join([f"Folder: {node.item.source}",
                               f"{group.files} file{'s' if group.files != 1 else ''}"])
         if role == Qt.ItemDataRole.BackgroundRole:
@@ -1032,11 +1122,16 @@ class FileTreeModel(QAbstractItemModel):
         if key == COL_WARNINGS:
             count = len(item.warnings) + len(item.errors)
             return str(count) if count else ""
+        if key == COL_ADDED:
+            return added_text(item.added)
         return None
 
     @staticmethod
     def _tooltip(item: MediaItem, key: str, node: _Node | None = None) -> str | None:
         """Same tooltip on the whole row: problems first, then full source and target names."""
+        if key == COL_ADDED:
+            text = added_text(item.added, long=True)
+            return None if text is None else f"{text}\n{ADDED_TOOLTIP}"
         if item.ignored and key in (COL_ORIGINAL, COL_TRANSFORMED, COL_STATUS):
             return IGNORED_TOOLTIP
         if key == COL_CONFIDENCE:
@@ -1063,6 +1158,9 @@ class FileTreeModel(QAbstractItemModel):
             return _STATUS_ORDER.get(item.status, len(_STATUS_ORDER))
         if key == COL_CONFIDENCE:
             return item.confidence
+        if key == COL_ADDED:  # never an int Qt cannot hold (it would leave an OverflowError pending)
+            added = valid_added(item.added)
+            return -1 if added is None else added
         return len(item.warnings) + len(item.errors)
 
 
@@ -1071,14 +1169,15 @@ SOURCE_ALL = "all"
 SOURCE_SHORTCUT = "shortcut"
 
 
-def origin_matches(kind: str | None, path: str | None, origin: str | None) -> bool:
+def origin_matches(kind: str | None, path: str | None, origin: str | None, pinned: bool = False) -> bool:
     """Is an item of origin ``origin`` part of the source ``(kind, path)``? (``kind`` None: everything)
 
     ``drops``: dropped or added items (no origin); ``all``: every item that came from a shortcut;
-    ``shortcut``: the items of that shortcut only.
+    ``shortcut``: the items of that shortcut only. ``pinned``: a shortcut item that a drop re-listed
+    (``Session.drop_pins``): Drops shows it too.
     """
     if kind == SOURCE_DROPS:
-        return origin is None
+        return origin is None or pinned
     if kind == SOURCE_ALL:
         return origin is not None
     if kind == SOURCE_SHORTCUT:
@@ -1133,6 +1232,11 @@ class ItemFilterProxy(QSortFilterProxyModel):
         self._source = (kind, str(Path(path)) if path else None)
         self.endFilterChange()
 
+    def _pins(self) -> set[str]:
+        model = self.sourceModel()
+        session = getattr(model, "session", None)
+        return session.drop_pins if session is not None else set()
+
     def _text_matches(self, item: MediaItem) -> bool:
         return self._text in item.source.name.casefold() or self._text in item.final_name.casefold()
 
@@ -1152,7 +1256,7 @@ class ItemFilterProxy(QSortFilterProxyModel):
                 probe = probe.parent()
             if not any(self._text_matches(i) for i in chain):
                 return False
-        if self._source[0] is not None and not origin_matches(*self._source, item.origin):
+        if self._source[0] is not None and not origin_matches(*self._source, item.origin, item.id in self._pins()):
             return False
         if self._path is not None and not path_is_under(item.source, self._path):
             return False
@@ -1192,6 +1296,8 @@ class FolderTableModel(QAbstractTableModel):
         self._rows: list[FolderRow] = []
         self._editable = True
         self._checks: dict[str, bool] = {}  # folder item id -> checked (checkable folders only)
+        self._check_overlay: dict[Path, bool] = {}  # source path -> displayed check while a task runs
+        self._check_sink: Callable[[list[Path], bool, bool], None] | None = None
         self._bases: dict[Path, Path] = {}  # created folder -> nearest folder that already exists
         self.reset()
 
@@ -1236,16 +1342,36 @@ class FolderTableModel(QAbstractTableModel):
 
     def check_state_of_rows(self, rows: list[FolderRow]) -> Qt.CheckState | None:
         """Tri-state of ``rows`` (None when none of them has a check box)."""
-        return to_check_state([self._checks[r.item.id] for r in rows
+        return to_check_state([self._shown_check(r) for r in rows
                                if r.item is not None and r.item.id in self._checks])
 
+    def _shown_check(self, row: FolderRow) -> bool:
+        assert row.item is not None
+        return self._check_overlay.get(row.item.source, self._checks[row.item.id])
+
+    def set_check_queue(self, overlay: dict[Path, bool],
+                        sink: Callable[[list[Path], bool, bool], None] | None) -> None:
+        """Same contract as ``FileTreeModel.set_check_queue``."""
+        self._check_overlay = overlay
+        self._check_sink = sink
+
     def set_rows_checked(self, rows: list[FolderRow], value: bool) -> None:
+        if self._check_sink is not None:  # a task runs: shown now, given to the session when it ends
+            hit = [r for r in rows if r.item is not None and r.item.id in self._checks]
+            if hit:
+                paths = [r.item.source for r in hit if r.item is not None]
+                self._check_overlay.update(dict.fromkeys(paths, value))
+                self._check_sink(paths, value, True)
+                self.refresh_checks()
+                self.checks_changed.emit()
+            return
         self.session.set_checked([r.item for r in rows if r.item is not None], value)
         self.refresh_checks()
         self.checks_changed.emit()
 
     def refresh_checks(self) -> None:
-        self._load_checks()
+        if self._check_sink is None:  # while a task runs the session is the worker's: the overlay shows
+            self._load_checks()
         if self._rows:
             self.dataChanged.emit(self.index(0, 0), self.index(len(self._rows) - 1, 0),
                                   [Qt.ItemDataRole.CheckStateRole])
@@ -1284,8 +1410,8 @@ class FolderTableModel(QAbstractTableModel):
         if self._editable and FOLDER_COLUMNS[index.column()] == COL_TRANSFORMED and not row.virtual \
                 and row.item is not None:
             flags |= Qt.ItemFlag.ItemIsEditable
-        if self._editable and FOLDER_COLUMNS[index.column()] == COL_ORIGINAL and row.item is not None \
-                and row.item.id in self._checks:
+        if (self._editable or self._check_sink is not None) and FOLDER_COLUMNS[index.column()] == COL_ORIGINAL \
+                and row.item is not None and row.item.id in self._checks:
             flags |= Qt.ItemFlag.ItemIsUserCheckable
         return flags
 
@@ -1335,7 +1461,7 @@ class FolderTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.CheckStateRole:
             if key != COL_ORIGINAL or row.item is None or row.item.id not in self._checks:
                 return None
-            return Qt.CheckState.Checked if self._checks[row.item.id] else Qt.CheckState.Unchecked
+            return Qt.CheckState.Checked if self._shown_check(row) else Qt.CheckState.Unchecked
         if role in (Qt.ItemDataRole.DisplayRole, SortRole):
             text = (row.path.name if not row.virtual else _DASH) if key == COL_ORIGINAL \
                 else self.transformed_text(row)
@@ -1386,7 +1512,9 @@ class FolderFilterProxy(QSortFilterProxyModel):
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex | QPersistentModelIndex) -> bool:
         model = self.sourceModel()
         if self._source[0] is not None and isinstance(model, FolderTableModel):
-            if not origin_matches(*self._source, model.row_at(source_row).origin):
+            row = model.row_at(source_row)
+            pinned = row.item is not None and row.item.id in model.session.drop_pins
+            if not origin_matches(*self._source, row.origin, pinned):
                 return False
         if self._path is not None and isinstance(model, FolderTableModel):
             row = model.row_at(source_row)

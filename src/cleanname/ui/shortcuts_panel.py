@@ -255,6 +255,7 @@ class ShortcutsPanel(QWidget):
         folder_icon = file_icon(Path("/"), True)
         alert = self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning)
         previous = self._source
+        old_order = self.paths()  # before the list is rebuilt
         verified = [badges[p] for p in paths if p in badges and p not in missing]
         self.list.blockSignals(True)
         try:
@@ -276,12 +277,27 @@ class ShortcutsPanel(QWidget):
                 self.list.addItem(item)
         finally:
             self.list.blockSignals(False)
-        wanted = previous if previous is not None and (
-            previous[0] != SOURCE_SHORTCUT or previous[1] in paths) else (SOURCE_DROPS, None)
+        removed = previous is not None and previous[0] == SOURCE_SHORTCUT and previous[1] not in paths
+        wanted = self._neighbour_after_removal(previous[1], old_order, paths) if removed else (
+            previous if previous is not None else (SOURCE_DROPS, None))
         self._select(wanted, emit=False)
         self._update_buttons()
+        if removed:  # the keyboard stays in the list, on the shortcut that took the place of the removed one
+            self.list.setFocus()
         if self._source != previous:
             self.shortcut_selected.emit(self._source)
+
+    @staticmethod
+    def _neighbour_after_removal(gone: str | None, old_order: list[str], paths: list[str]) -> Source:
+        """The shortcut to select once ``gone`` has left: the nearest remaining one above it in the old
+        order, else the nearest below, else All shortcuts (never the drops)."""
+        remaining = set(paths)
+        if gone in old_order:
+            at = old_order.index(gone)
+            for candidate in (*reversed(old_order[:at]), *old_order[at + 1:]):
+                if candidate in remaining:
+                    return (SOURCE_SHORTCUT, candidate)
+        return (SOURCE_SHORTCUT, paths[0]) if paths else (SOURCE_ALL, None)
 
     def paths(self) -> list[str]:
         return [self.list.item(r).data(PathRole) for r in range(self.list.count())

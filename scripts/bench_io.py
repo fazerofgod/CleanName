@@ -80,6 +80,7 @@ def main() -> None:
     args = ap.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
+        os.environ["CLEANNAME_HOME"] = str(base / "home")  # the analysis cache never goes to the real home
         root = base / "nas"
         root.mkdir()
         files = build_tree(root)

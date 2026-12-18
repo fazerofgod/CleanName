@@ -19,7 +19,8 @@ from pathlib import Path
 
 from cleanname.core.analysis import is_generic_folder, sidecar_name_for
 from cleanname.core.associations import SUBS_FOLDERS, associate, language_from_name, link_sidecar
-from cleanname.core.classify import WARN_PLEXIGNORE, classify_item, detect_extra, known_extensions
+from cleanname.core.classify import (
+    WARN_PLEXIGNORE, classify_item, detect_extra, known_extensions, parser_inputs)
 from cleanname.core.cleaner import looks_like_release
 from cleanname.core.config import LibraryRoots, Settings
 from cleanname.core.formatting import (
@@ -42,6 +43,7 @@ from cleanname.core.models import (
 )
 from cleanname.core.normalize import sanitize_component, split_extension, truncate_name
 from cleanname.core.parsing import ReleaseParser
+from cleanname.core.parsing import memo as parse_memo
 from cleanname.core.plex import (
     PlexTarget,
     build_episode_target,
@@ -627,7 +629,10 @@ def _film(run: _Run, g: _Group) -> None:
             run.fail(v, "movie title unknown")
         return
     parent = g.parent
-    library = run.movie_library(parent, g.root)
+    # "One folder per movie" off: a loose movie (no folder of its own) is only renamed in place and
+    # never matched with a library folder; its versions and extras stay side by side with it.
+    loose = g.root is None and not settings.naming.movie_folders
+    library = LibraryIndex([], []) if loose else run.movie_library(parent, g.root)
     roots = LibraryRoots(movies=str(parent))
     built0 = build_movie_target(rel0, mains[0].source.suffix, roots=roots, library=library,
                                 settings=settings)
@@ -643,7 +648,7 @@ def _film(run: _Run, g: _Group) -> None:
         if not merged and g.root.name != folder:
             dirmap.add(g.root, target_dir)
     else:
-        target_dir = parent if _same_key(parent.name, folder) else parent / folder
+        target_dir = parent if loose or _same_key(parent.name, folder) else parent / folder
 
     finals: dict[str, Path] = {}
     for v in versions:
@@ -1157,8 +1162,42 @@ def analyze_plex(
     ``reuse_release``: items keep their parsed release (only the content override changed), so the
     parser is not called. ``siblings_cache``: folder listings shared between calls.
     """
-    total = len(items)
+    half = len(items)
+    total = 2 * half  # one consistent scale: first half parses names, second half builds groups
     naming_format.activate(settings.naming)
+    try:
+        if not reuse_release and not _prefetch_parses(items, settings, parser, cancel, progress, half):
+            return False
+        return _analyze_plex(items, settings, parser, cancel, progress, on_item, reuse_release,
+                             siblings_cache, half, total)
+    finally:
+        parse_memo.flush()  # names parsed by the group phase too: one write per analysis
+
+
+def _prefetch_parses(items: list[MediaItem], settings: Settings, parser: ReleaseParser,
+                     cancel: threading.Event | None,
+                     progress: Callable[[int, int], None] | None, half: int) -> bool:
+    """Parse every name up front (memoised, parallel when many); progress fills the first half."""
+    exts = known_extensions(settings)
+    keys = [k for item in items for k in parser_inputs(item, settings, exts)]
+
+    def report(done: int, count: int) -> None:
+        if progress is not None and count:
+            progress(half * done // count, 2 * half)
+
+    if not parse_memo.prefetch(parser, keys, cancel=cancel, progress=report):  # type: ignore[arg-type]
+        return False
+    if progress is not None:
+        progress(half, 2 * half)
+    return True
+
+
+def _analyze_plex(
+    items: list[MediaItem], settings: Settings, parser: ReleaseParser,
+    cancel: threading.Event | None, progress: Callable[[int, int], None] | None,
+    on_item: Callable[[MediaItem], None] | None, reuse_release: bool,
+    siblings_cache: dict[tuple[Path, Path | None], list[str]] | None, half: int, total: int,
+) -> bool:
     for item in items:
         if _cancelled(cancel):
             return False
@@ -1192,6 +1231,7 @@ def analyze_plex(
     groups = _build_groups(run)
     _collect_year_hints(run, groups)
     done = 0
+    videos_total = sum(len(g.videos) for g in groups) or 1
     for g in groups:
         if _cancelled(cancel):
             return False
@@ -1204,7 +1244,7 @@ def analyze_plex(
             _film(run, g)
         done += len(g.videos)
         if progress is not None:
-            progress(min(done, total), total)
+            progress(half + half * min(done, videos_total) // videos_total, total)
     if progress is not None:
         progress(total, total)
     return True

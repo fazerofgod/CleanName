@@ -187,6 +187,8 @@ class NamingSettings:
     season_folder: str = "{Series Title} - Saison {season}"
     episode_file: str = (
         "{Series Title} ({Series Year}) - S{season:00}E{episode:00}{ - Episode Title}")
+    #: False: a loose movie is only renamed where it is (no ``Title (Year)/`` folder is created)
+    movie_folders: bool = True
 
 
 SETTINGS_VERSION = 4  # 2: verify_shortcuts_on_startup on by default; 3: ``naming`` section; 4: new default season folder
@@ -300,6 +302,8 @@ def _migrate_v2(settings: Settings) -> None:
     """v2 -> v3: the ``naming`` section appears with the Plex defaults (blank formats reset)."""
     default = NamingSettings()
     for f in dataclasses.fields(default):
+        if not isinstance(getattr(default, f.name), str):
+            continue
         if not str(getattr(settings.naming, f.name)).strip():
             setattr(settings.naming, f.name, getattr(default, f.name))
     settings.version = 3

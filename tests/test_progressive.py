@@ -144,7 +144,7 @@ def test_streams_rows_then_ends_identical_to_the_plain_verify(qtbot, tmp_path: P
     # Apply stays off while rows stream, and works at the end
     assert apply_seen and all(enabled is False for enabled, _tip in apply_seen)
     assert any(tip == "Analysis in progress" for _e, tip in apply_seen)
-    assert win.apply_button.isEnabled()
+    qtbot.waitUntil(lambda: not win._plan_stale and win.apply_button.isEnabled(), timeout=30000)
     assert win._streaming is False
 
     monkeypatch.undo()  # the plain verify (a later run would find the cache the first one wrote)
@@ -269,7 +269,6 @@ def test_streamed_group_rows_join_and_children_replace_pending_rows(qtbot, tmp_p
 
 def test_footer_texts(qtbot, tmp_path: Path) -> None:
     win = _window(qtbot, tmp_path, tmp_path)
-    win._scan_dialog = None
     win._on_progress(1240, 0, "Scanning")
     assert win.progress_label.text() == "Scanning… 1,240 files"
     win._on_progress(340, 2100, "Analyzing")

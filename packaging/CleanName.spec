@@ -1,6 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
-# Spec PyInstaller de CleanName (application fenêtrée, arm64).
-# Utilisation : scripts/build_app.sh (ou : pyinstaller --noconfirm packaging/CleanName.spec)
+# Spec PyInstaller de CleanName (application fenêtrée), arch = celle du processus (arm64, ou x86_64 sous Rosetta).
+# Utilisation : packaging/build_app.sh [--intel] (ou : pyinstaller --noconfirm packaging/CleanName.spec)
+import os
+import platform
 import re
 from pathlib import Path
 
@@ -34,7 +36,7 @@ exe = EXE(
     exclude_binaries=True,
     name="CleanName",
     console=False,
-    target_arch="arm64",
+    target_arch=platform.machine(),
     icon=ICON,
 )
 coll = COLLECT(exe, a.binaries, a.datas, name="CleanName")
@@ -50,6 +52,6 @@ app = BUNDLE(
         "CFBundleShortVersionString": VERSION,
         "CFBundleVersion": VERSION,
         "NSHighResolutionCapable": True,
-        "LSMinimumSystemVersion": "12.0",
+        "LSMinimumSystemVersion": os.environ.get("MIN_OS", "26.0"),
     },
 )

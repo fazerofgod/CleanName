@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from cleanname.ui.cleanup_dialog import CleanupDialog, TypedConfirmDialog
 from cleanname.ui.main_window import MainWindow
 from cleanname.ui.preferences_dialog import PreferencesDialog
 from cleanname.ui.quarantine_dialog import EmptyQuarantineDialog
-from helpers import build_plex_tree, wait_worker
+from helpers import build_plex_tree, wait_idle, wait_worker
 
 OLD = time.time() - 86400
 CHECKED, UNCHECKED, PARTIAL = (Qt.CheckState.Checked, Qt.CheckState.Unchecked,
@@ -405,13 +406,13 @@ def dl(tmp_path: Path) -> Path:
 def _load(window: MainWindow, qtbot, dl: Path) -> None:
     with wait_worker(qtbot, window.worker.finished):
         window.add_paths([dl])
-    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    wait_idle(qtbot, window)
 
 
 def _apply(window: MainWindow, qtbot) -> None:
     with wait_worker(qtbot, window.worker.apply_finished):
         window.apply_button.click()
-    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    wait_idle(qtbot, window)
 
 
 def test_menu_entries_and_actions(qtbot) -> None:
@@ -485,6 +486,28 @@ def test_window_refreshes_after_cleanup(qtbot, dl: Path, tmp_path: Path, monkeyp
         dialog.clean_button.click()
         wait_state(qtbot, dialog, "report")
         dialog.done_button.click()
-    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    wait_idle(qtbot, window)
     assert not any(i.source.suffix == ".nfo" for i in window.session.items)
     assert not (dl / "notes.nfo").exists()
+
+
+def test_refresh_after_cleanup_prunes_off_the_ui_thread(qtbot, dl: Path, tmp_path: Path, monkeypatch) -> None:
+    window = MainWindow(Settings(), state_path=tmp_path / "ui_state.json")
+    qtbot.addWidget(window)
+    _load(window, qtbot, dl)
+    victim = next(i for i in window.session.items if i.source.name.endswith(".nfo"))
+    victim.source.unlink()
+    threads: list[threading.Thread] = []
+    real = Session.prune_missing
+
+    def spy(self):
+        threads.append(threading.current_thread())
+        return real(self)
+
+    monkeypatch.setattr(Session, "prune_missing", spy)
+    with wait_worker(qtbot, window.worker.finished):
+        window.refresh_after_cleanup([dl])
+        assert window.is_busy  # the prune is a worker task, not a call on the UI thread
+    wait_idle(qtbot, window)
+    assert threads and all(t is not threading.main_thread() for t in threads)
+    assert victim.id not in {i.id for i in window.session.items}

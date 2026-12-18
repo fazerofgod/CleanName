@@ -25,7 +25,8 @@ import sys
 import threading
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
-from concurrent.futures import FIRST_COMPLETED, Future, wait
+from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, wait
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from typing import Any
 
@@ -307,14 +308,31 @@ class DirLister:
                 return
             self._futures[key] = self._pool.submit(self._lister, key)
 
-    def get(self, path: str | os.PathLike[str]) -> list[Entry]:
-        """The listing of ``path`` (``OSError`` as ``os.scandir`` would raise it)."""
+    def get(self, path: str | os.PathLike[str], cancel: threading.Event | None = None) -> list[Entry]:
+        """The listing of ``path`` (``OSError`` as ``os.scandir`` would raise it).
+
+        With ``cancel``, waits by 0.2 s slices and raises ``concurrent.futures.CancelledError`` once it is set.
+        """
         key = os.fspath(path)
         with self._lock:
             future = self._futures.pop(key, None)
         if future is None:
-            return self._lister(key)
-        return future.result()
+            if cancel is None:
+                return self._lister(key)
+            with self._lock:
+                if self._closed:
+                    raise CancelledError
+            future = self._pool.submit(self._lister, key)
+        if cancel is None:
+            return future.result()
+        while True:
+            if cancel.is_set():
+                future.cancel()
+                raise CancelledError
+            try:
+                return future.result(timeout=0.2)
+            except FutureTimeout:
+                continue
 
     def forget(self, path: str | os.PathLike[str]) -> None:
         """Drop a listing the consumer will not use (frees a slot of the window)."""

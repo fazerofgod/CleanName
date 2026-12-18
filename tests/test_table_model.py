@@ -56,7 +56,7 @@ def _col(model: FileTreeModel, index: QModelIndex, key: str) -> QModelIndex:
 
 def test_columns_have_no_include_column_and_expose_content_type(session: Session) -> None:
     model = FileTreeModel(session)
-    assert model.columns() == ["original", "transformed", "content", "status", "confidence", "warnings"]
+    assert model.columns() == ["original", "transformed", "content", "status", "confidence", "warnings", "added"]
     assert "include" not in FILE_COLUMNS
     assert [model.headerData(c, Qt.Orientation.Horizontal) for c in range(3)] == [
         "Original name", "Transformed name", "Content type"]

@@ -199,6 +199,25 @@ class ExtraInfo:
     needs_review: bool = False
 
 
+#: ``MediaItem.added`` of a file whose creation date was read but is no real date (placeholder or garbage):
+#: shown as unknown, and not read again by the backfill
+NO_DATE = 0
+_ADDED_MAX_NS = 4_102_444_800 * 10**9  # 2100-01-01: far inside Qt's signed 64-bit milliseconds
+
+
+def valid_added(ns: object) -> int | None:
+    """``ns`` when it is a plausible creation date in nanoseconds (after 1970, before 2100), else None
+    (unknown, NO_DATE or garbage).
+
+    A NAS can report an unset creation date as a value near 1904: negative, or, as macOS hands it over,
+    a huge unsigned number (~1.8e19 s). Given to Qt as such, it overflows its signed 64-bit integers.
+    Every value that reaches Qt (display, sort, folder aggregate) goes through here.
+    """
+    if isinstance(ns, bool) or not isinstance(ns, int):
+        return None
+    return ns if 0 < ns < _ADDED_MAX_NS else None
+
+
 @dataclass(slots=True)
 class MediaItem:
     """A scanned file or folder together with its proposed new name."""
@@ -232,6 +251,9 @@ class MediaItem:
     size: int | None = None
     #: modification time (ns) of a file, read with lstat by the scanner (None: unknown)
     mtime: int | None = None
+    #: creation date (ns, ``st_birthtime``) of a file on its volume: on a NAS, when it arrived in the
+    #: folder. Read by the scanner from its own lstat (None: unknown, or a folder)
+    added: int | None = None
     #: where the item comes from: None for a dropped or added file/folder, else the path of the
     #: shortcut whose verification listed it
     origin: str | None = None

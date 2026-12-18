@@ -36,6 +36,7 @@ def window(dl: Path, qtbot) -> MainWindow:
 
 def _idle(window: MainWindow, qtbot) -> None:
     qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    qtbot.waitUntil(lambda: not window._plan_stale, timeout=30000)  # the plan is checked after the rows
 
 
 def _load(window: MainWindow, qtbot, dl: Path) -> None:

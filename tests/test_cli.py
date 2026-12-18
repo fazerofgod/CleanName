@@ -33,7 +33,9 @@ def test_plan_json_organize(root: Path, capsys: pytest.CaptureFixture[str],
     assert data["summary"]["total"] == 9
     assert any(i["status"] == "error" for i in data["items"])
     assert snapshot_tree(root) == before
-    assert not _isolated_home.exists()  # no settings, no logs written
+    # No settings or logs written: only the parse cache (a pure cache, never media) may appear.
+    written = [p.name for p in _isolated_home.rglob("*") if p.is_file()] if _isolated_home.exists() else []
+    assert all(n.startswith("parse_cache.sqlite") for n in written), written
 
 
 def test_plan_text_clean(root: Path, capsys: pytest.CaptureFixture[str]) -> None:

@@ -444,8 +444,6 @@ def test_filters_are_disabled_in_sizes(win: MainWindow) -> None:
 def _settle(win: MainWindow, qtbot) -> None:
     """Let the verification started by a first selection end, and close its sheet."""
     qtbot.waitUntil(lambda: not win.is_busy, timeout=30000)
-    if win._scan_dialog is not None:
-        win._scan_dialog.accept()
 
 
 def test_sidebar_selection_recentres_the_chart(qtbot, win: MainWindow, lib) -> None:

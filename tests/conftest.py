@@ -12,10 +12,23 @@ import pytest  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def _isolated_home(tmp_path: Path) -> Iterator[Path]:
+    """Point CLEANNAME_HOME at a temporary folder for the whole test.
+
+    Set through ``os.environ`` rather than the ``monkeypatch`` fixture on purpose: several tests call
+    ``monkeypatch.undo()`` to restore what they patched, which would also undo a ``setenv`` made here
+    and let the rest of the test (and the worker threads it started) write into the REAL home.
+    """
     home = tmp_path / "cleanname_home"
-    monkeypatch.setenv("CLEANNAME_HOME", str(home))
-    return home
+    previous = os.environ.get("CLEANNAME_HOME")
+    os.environ["CLEANNAME_HOME"] = str(home)
+    try:
+        yield home
+    finally:
+        if previous is None:
+            os.environ.pop("CLEANNAME_HOME", None)
+        else:
+            os.environ["CLEANNAME_HOME"] = previous
 
 
 @pytest.fixture(autouse=True)
@@ -68,3 +81,15 @@ def _synchronous_volume_checks(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(VolumeMonitor, "synchronous", True)
     monkeypatch.setattr(VolumeMonitor, "WATCH_DIR", None)  # tests never watch /Volumes
+
+
+@pytest.fixture(autouse=True)
+def _parse_memo_isolated(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Empty in-memory parse cache before each test and no process pool (the pool test opts in)."""
+    from cleanname.core.parsing import memo
+
+    memo.reset()
+    monkeypatch.setattr(memo, "PARALLEL_ENABLED", False)
+    yield
+    memo.shutdown_pool()
+    memo.reset()

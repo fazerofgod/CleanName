@@ -151,7 +151,10 @@ def test_refresh_propagates_user_name_to_sidecars(root: Path) -> None:
 
 
 def test_analysis_never_writes(root: Path) -> None:
-    before = snapshot_tree(root)
+    def media_tree() -> dict[str, tuple[bool, int, int]]:  # the app's own cache folder is not media
+        return {k: v for k, v in snapshot_tree(root).items() if not k.startswith("cleanname_home")}
+
+    before = media_tree()
     for mode in Mode:
         run_pipeline(root, mode)
-    assert snapshot_tree(root) == before
+    assert media_tree() == before

@@ -25,8 +25,8 @@ from typing import Any
 
 from cleanname.core.config import Settings, app_support_dir
 from cleanname.core.models import (
-    ExtraCategory, ExtraInfo, ExtraScope, FileRole, ItemStatus, MediaItem, MediaType,
-    ReleaseInfo, SidecarInfo, to_jsonable)
+    NO_DATE, ExtraCategory, ExtraInfo, ExtraScope, FileRole, ItemStatus, MediaItem, MediaType,
+    ReleaseInfo, SidecarInfo, to_jsonable, valid_added)
 
 log = logging.getLogger(__name__)
 
@@ -47,8 +47,13 @@ def default_cache_path() -> Path:
     return app_support_dir() / "analysis_cache.sqlite"
 
 
+#: MediaItem fields left out of the layout: adding them must not invalidate existing caches
+#: (``added`` is backfilled in the background).
+_LAYOUT_EXCLUDED = frozenset({"added"})
+
+
 def _layout() -> str:
-    names = [[f.name for f in dataclasses.fields(c)]
+    names = [[f.name for f in dataclasses.fields(c) if f.name not in _LAYOUT_EXCLUDED]
              for c in (MediaItem, ReleaseInfo, ExtraInfo, SidecarInfo)]
     return json.dumps(names)
 
@@ -87,6 +92,20 @@ class CacheDiff:
 
 # -- (de)serialisation --------------------------------------------------------------------------
 
+def release_to_data(release: ReleaseInfo) -> dict[str, Any]:
+    """JSON-ready form of a release (rule traces are dropped, as in the item cache)."""
+    data = to_jsonable(release)
+    data["traces"] = []
+    return data
+
+
+def release_from_data(r: Mapping[str, Any]) -> ReleaseInfo:
+    """Inverse of :func:`release_to_data`."""
+    kw = _pick(ReleaseInfo, r, ("air_date", "media_type", "traces"))
+    return ReleaseInfo(**kw, media_type=MediaType(r.get("media_type", "unknown")),
+                       air_date=date.fromisoformat(r["air_date"]) if r.get("air_date") else None)
+
+
 def item_to_data(item: MediaItem, origin: Path) -> str:
     data = to_jsonable(item)
     data["source"] = _rel(item.source, origin)
@@ -107,12 +126,7 @@ def _pick(cls: type, data: Mapping[str, Any], skip: Iterable[str] = ()) -> dict[
 
 def item_from_data(text: str, origin: Path) -> MediaItem:
     d = json.loads(text)
-    release = None
-    if d.get("release"):
-        r = d["release"]
-        kw = _pick(ReleaseInfo, r, ("air_date", "media_type", "traces"))
-        release = ReleaseInfo(**kw, media_type=MediaType(r.get("media_type", "unknown")),
-                              air_date=date.fromisoformat(r["air_date"]) if r.get("air_date") else None)
+    release = release_from_data(d["release"]) if d.get("release") else None
     extra = None
     if d.get("extra"):
         e = d["extra"]
@@ -120,7 +134,7 @@ def item_from_data(text: str, origin: Path) -> MediaItem:
                           category=ExtraCategory(e["category"]), scope=ExtraScope(e["scope"]))
     sidecar = SidecarInfo(**_pick(SidecarInfo, d["sidecar"])) if d.get("sidecar") else None
     rel = d["source"]
-    return MediaItem(
+    item = MediaItem(
         **_pick(MediaItem, d, ("source", "role", "media_type", "release", "extra", "sidecar", "target_path",
                                "status", "scope_root", "traces")),
         source=origin if rel == ROOT_REL else origin / rel,
@@ -128,6 +142,9 @@ def item_from_data(text: str, origin: Path) -> MediaItem:
         sidecar=sidecar, status=ItemStatus(d["status"]),
         target_path=Path(d["target_path"]) if d.get("target_path") else None,
         scope_root=Path(d["scope_root"]) if d.get("scope_root") else None)
+    if item.added is not None and valid_added(item.added) is None:
+        item.added = NO_DATE  # garbage saved by an earlier version (a NAS placeholder date): read, no real date
+    return item
 
 
 def compute_diff(keys: Mapping[str, tuple[bool, int, int]],
@@ -164,10 +181,11 @@ class AnalysisCache:
             self._ready = True
         return conn
 
-    def has(self, shortcut: str, fingerprint: str) -> bool:
+    def has(self, shortcut: str, fingerprint: str, *, allow_stale: bool = False) -> bool:
+        """Is the shortcut cached under ``fingerprint``? ``allow_stale``: under any configuration."""
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT fingerprint FROM shortcuts WHERE shortcut=?", (shortcut,)).fetchone()
-        return row is not None and row[0] == fingerprint
+        return row is not None and (allow_stale or row[0] == fingerprint)
 
     def save(self, shortcut: str, fingerprint: str, rows: Iterable[CacheRow]) -> None:
         with closing(self._connect()) as conn, conn:
@@ -177,13 +195,22 @@ class AnalysisCache:
             conn.execute("INSERT OR REPLACE INTO shortcuts VALUES(?,?,strftime('%s','now'))",
                          (shortcut, fingerprint))
 
-    def load(self, shortcut: str, fingerprint: str) -> list[CacheRow] | None:
-        """The rows of a shortcut; None when absent or written under another configuration."""
-        if not self.has(shortcut, fingerprint):
-            return None
+    def load(self, shortcut: str, fingerprint: str, *, allow_stale: bool = False) -> list[CacheRow] | None:
+        """The rows of a shortcut; None when absent or written under another configuration
+        (unless ``allow_stale``: the rows are then returned whatever configuration wrote them)."""
+        state = self.load_state(shortcut, fingerprint, allow_stale=allow_stale)
+        return None if state is None else state[0]
+
+    def load_state(self, shortcut: str, fingerprint: str, *,
+                   allow_stale: bool = False) -> tuple[list[CacheRow], bool] | None:
+        """(rows, stale) in one read; ``stale``: written under a configuration other than ``fingerprint``."""
         with closing(self._connect()) as conn:
-            return [CacheRow(r[0], bool(r[1]), r[2], r[3], r[4]) for r in conn.execute(
+            row = conn.execute("SELECT fingerprint FROM shortcuts WHERE shortcut=?", (shortcut,)).fetchone()
+            if row is None or (row[0] != fingerprint and not allow_stale):
+                return None
+            rows = [CacheRow(r[0], bool(r[1]), r[2], r[3], r[4]) for r in conn.execute(
                 "SELECT relpath, is_dir, size, mtime_ns, data FROM entries WHERE shortcut=?", (shortcut,))]
+        return rows, row[0] != fingerprint
 
     def keys(self, shortcut: str, fingerprint: str) -> dict[str, tuple[bool, int, int]] | None:
         if not self.has(shortcut, fingerprint):
@@ -191,6 +218,22 @@ class AnalysisCache:
         with closing(self._connect()) as conn:
             return {r[0]: (bool(r[1]), r[2], r[3]) for r in conn.execute(
                 "SELECT relpath, is_dir, size, mtime_ns FROM entries WHERE shortcut=?", (shortcut,))}
+
+    def prune(self, keep: Iterable[str]) -> int:
+        """Delete the rows of every shortcut not exactly in ``keep``; VACUUM when anything went.
+        Returns the number of shortcuts removed."""
+        keep_set = set(keep)
+        with closing(self._connect()) as conn:
+            known = {r[0] for r in conn.execute("SELECT shortcut FROM shortcuts")}
+            known |= {r[0] for r in conn.execute("SELECT DISTINCT shortcut FROM entries")}
+            drop = sorted(known - keep_set)
+            if not drop:
+                return 0
+            with conn:
+                conn.executemany("DELETE FROM entries WHERE shortcut=?", [(k,) for k in drop])
+                conn.executemany("DELETE FROM shortcuts WHERE shortcut=?", [(k,) for k in drop])
+            conn.execute("VACUUM")
+        return len(drop)
 
     def forget(self, shortcut: str) -> None:
         with closing(self._connect()) as conn, conn:

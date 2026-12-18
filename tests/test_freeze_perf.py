@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QApplication, QComboBox, QStyleOptionViewItem
 from cleanname.core.config import Settings
 from cleanname.core.models import MediaItem, Mode, Operation
 from cleanname.core.planner import build_plan
+from cleanname.core import session as session_module
 from cleanname.core.session import Session
 from cleanname.diagnostics import UiWatchdog
 from cleanname.ui.main_window import MainWindow
@@ -139,6 +140,8 @@ def _count_plans(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 
 
 def test_content_type_choice_shows_the_new_name_at_once(big_window: MainWindow, qtbot, monkeypatch) -> None:
+    from guessit import guessit  # the app warms the parser at launch (_warm_up_parser): not part of the repaint
+    guessit("Warm.Up.2020.1080p.BluRay-GRP", {"name_only": True})
     win = big_window
     assert len(win.session.items) > 2900
     meter = FsMeter(monkeypatch)
@@ -161,7 +164,7 @@ def test_content_type_choice_shows_the_new_name_at_once(big_window: MainWindow, 
     assert seconds < 0.050, seconds  # the row is repainted well before any plan check
     assert meter.main_calls == 0  # no disk access on the UI thread
     assert not win.is_busy and win.apply_button.text() == "Checking…"
-    assert not win.apply_button.isEnabled() and not plans  # the full plan is not rebuilt yet
+    assert win.apply_button.isEnabled() and not plans  # Apply stays available (count unknown); no plan rebuilt yet
     assert item.id in win.session.pending_check
     assert _index(win, "Gag Reel.mkv", win.model.column_of("status")).data() == "Checking…"
 
@@ -198,17 +201,17 @@ def test_a_new_change_abandons_the_running_plan_check(big_window: MainWindow, qt
     win.PLAN_DEBOUNCE_MS = 10
     gate = threading.Event()
     started = threading.Event()
-    real = Session.build_plan
+    real = session_module.build_group_plans  # the disk-probing pass of Session.refresh_plan (Lot 2)
     seen: list[bool] = []
 
-    def slow(self, item_filter=None, *, cancel=None):
+    def slow(*args, cancel=None, **kwargs):
         if cancel is not None and not started.is_set():
             started.set()
             gate.wait(5)
             seen.append(cancel())  # obsolete by now: the next change was announced
-        return real(self, item_filter, cancel=cancel)
+        return real(*args, cancel=cancel, **kwargs)
 
-    monkeypatch.setattr(Session, "build_plan", slow)
+    monkeypatch.setattr(session_module, "build_group_plans", slow)
     reel = win.model.node_item(win.proxy.mapToSource(_index(win, "Gag Reel.mkv")))
     win.model.set_content_type(reel, "trailer")
     qtbot.waitUntil(started.is_set, timeout=10000)  # the first check runs (blocked in the worker)
@@ -513,6 +516,7 @@ def test_source_click_is_instant_and_touches_no_disk_on_the_ui_thread(qtbot, mon
     settings.bookmarks = list(shortcuts)
     win = MainWindow(settings)
     qtbot.addWidget(win)
+    win.shortcuts.select_source(("drops", None))  # the window opens on All shortcuts: start from the drops
     win.session.items = _items_over_shortcuts(shortcuts, 5000)
     win.session.refresh_plan()
     win.model.reset()
@@ -586,22 +590,22 @@ def test_episode_name_edit_is_instant_and_planned_by_the_worker(big_window: Main
 
 def test_concurrent_refresh_plan_calls_are_serialised(big_window: MainWindow, monkeypatch) -> None:
     session = big_window.session
-    real = Session.build_plan
+    real = session_module.build_group_plans
     state = {"active": 0, "max": 0}
     guard = threading.Lock()
 
-    def instrumented(self, *args, **kwargs):
+    def instrumented(*args, **kwargs):
         with guard:
             state["active"] += 1
             state["max"] = max(state["max"], state["active"])
         try:
             time.sleep(0.05)
-            return real(self, *args, **kwargs)
+            return real(*args, **kwargs)
         finally:
             with guard:
                 state["active"] -= 1
 
-    monkeypatch.setattr(Session, "build_plan", instrumented)
+    monkeypatch.setattr(session_module, "build_group_plans", instrumented)
     worker = threading.Thread(target=session.refresh_plan)
     worker.start()
     session.refresh_plan()  # "UI thread" call at the same time

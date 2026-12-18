@@ -13,15 +13,16 @@ HEADER_V_MARGIN = 12
 SEARCH_WIDTH = 220
 
 
-def apply_text(count: int | None) -> str:
+def apply_text(count: int | None, held_back: str = "") -> str:
     """Label of the Apply button: ``Apply N changes`` (``Apply 1 change``), ``Nothing to apply`` at 0.
 
-    ``None``: the plan is being checked in the background (``Checking…``).
+    ``None``: the plan is being checked in the background (``Checking…``). ``held_back``: what to say
+    instead of "Nothing to apply" at 0 when operations exist but wait (stale or offline shortcuts).
     """
     if count is None:
         return "Checking…"
     if count <= 0:
-        return "Nothing to apply"
+        return held_back or "Nothing to apply"
     return f"Apply {count} change" if count == 1 else f"Apply {count} changes"
 
 
@@ -51,6 +52,9 @@ class HeaderBar(QWidget):
         self.search = SearchField()
         self.search.setPlaceholderText("Search")
         self.search.setFixedWidth(SEARCH_WIDTH)
+        self.clear_button = ControlButton("Clear")  # Drops only: empties the list
+        self.clear_button.setToolTip("Empty the Drops list (shortcut items stay in their shortcut)")
+        self.clear_button.setVisible(False)
         self.apply_button = ApplyButton(apply_text(0))
         self.apply_button.setToolTip("Rename everything now (⌘↩)")
         self.apply_button.setDefault(True)
@@ -64,7 +68,8 @@ class HeaderBar(QWidget):
         self.menu_button.setToolTip("Menu")
         self._menu: QMenu | None = None
         row = [self.segmented, self.type_combo, self.status_combo, None, self.search,
-               self.apply_button, self.naming_button, self.clean_button, self.verify_button, self.menu_button]
+               self.clear_button, self.apply_button, self.naming_button, self.clean_button, self.verify_button,
+               self.menu_button]
         for column, widget in enumerate(row):
             if widget is not None:
                 grid.addWidget(widget, 0, column, Qt.AlignmentFlag.AlignVCenter)
@@ -79,8 +84,8 @@ class HeaderBar(QWidget):
     def menu(self) -> QMenu | None:
         return self._menu
 
-    def set_pending(self, count: int | None) -> None:
-        self.apply_button.setText(apply_text(count))
+    def set_pending(self, count: int | None, held_back: str = "") -> None:
+        self.apply_button.setText(apply_text(count, held_back))
         self.apply_button.updateGeometry()
 
     def paintEvent(self, _event) -> None:  # noqa: N802

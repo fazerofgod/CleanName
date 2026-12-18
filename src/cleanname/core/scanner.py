@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import math
 import os
 import stat
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from concurrent.futures import CancelledError
 from pathlib import Path
 
+from cleanname.core import fastwalk
 from cleanname.core.config import Settings
-from cleanname.core.models import MediaItem, Mode
+from cleanname.core.models import NO_DATE, MediaItem, Mode, valid_added
 
 _CHUNK = 1024 * 1024
+WALK_WORKERS = 8  # folders listed at once (latency-bound on a NAS), same as library_index
 BATCH_SECONDS = 0.4  # ``on_batch`` is called at least this often...
 BATCH_ITEMS = 300  # ...or as soon as this many items were found
 
@@ -33,6 +37,10 @@ class ScanResult:
     items: list[MediaItem] = field(default_factory=list)
     skipped: list[SkippedEntry] = field(default_factory=list)
     duplicates: list[Path] = field(default_factory=list)
+    #: real path of each duplicate (to find the session item it duplicates)
+    duplicate_reals: dict[Path, str] = field(default_factory=dict)
+    #: ids of the existing items a drop pinned to the Drops list (set by Session.add_paths)
+    pinned_ids: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     limit_exceeded: bool = False
     #: real path of every item (computed once per folder, not once per item)
@@ -49,6 +57,20 @@ def _sort_key(name: str) -> tuple[str, str]:
     return (name.casefold(), name)
 
 
+def birthtime_ns(st: os.stat_result) -> int | None:
+    """Creation date of a stat result in ns (``st_birthtime``, macOS): None when the platform has none,
+    NO_DATE when the volume reports a placeholder or garbage instead of a date (see ``valid_added``)."""
+    ns = getattr(st, "st_birthtime_ns", None)
+    if ns is None:
+        bt = getattr(st, "st_birthtime", None)
+        if bt is None:
+            return None
+        if not math.isfinite(bt):
+            return NO_DATE
+        ns = int(bt * 1e9)
+    return valid_added(int(ns)) or NO_DATE
+
+
 def _real(path: Path | str) -> str:
     return os.path.realpath(path)
 
@@ -58,7 +80,8 @@ class _Scanner:
                  cancel: threading.Event | None, progress: Callable[[int], None] | None,
                  allow_exceed_limit: bool, folder_behavior: str | None = None,
                  on_path: Callable[[Path, bool], None] | None = None,
-                 on_batch: Callable[[list[MediaItem]], None] | None = None) -> None:
+                 on_batch: Callable[[list[MediaItem]], None] | None = None,
+                 existing_real: set[str] | None = None) -> None:
         self.settings = settings
         self.on_path = on_path
         self.on_batch = on_batch
@@ -71,8 +94,11 @@ class _Scanner:
         self.allow_exceed = allow_exceed_limit
         self.behavior = folder_behavior or self.scan.folder_drop_behavior.get(
             mode.value, "both" if mode is Mode.PLEX else "contents")
-        self.seen = {_real(p) for p in (existing or set())}
+        # ``existing_real`` is already resolved (no disk); ``existing`` is resolved here (disk).
+        self.seen = set(existing_real or ())
+        self.seen.update(_real(p) for p in (existing or ()))
         self.result = ScanResult()
+        self._lister: fastwalk.DirLister | None = None
 
     # -- filters ---------------------------------------------------------------------------
     def _filtered(self, path: Path) -> str | None:
@@ -93,19 +119,20 @@ class _Scanner:
         self.result.skipped.append(SkippedEntry(path, reason))
 
     def _add(self, path: Path, is_dir: bool, real: str | None = None,
-             stat_of: tuple[int | None, int | None] | None = None) -> None:
+             stat_of: tuple[int | None, int | None, int | None] | None = None) -> None:
         self._check_cancel()
         real = real if real is not None else _real(path)
         if real in self.seen:
             self.result.duplicates.append(path)
+            self.result.duplicate_reals[path] = real
             return
         if len(self.result.items) >= self.scan.max_items and not self.allow_exceed:
             self.result.limit_exceeded = True
             raise _Stop
         self.seen.add(real)
-        size, mtime = stat_of if stat_of is not None else self._stat(path, is_dir)
+        size, mtime, added = stat_of if stat_of is not None else self._stat(path, is_dir)
         self.result.reals[path] = real
-        self.result.items.append(MediaItem(source=path, is_dir=is_dir, size=size, mtime=mtime))
+        self.result.items.append(MediaItem(source=path, is_dir=is_dir, size=size, mtime=mtime, added=added))
         if self.progress is not None:
             self.progress(len(self.result.items))
         if self.on_batch is not None:
@@ -125,15 +152,16 @@ class _Scanner:
             self.on_batch(batch)
 
     @staticmethod
-    def _stat(path: Path, is_dir: bool) -> tuple[int | None, int | None]:
-        """(size, mtime in ns) of a file via lstat (read-only); None for folders or unreadable entries."""
+    def _stat(path: Path, is_dir: bool) -> tuple[int | None, int | None, int | None]:
+        """(size, mtime in ns, creation date in ns) of a file via lstat (read-only); None for folders
+        or unreadable entries."""
         if is_dir:
-            return None, None
+            return None, None, None
         try:
             st = os.lstat(path)
-            return st.st_size, st.st_mtime_ns
+            return st.st_size, st.st_mtime_ns, birthtime_ns(st)
         except OSError:
-            return None, None
+            return None, None, None
 
     # -- traversal -------------------------------------------------------------------------
     def _lstat(self, path: Path) -> os.stat_result | None:
@@ -165,25 +193,21 @@ class _Scanner:
             return False, False
         return stat.S_ISDIR(st.st_mode), stat.S_ISDIR(st.st_mode)
 
-    def _classify_entry(self, entry: os.DirEntry[str], path: Path) -> tuple[bool, bool, tuple[int | None, int | None] | None, bool] | None:
-        """``(is_dir, traversable, (size, mtime), is_link)`` from a directory entry (one lstat per file,
-        none for a folder); None when the entry must be skipped."""
-        try:
-            if entry.is_symlink():
-                return self._classify_link(path)
-            if entry.is_dir(follow_symlinks=False):
-                return True, True, (None, None), False
-            st = entry.stat(follow_symlinks=False)
-            if stat.S_ISLNK(st.st_mode):
-                return self._classify_link(path)
-            return False, False, (st.st_size, st.st_mtime_ns), False
-        except FileNotFoundError:
-            self._skip(path, "path does not exist")
-        except OSError as exc:
-            self._skip(path, f"cannot read: {exc.strerror or exc}")
-        return None
+    def _classify_entry(self, entry: fastwalk.Entry, path: Path) -> tuple[bool, bool, tuple[int | None, int | None, int | None] | None, bool] | None:
+        """``(is_dir, traversable, (size, mtime, added), is_link)`` from a listing entry (attributes came with
+        the listing: no stat); None when the entry must be skipped."""
+        if entry.is_symlink:
+            return self._classify_link(path)
+        if entry.is_dir:
+            return True, True, (None, None, None), False
+        if entry.mtime_ns is None:
+            self._skip(path, "cannot read: attributes unavailable")
+            return None
+        bt = entry.birthtime_ns
+        added = None if bt is None else (valid_added(bt) or NO_DATE)
+        return False, False, (entry.size, entry.mtime_ns, added), False
 
-    def _classify_link(self, path: Path) -> tuple[bool, bool, tuple[int | None, int | None] | None, bool] | None:
+    def _classify_link(self, path: Path) -> tuple[bool, bool, tuple[int | None, int | None, int | None] | None, bool] | None:
         if not self.scan.follow_symlinks:
             self._skip(path, "symbolic link (not followed)")
             return None
@@ -197,23 +221,31 @@ class _Scanner:
             return None
         return False, False, None, True
 
+    def _listing(self, folder: Path) -> list[fastwalk.Entry]:
+        """Entries of ``folder`` (listed ahead on the pool when prefetched); cancel-aware; OSError as scandir."""
+        assert self._lister is not None
+        key = str(folder)
+        self._lister.prefetch(key)
+        try:
+            return self._lister.get(key, self.cancel)
+        except CancelledError:
+            raise _Stop from None
+
     def _walk(self, folder: Path, depth: int, add_folders: bool, real_folder: str | None = None) -> None:
         try:
-            with os.scandir(folder) as it:
-                entries = sorted(it, key=lambda e: _sort_key(e.name))
+            entries = sorted(self._listing(folder), key=lambda e: _sort_key(e.name))
         except OSError as exc:
             self._skip(folder, f"cannot list folder: {exc.strerror or exc}")
             return
         if real_folder is None:
             real_folder = _real(folder)
-        kinds: dict[str, str] = {}
-        for entry in entries:
-            try:
-                kinds[entry.name] = ("l" if entry.is_symlink()
-                                     else "d" if entry.is_dir(follow_symlinks=False) else "f")
-            except OSError:
-                kinds[entry.name] = "l"
-        self.result.listing[folder] = kinds
+        self.result.listing[folder] = {
+            e.name: ("l" if e.is_symlink else "d" if e.is_dir else "f") for e in entries}
+        assert self._lister is not None
+        if depth < self.scan.max_depth:  # list the sub-folders ahead: the round trips overlap
+            for entry in entries:
+                if entry.is_dir and self._filtered(folder / entry.name) is None:
+                    self._lister.prefetch(entry.path)
         for entry in entries:
             self._check_cancel()
             name = entry.name
@@ -249,6 +281,13 @@ class _Scanner:
                     "items already organised may be proposed again")
 
     def run(self, paths: list[Path]) -> ScanResult:
+        self._lister = fastwalk.DirLister(WALK_WORKERS, window=256)
+        try:
+            return self._run(paths)
+        finally:
+            self._lister.close()
+
+    def _run(self, paths: list[Path]) -> ScanResult:
         try:
             for raw in paths:
                 self._check_cancel()
@@ -287,17 +326,20 @@ def scan(
     folder_behavior: str | None = None,
     on_path: Callable[[Path, bool], None] | None = None,
     on_batch: Callable[[list[MediaItem]], None] | None = None,
+    existing_real: set[str] | None = None,
 ) -> ScanResult:
     """Scan dropped ``paths`` into items (read-only, deterministic, case-insensitive order).
 
     ``on_batch(items)`` receives the new items every ~0.4 s or 300 items (streaming); a scan that
     ends before its first batch is due never calls it.
 
+    ``existing_real``: real paths already known (no ``realpath`` call on them, unlike ``existing``).
+
     ``folder_behavior`` ("itself", "contents" or "both") overrides the configured one.
     ``on_path(path, is_dir)`` is called for every entry visited (not filtered, not skipped).
     """
     return _Scanner(settings, mode, existing, cancel, progress, allow_exceed_limit,
-                    folder_behavior, on_path, on_batch).run(list(paths))
+                    folder_behavior, on_path, on_batch, existing_real).run(list(paths))
 
 
 def _blake2b(path: Path, cancel: threading.Event | None) -> str | None:

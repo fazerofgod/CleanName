@@ -39,6 +39,11 @@ def wait_worker(qtbot, signal, timeout: int = 30000) -> Iterator[None]:
         latch.deleteLater()
 
 
+def wait_idle(qtbot, window, timeout: int = 30000) -> None:
+    """Wait until the window is not busy and its background plan check is done."""
+    qtbot.waitUntil(lambda: not window.is_busy and not window._plan_stale, timeout=timeout)
+
+
 def make_tree(root: Path, relpaths: list[str]) -> None:
     """Create empty files, and directories for entries ending with ``/``."""
     for rel in relpaths:
@@ -51,9 +56,11 @@ def make_tree(root: Path, relpaths: list[str]) -> None:
 
 
 def snapshot_tree(root: Path) -> dict[str, tuple[bool, int, int]]:
-    """Map every path under ``root`` to ``(is_dir, size, mtime_ns)`` (``lstat``, no following)."""
+    """Map every path under ``root`` (minus the isolated ``cleanname_home``) to ``(is_dir, size, mtime_ns)`` (``lstat``, no following)."""
     out: dict[str, tuple[bool, int, int]] = {}
     for dirpath, dirnames, filenames in os.walk(root):
+        if Path(dirpath) == root and "cleanname_home" in dirnames:
+            dirnames.remove("cleanname_home")  # the isolated app home (caches) is not user media
         for name in dirnames + filenames:
             p = Path(dirpath) / name
             st = os.lstat(p)

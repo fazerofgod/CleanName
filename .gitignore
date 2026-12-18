@@ -8,3 +8,7 @@ dist/
 .DS_Store
 .coverage
 htmlcov/
+
+# Packaging (build_CleanName.command)
+build-intel/
+*.dmg

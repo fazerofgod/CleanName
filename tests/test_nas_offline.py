@@ -261,6 +261,7 @@ def test_click_on_a_cached_shortcut_does_not_rescan(qtbot, tmp_path: Path, monke
     qtbot.waitUntil(lambda: not win.is_busy and {str(a), str(b)} <= win.session.loaded_origins)
     qtbot.waitUntil(lambda: not win._index_running)
     qtbot.wait(50)
+    win.shortcuts.select_path(str(a))  # the window opened on b (the last selection): move away from it
     win.session.remove_origin(str(b))  # as if it had not been loaded yet
     win.session.loaded_origins.discard(str(b))
     calls: list = []

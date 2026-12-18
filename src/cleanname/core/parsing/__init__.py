@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 
 from cleanname.core.models import ReleaseInfo
+from cleanname.core.parsing import memo
 from cleanname.core.parsing.base import ReleaseParser, reading_key
 from cleanname.core.parsing.guessit_adapter import GuessitParser
 from cleanname.core.parsing.neurelease_adapter import NeureleaseParser
@@ -52,14 +53,35 @@ class CompositeParser:
         fallback: ReleaseParser,
         second_opinion: ReleaseParser | None = None,
         second_opinion_enabled: bool = True,
+        memoize: bool = False,
     ) -> None:
         self.primary = primary
         self.fallback = fallback
         self.second_opinion = second_opinion
         self.second_opinion_enabled = second_opinion_enabled
+        #: remember results by (second opinion active, is_dir, stem), see :mod:`.memo`; only the
+        #: shared parser (:func:`get_parser`) does, a hand-built one may use arbitrary parsers
+        self.memoize = memoize
         self._lock = threading.RLock()
 
+    @property
+    def second_opinion_active(self) -> bool:
+        """Does the second opinion take part in the readings right now?"""
+        return self.second_opinion is not None and self.second_opinion_enabled
+
     def parse(self, stem: str, *, is_dir: bool = False) -> ReleaseInfo:
+        """The reading of ``stem`` (a private object: callers may mutate it)."""
+        if not self.memoize:
+            return self.parse_raw(stem, is_dir=is_dir)
+        active = self.second_opinion_active
+        info = memo.lookup(active, is_dir, stem)
+        if info is None:
+            info = self.parse_raw(stem, is_dir=is_dir)
+            memo.store(active, is_dir, stem, info)  # a copy: stored before any caller can mutate it
+        return info
+
+    def parse_raw(self, stem: str, *, is_dir: bool = False) -> ReleaseInfo:
+        """Parse without any memo."""
         with self._lock:
             return self._parse(stem, is_dir)
 
@@ -109,6 +131,6 @@ def get_parser(second_opinion: bool = True) -> CompositeParser:
     """
     global _PARSER
     if _PARSER is None:
-        _PARSER = CompositeParser(GuessitParser(), RulesParser(), _make_second_opinion())
+        _PARSER = CompositeParser(GuessitParser(), RulesParser(), _make_second_opinion(), memoize=True)
     _PARSER.second_opinion_enabled = second_opinion
     return _PARSER

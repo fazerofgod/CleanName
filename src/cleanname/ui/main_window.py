@@ -10,7 +10,9 @@ import dataclasses
 import logging
 import os
 import sys
+import threading
 import time
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -75,7 +77,7 @@ from cleanname.logging_setup import error_log_path, log_session_start, setup_log
 from cleanname.ui.cleanup_dialog import CleanupDialog
 from cleanname.ui.delegates import ContentTypeDelegate, RowDelegate
 from cleanname.ui.header import HeaderBar
-from cleanname.ui.scan_dialog import PHASE_ANALYZING, PHASE_SCANNING, ScanDialog
+from cleanname.core.parsing import memo as parse_memo
 from cleanname.ui.app_icon import load_app_icon
 from cleanname.ui.details_panel import DetailsPanel
 from cleanname.ui.history_dialog import HistoryDialog
@@ -89,6 +91,7 @@ from cleanname.ui.preferences_dialog import PreferencesDialog
 from cleanname.ui.quarantine_dialog import EmptyQuarantineDialog
 from cleanname.ui.shortcuts_panel import SOURCE_ALL, SOURCE_DROPS, SOURCE_SHORTCUT, ShortcutsPanel, Source
 from cleanname.ui.table_model import (
+    COL_ADDED,
     COL_CONFIDENCE,
     COL_CONTENT,
     COL_ORIGINAL,
@@ -113,7 +116,7 @@ from cleanname.ui.ui_state import load_ui_state, save_ui_state, ui_state_path
 from cleanname.ui.sizes_view import SizesView
 from cleanname.ui.widgets import CentralArea, DropZone, FooterBar, ItemTreeView, LoadBar, NoticePane
 from cleanname.ui import style
-from cleanname.ui.workers import PHASE_ANALYZE, AnalysisWorker, abandon_if_running, EditResult, IndexWorker, ScanActivity, VolumeMonitor, WorkerThread
+from cleanname.ui.workers import PHASE_ANALYZE, PHASE_SAVING, PHASE_UPDATING, PHASE_VERIFY, AnalysisWorker, abandon_if_running, EditResult, IndexWorker, ScanActivity, VolumeMonitor, WorkerThread
 
 log = logging.getLogger(__name__)
 
@@ -134,11 +137,14 @@ VIEWS = [VIEW_FILES, VIEW_FOLDERS, VIEW_SIZES, VIEW_ACTIONS]
 _VIEW_LABELS = {VIEW_FILES: "Files", VIEW_FOLDERS: "Folders", VIEW_SIZES: "Sizes", VIEW_ACTIONS: "Actions"}
 _PAGE_VIEWS = (VIEW_SIZES, VIEW_ACTIONS)  # full pages: no list filters, no load / offline / pending bars
 _LIST_VIEWS = (VIEW_FILES, VIEW_FOLDERS)  # the views that are item lists (the others have no rows)
-_DEFAULT_WIDTHS = {COL_CONTENT: 150, COL_STATUS: 120, COL_CONFIDENCE: 90, COL_WARNINGS: 80}
+_DEFAULT_WIDTHS = {COL_CONTENT: 150, COL_STATUS: 120, COL_CONFIDENCE: 90, COL_WARNINGS: 80, COL_ADDED: 130}
 _STRETCHED = (COL_ORIGINAL, COL_TRANSFORMED)
 _SIDEBAR_WIDTH = 240
 SIZES_DISABLED_TIP = "Select a shortcut to see sizes"
-_OPTIONAL_COLUMNS = [COL_CONTENT, COL_STATUS, COL_CONFIDENCE, COL_WARNINGS]
+_OPTIONAL_COLUMNS = [COL_CONTENT, COL_STATUS, COL_CONFIDENCE, COL_WARNINGS, COL_ADDED]
+#: the columns that existed before ``columns_known`` was saved
+_HISTORICAL_COLUMNS = [COL_ORIGINAL, COL_TRANSFORMED, COL_CONTENT, COL_STATUS, COL_CONFIDENCE, COL_WARNINGS]
+_DEFAULT_SORT = (COL_ADDED, "desc")  # files view: newest first
 
 
 def paths_from_mime(mime: QMimeData) -> list[Path]:
@@ -170,7 +176,8 @@ class MainWindow(QMainWindow):
     reindex_finished = Signal(object)  # list[IndexResult]: every requested shortcut was walked
 
     #: quiet time after the last content-type change before the full plan is rebuilt (ms)
-    PLAN_DEBOUNCE_MS = 800
+    PLAN_DEBOUNCE_MS = 800  # a burst of edits
+    PLAN_FAST_DEBOUNCE_MS = 150  # a drop (and Apply, later): nothing else is about to change
 
     def __init__(self, settings: Settings, *, state_path: Path | None = None,
                  history: HistoryStore | None = None, settings_file: Path | None = None,
@@ -182,9 +189,18 @@ class MainWindow(QMainWindow):
         self.session = Session(settings, settings_file=settings_file)
         self.history = history or HistoryStore()
         self._busy = False
+        # checks toggled while a task runs: shown through the overlay (source path -> value), given to the
+        # session in order when the task ends (the worker owns the session until then)
+        self._check_overlay: dict[Path, bool] = {}
+        self._check_queue: list[tuple] = []
+        self._after_prune: list[Path] | None = None  # cleanup roots waiting for the worker's prune
         self._collapsed_groups: set[str] = set()  # folder rows closed by the user
         self._plan_gen = 0  # generation of the last change that makes the plan obsolete
         self._naming_dialog: NamingDialog | None = None
+        self._plan_dirty: set[str | None] = set()  # origins changed since the last completed plan check
+        self._plan_dirty_all = False  # ... or everything (naming format, settings, unknown scope)
+        self._plan_fast = False  # a trigger wants the short debounce
+        self._drop_skipped_text = ""  # why a drop added nothing (status bar at the end of the task)
         self._plan_stale = False  # the plan is being (re)checked in the background: Apply says Checking…
         self._count_cache: tuple | None = None
         self._accepted_cache: tuple | None = None
@@ -212,15 +228,36 @@ class MainWindow(QMainWindow):
         self._goto_all_after_verify = False
         self._current_origins: dict[Path, str] | None = None
         self._queued_verify: list[str] = []  # new shortcuts to scan once the running task ends
+        #: drops received during a task: (paths, allow_exceed, origins), started when it ends
+        self._queued_drops: list[tuple[list[Path], bool, dict[Path, str] | None]] = []
+        #: shortcuts shown from a stale cache, waiting for their background verify (volume reachable)
+        self._stale_pending: set[str] = set()
+        self._backfill_sent: set[str] = set()  # shortcuts whose creation dates were already asked for
         self._queued_deltas: list[tuple[str, object]] = []  # (shortcut, CacheDiff) to apply once idle
+        #: the running task is automatic background work a drop may cancel: ("verify", paths) / ("deltas", pairs)
+        self._preemptible: tuple[str, list] | None = None
+        self._preempted = False  # a drop cancelled the running automatic task: it restarts after the drop
+        self._first_flushed = False  # the running task already showed its first streamed rows
+        #: verifications a drop / Apply cancelled: (bookmarks, background, auto), restarted when those are done
+        self._requeue_verify: list[tuple[list[str] | None, bool, bool]] = []
+        self._apply_after_preempt = False  # Apply was clicked during a verification: it runs once that stops
+        self._drop_queued_t0: float | None = None  # when the pending drop was received (instrumentation)
+        self._drop_t0: float | None = None  # start of the running/last drop task, until its plan is ready
+        self._drop_task = False  # the running task is a drop
+        self._task_phase = "working"  # label of the running task (shown while a drop waits for it)
+        self._waiting_drops = 0  # dropped items queued behind the running task
+        self._drop_first_logged = False
         self._launch_load = False  # the cache load of the launch is running
         self._cached_at_launch: set[str] = set()  # shortcuts that had a cache when the window opened
         self._expanded: set[str] = set()
         self._auto_seen: set[str] = set()
         self._restoring = False
         # progressive listing: rows streamed by the worker are applied in batches, without a reset
+        self._focus_list_pending = False  # a drop was made: focus the list once it is shown
+        self._picking_paths = False  # the « Select a file » chooser is open
         self._streaming = False  # streamed rows are on screen (Apply says "Analysis in progress")
         self._streamed = False  # the running task streamed rows: its end swaps them for the final ones
+        self._inplace_final = False  # an Apply ended: its prebuilt rows are swapped in place (no reset)
         self._stream_counts: Counter = Counter()  # "Analyzing…" rows per origin (for the central page)
         self._partials: list[tuple[str | None, list[RowNode]]] = []
         self._partial_timer = QTimer(self)
@@ -240,7 +277,8 @@ class MainWindow(QMainWindow):
         self._quarantine_dialog: EmptyQuarantineDialog | None = None
         self._dialog_busy = False  # a cleanup dialog is deleting or restoring files
         self._auto_cleanup: tuple[CleanupReport, object] | None = None
-        self._scan_dialog: ScanDialog | None = None
+        self._progress_key: tuple[str, int] = ("", 0)  # (phase, total) of the footer bar: it never goes back
+        self._progress_done = 0
         self._scan_result: ScanResult | None = None
         self._verify_result: VerifyResult | None = None
         self._activity = ScanActivity()
@@ -282,13 +320,32 @@ class MainWindow(QMainWindow):
         self._wire()
         self._restore_state()
         self._sync_view_widgets()
-        self._refresh_shortcuts()  # selects Drop Files or Folders: the saved selection is kept but not restored
+        launch_source = self._initial_source()  # read before the sidebar's first selection overwrites it
+        self._refresh_shortcuts()  # selects Drop Files or Folders; the saved source is restored below
         self._after_reset()
         self._on_model_changed()
-        self._load_cache_at_launch()
+        self._load_cache_at_launch()  # before the selection: the selected shortcut is then not loaded twice
+        self._restore_source(launch_source)
         self._launch_remount()
 
     # -- construction ------------------------------------------------------------------------
+    def _initial_source(self) -> Source:
+        """The source the window opens on: the saved shortcut if it is still a shortcut, else All shortcuts
+        (Drop Files or Folders when there is none). Paths are compared in NFC (older data had NFD copies)."""
+        bookmarks = self.session.bookmarks
+        saved = self._state.get("selected_source")
+        if (isinstance(saved, list) and len(saved) == 2 and saved[0] == SOURCE_SHORTCUT
+                and isinstance(saved[1], str)):
+            wanted = unicodedata.normalize("NFC", saved[1])
+            for bookmark in bookmarks:
+                if unicodedata.normalize("NFC", bookmark) == wanted:
+                    return (SOURCE_SHORTCUT, bookmark)
+        return (SOURCE_ALL, None) if bookmarks else (SOURCE_DROPS, None)
+
+    def _restore_source(self, source: Source) -> None:
+        if source != self.shortcuts.selected_source():
+            self.shortcuts.select_source(source)
+
     def _initial_view(self) -> str:
         saved = self._state.get("view")
         return saved if saved in VIEWS else VIEW_FILES
@@ -296,18 +353,40 @@ class MainWindow(QMainWindow):
     def _initial_columns(self) -> list[str]:
         saved = self._state.get("columns_visible")
         if isinstance(saved, list) and all(isinstance(k, str) for k in saved):
-            keys = [k for k in FILE_COLUMNS if k in saved or k in (COL_ORIGINAL, COL_TRANSFORMED)]
-            return keys
+            known = self._state.get("columns_known")
+            if not (isinstance(known, list) and all(isinstance(k, str) for k in known)):
+                known = _HISTORICAL_COLUMNS
+            # a column the saved state never knew gets its default visibility
+            return [k for k in FILE_COLUMNS
+                    if k in (COL_ORIGINAL, COL_TRANSFORMED)
+                    or (k in saved if k in known else k in DEFAULT_VISIBLE_COLUMNS)]
         return list(DEFAULT_VISIBLE_COLUMNS)
+
+    def _initial_sort(self) -> tuple[str, str]:
+        """(column key, "asc" | "desc") saved by the user; the default (Date Added, newest first) otherwise."""
+        saved = self._state.get("sort")
+        if (isinstance(saved, list) and len(saved) == 2 and saved[0] in FILE_COLUMNS
+                and saved[1] in ("asc", "desc")):
+            return saved[0], saved[1]
+        return _DEFAULT_SORT
+
+    def _apply_initial_sort(self) -> None:
+        """Sort the files view (every level of the tree) by the saved or default column."""
+        key, order = self._initial_sort()
+        self.tree.sortByColumn(FILE_COLUMNS.index(key), Qt.SortOrder.DescendingOrder if order == "desc"
+                               else Qt.SortOrder.AscendingOrder)
 
     def _build_central(self) -> None:
         self.central = CentralArea(self)
-        self.empty_state = DropZone("Drop files or folders here", "or add a shortcut in the sidebar")
+        self.empty_state = DropZone("Drop files or folders here", "Select a file or add a shortcut in the sidebar",
+                                 link="Select a file")
+        self.empty_state.select_requested.connect(self.choose_paths_dialog)
         self.tree = ItemTreeView()
         self.tree.setModel(self.proxy)
         self.tree.setItemDelegate(RowDelegate(self.tree))
         self.tree.setItemDelegateForColumn(self.model.column_of(COL_CONTENT),
                                            ContentTypeDelegate(self.tree))
+        self._apply_initial_sort()
         self.folder_view = ItemTreeView(nested=False)
         self.folder_view.setModel(self.folder_proxy)
         self.folder_view.setItemDelegate(RowDelegate(self.folder_view))
@@ -412,11 +491,12 @@ class MainWindow(QMainWindow):
         self.act_ignore = self._action("Ignore", lambda: self.set_selected_ignored(True))
         self.act_unignore = self._action("Stop Ignoring", lambda: self.set_selected_ignored(False))
         self.act_remove = self._action("Remove from List", self.remove_selected,
-                                       ["Backspace", "Delete"])
+                                       ["Backspace", "Delete", "Ctrl+Backspace"])
         for action in (self.act_undo, self.act_edit, self.act_remove):
             action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             self.tree.addAction(action)
             self.folder_view.addAction(action)
+        self.act_select_all = self._action("Select All", self.select_all_rows, "Ctrl+A")
         self.act_check_all = self._action("Check All", lambda: self.set_source_checked(True))
         self.act_uncheck_all = self._action("Uncheck All", lambda: self.set_source_checked(False))
         self.act_copy_original = self._action("Copy Original Name", lambda: self._copy(0))
@@ -446,6 +526,8 @@ class MainWindow(QMainWindow):
         self.naming_button = self.header.naming_button
         self.naming_button.clicked.connect(self.act_naming.trigger)
         self.verify_button = self.header.verify_button
+        self.clear_button = self.header.clear_button
+        self.clear_button.clicked.connect(self.clear_drops)
         self.clean_button.clicked.connect(self.act_clean.trigger)
         self.verify_button.clicked.connect(self.act_verify.trigger)
         self.header.set_menu(self._build_header_menu())
@@ -500,6 +582,7 @@ class MainWindow(QMainWindow):
             else:
                 edit_menu.addAction(action)
         edit_menu.addSeparator()
+        edit_menu.addAction(self.act_select_all)
         edit_menu.addAction(self.act_find)
         view_menu = bar.addMenu("View")
         for view in VIEWS:
@@ -590,6 +673,7 @@ class MainWindow(QMainWindow):
         self.worker.verify_finished.connect(self._on_verify_finished)
         self.worker.cache_loaded.connect(self._on_cache_loaded)
         self.worker.delta_applied.connect(self._on_delta_applied)
+        self.worker.added_filled.connect(self._on_added_filled)
         self.worker.apply_finished.connect(self._on_apply_finished)
         self.worker.auto_cleanup_finished.connect(self._on_auto_cleanup_finished)
         self.worker.undo_finished.connect(self._on_undo_finished)
@@ -630,7 +714,8 @@ class MainWindow(QMainWindow):
     def _has_cache(self, path: str) -> bool:
         """Is the content of a shortcut cached? An offline one is answered from the launch's listing
         (no disk call on the UI thread); a reachable one asks the cache."""
-        return path in self._cached_at_launch or (self._is_available(path) and self.session.has_cache(path))
+        return path in self._cached_at_launch or (
+            self._is_available(path) and self.session.has_cache(path, allow_stale=True))
 
     def _launch_remount(self) -> None:
         """Once per launch: mount again, silently, the network shortcuts the monitor finds unreachable. Its
@@ -707,6 +792,10 @@ class MainWindow(QMainWindow):
         if not self._closed and self._dropped_cache is not None and Path(path) in self._dropped_cache[0]:
             self._dropped_cache = None  # folder or not: recomputed from the answer
             self._update_actions()
+        if path in self._stale_pending and not self._closed:
+            QTimer.singleShot(0, self._run_queued_verify)  # a stale cache waits for this answer
+        if available:
+            self._request_added_backfill()
         if path in self._startup_waiting:
             self._startup_waiting.discard(path)
             if not self._startup_waiting and not self._closed:
@@ -737,6 +826,10 @@ class MainWindow(QMainWindow):
             self._save_shortcut_state()
         self._refresh_shortcuts(check=False)
         self._on_model_changed()
+        if available and path in self._stale_pending:  # reachable again: verify it now
+            QTimer.singleShot(0, self._run_queued_verify)
+        if available:
+            self._request_added_backfill()
 
     # -- library index (own thread, never sets _busy) ------------------------------------------
     def _start_index_worker(self) -> None:
@@ -820,6 +913,8 @@ class MainWindow(QMainWindow):
         self.model.name_requested.connect(self._request_name)
         self.folder_model.name_requested.connect(self._request_name)
         self.folder_model.edited.connect(self._on_folders_edited)
+        self.model.set_check_queue(self._check_overlay, None)
+        self.folder_model.set_check_queue(self._check_overlay, None)
         self.model.checks_changed.connect(self._on_checks_changed)
         self.folder_model.checks_changed.connect(self._on_checks_changed)
         self.tree.check_toggle_requested.connect(self.toggle_selected_checks)
@@ -865,12 +960,17 @@ class MainWindow(QMainWindow):
             "columns": dict(self._col_widths),
             "details_visible": self.dock.isVisibleTo(self),
             "columns_visible": list(self._visible_columns),
+            "columns_known": list(FILE_COLUMNS),
             "splitter": [int(s) for s in self.splitter.sizes()],
             "shortcuts_visible": self.shortcuts.isVisibleTo(self),
             "view": self._preferred_view,
             "selected_source": list(self._source),
             "selected_shortcut": self.shortcuts.selected_path(),
         })
+        header = self.tree.header()
+        if 0 <= header.sortIndicatorSection() < len(FILE_COLUMNS):
+            self._state["sort"] = [FILE_COLUMNS[header.sortIndicatorSection()],
+                                   "desc" if header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder else "asc"]
         save_ui_state(self._state, self._state_path)
 
     def _last_dir(self) -> str:
@@ -1036,19 +1136,33 @@ class MainWindow(QMainWindow):
         self._busy = busy
         self.model.set_editable(not busy)
         self.folder_model.set_editable(not busy)
+        sink = self._queue_checks if busy and not self._executing else None  # Apply / Undo refuse toggles
+        self.model.set_check_queue(self._check_overlay, sink)
+        self.folder_model.set_check_queue(self._check_overlay, sink)
         for widget in (self.progress_label, self.progress_bar, self.cancel_button):
-            widget.setVisible(busy and self._scan_dialog is None)
+            widget.setVisible(busy)
         self.shortcuts.set_enabled_actions(not busy)
         self._update_actions()
+
+    def _verify_running(self) -> bool:
+        """A verification is running: a drop or Apply cancels it and it restarts afterwards."""
+        return self._busy and self._preemptible is not None and self._preemptible[0] in ("verify", "uverify")
 
     def _update_actions(self) -> None:
         busy = self._busy
         view = self.active_view if hasattr(self, "tree") else None
         selected = bool(view.selectionModel().selectedRows()) if view is not None else False
         pending = self._apply_count()
-        self.header.set_pending(pending)
+        held = ""
+        if pending == 0:  # nothing runs now, but operations wait: never say "Nothing to apply"
+            held = ("Waiting for refresh" if self._stale_count()
+                    else "Waiting for volume" if self._offline_count() else "")
+        self.header.set_pending(pending, held)
         self.apply_button.setToolTip(self._apply_tooltip(pending))
-        can_apply = not busy and pending is not None and pending > 0
+        # while the plan is being checked the count is unknown (None) but Apply stays available
+        can_apply = (not busy or self._verify_running()) and (
+            pending > 0 if pending is not None
+            else bool(self._accepted_ids(self.session.plan, self._count_key())))  # cached with the count
         self.apply_button.setEnabled(can_apply)
         self.act_apply.setEnabled(can_apply)
         for action in (self.act_add_files, self.act_add_folder, self.act_undo, self.act_settings,
@@ -1059,6 +1173,7 @@ class MainWindow(QMainWindow):
         self.naming_button.setEnabled(self.act_naming.isEnabled())
         self.clean_button.setEnabled(not busy and (self._source[0] != SOURCE_DROPS or bool(self._dropped_dirs())))
         self.clean_button.setToolTip(self._clean_tooltip())
+        self._update_clear_button()
         self.load_bar.button.setEnabled(not busy)
         self.act_reanalyze.setEnabled(not busy and bool(self.session.items))
         for action in (self.act_edit, self.act_reset, self.act_reanalyze_selected):
@@ -1084,6 +1199,7 @@ class MainWindow(QMainWindow):
         self._sync_central()
         self._refresh_counts()
         self._update_structural()
+        self._update_clear_button()
 
     def _update_structural(self) -> None:
         """Pending actions of the source on screen (cached plan only): banner count and Actions page."""
@@ -1170,21 +1286,43 @@ class MainWindow(QMainWindow):
     def _item_filter(self):
         """Predicate selecting the items of the source on screen (also used to restrict Apply)."""
         kind, path = self._source
-        return lambda item: origin_matches(kind, path, item.origin)
+        pins = self.session.drop_pins
+        return lambda item: origin_matches(kind, path, item.origin, item.id in pins)
+
+    def _offline_origins(self) -> set[str]:
+        return {b for b in self.session.bookmarks if not self._is_available(b)}
+
+    def _filter_without(self, origins: set[str]):
+        """:meth:`_item_filter` minus the items that came from ``origins``."""
+        shown = self._item_filter()
+        return (lambda item: shown(item) and item.origin not in origins) if origins else shown
 
     def _online_filter(self):
-        """Like :meth:`_item_filter`, minus the items of unreachable volumes (Apply never touches them)."""
-        shown = self._item_filter()
-        offline = {b for b in self.session.bookmarks if not self._is_available(b)}
-        return (lambda item: shown(item) and item.origin not in offline) if offline else shown
+        """Like :meth:`_item_filter`, minus what Apply must not touch: the items of unreachable volumes, and
+        those of a shortcut listed from a stale cache (their proposed names come from old settings until
+        its background verify ends)."""
+        return self._filter_without(self._offline_origins() | self.session.stale_origins)
+
+    def _held_back_count(self, origins: set[str]) -> int:
+        """Operations of the checked items of the source on screen that come from ``origins``."""
+        if not origins or self.session.plan is None:
+            return 0
+        everything = self.session.accepted_ids(self._item_filter())
+        kept = self.session.accepted_ids(self._filter_without(origins))
+        return self.session.count_pending(everything - kept)
 
     def _offline_count(self) -> int:
         """Operations of the checked items of the source on screen that sit on offline volumes."""
-        if not any(not self._is_available(b) for b in self.session.bookmarks) or self.session.plan is None:
-            return 0
-        everything = self.session.accepted_ids(self._item_filter())
-        online = self.session.accepted_ids(self._online_filter())
-        return self.session.count_pending(everything - online)
+        return self._held_back_count(self._offline_origins())
+
+    def _stale_count(self) -> int:
+        """Operations held back because their shortcut still waits for its refresh (stale cache)."""
+        return self._held_back_count(self.session.stale_origins - self._offline_origins())
+
+    def _count_key(self) -> tuple:
+        """What the Apply count depends on besides the plan: edits, source, items, stale and offline origins."""
+        return (self.session.user_edits.version, self._source, len(self.session.items),
+                frozenset(self.session.stale_origins), frozenset(self._offline_origins()))
 
     def _apply_count(self) -> int | None:
         """Operations Apply would run now: the checked items of the source on screen (None: checking).
@@ -1195,7 +1333,7 @@ class MainWindow(QMainWindow):
         if self._plan_stale:
             return None
         plan = self.session.plan
-        key = (self.session.user_edits.version, self._source, len(self.session.items))
+        key = self._count_key()
         cache = self._count_cache
         if cache is not None and cache[0] is plan and cache[1] == key:
             return cache[2]
@@ -1220,9 +1358,14 @@ class MainWindow(QMainWindow):
         offline = self._offline_count()
         if offline:
             base += f"\n{offline} item{'s' if offline != 1 else ''} on offline volumes {'are' if offline != 1 else 'is'} not included"
+        stale = self._stale_count()
+        if stale:
+            base += f"\n{stale} item{'s' if stale != 1 else ''} wait{'' if stale != 1 else 's'} for their shortcut to be refreshed"
+        if count is None:
+            return base + "\nChanges are being checked: the count is not known yet"
         if not count:
             return base
-        key = (self.session.user_edits.version, self._source, len(self.session.items))
+        key = self._count_key()
         files, folders = self.session.count_breakdown(self._accepted_ids(self.session.plan, key))
         parts = [f"{files} file{'s' if files != 1 else ''}"] if files else []
         if folders:
@@ -1285,7 +1428,12 @@ class MainWindow(QMainWindow):
             self.central.setCurrentWidget(self.actions_view)
             return
         if kind == SOURCE_DROPS:
-            self.central.setCurrentWidget(self.views if counts.get(None) else self.empty_state)
+            ids = {i.id for i in self.session.items}
+            pinned = any(p in ids for p in self.session.drop_pins)  # a re-listed shortcut item shows here too
+            self.central.setCurrentWidget(self.views if counts.get(None) or pinned else self.empty_state)
+            if self._focus_list_pending and self.central.currentWidget() is self.views:
+                self._focus_list_pending = False
+                self._focus_active_view()
         elif kind == SOURCE_ALL:
             if any(origin is not None for origin in counts):
                 self.central.setCurrentWidget(self.views)
@@ -1331,6 +1479,7 @@ class MainWindow(QMainWindow):
     def _begin_edit_task(self, message: str) -> None:
         """Light busy state: no dialog; content types can still be chosen (queued after the task)."""
         self._abandon_plan_check()
+        self._task_phase = message.rstrip("…")
         self._set_busy(True)
         self.model.set_pending(True)
         self.cancel_button.setVisible(False)
@@ -1345,7 +1494,7 @@ class MainWindow(QMainWindow):
         The full plan is rebuilt in the background once the changes stop for PLAN_DEBOUNCE_MS;
         until then Apply reads « Checking… ».
         """
-        self._invalidate_plan()
+        self._invalidate_plan(self._origins_of(ids))
         self.worker.set_content_type(ids, key)
 
     def open_error_log(self) -> None:
@@ -1363,16 +1512,37 @@ class MainWindow(QMainWindow):
 
     def _request_name(self, item_id: str, name: str | None) -> None:
         """Queue a manual-name edit: the row already shows it, the worker re-analyses then the plan is rebuilt."""
-        self._invalidate_plan()
+        self._invalidate_plan(self._origins_of([item_id]))
         self.worker.set_user_name(item_id, name)
 
-    def _invalidate_plan(self) -> None:
-        """The plan is obsolete: stop whatever checks it, mark Apply as checking, restart the debounce."""
+    def _origins_of(self, ids: list[str]) -> set[str | None]:
+        """Origins (None: drops) of the items ``ids``, in memory."""
+        wanted = set(ids)
+        return {i.origin for i in self.session.items if i.id in wanted}
+
+    def _invalidate_plan(self, origins: set[str | None] | frozenset | None = None, *,
+                         fast: bool = False) -> None:
+        """The plan is obsolete: stop whatever checks it, mark Apply as checking, restart the debounce.
+
+        ``origins``: the origins that changed (None = drops); the check probes the disk for the union
+        of those pending, the others reuse their plan. ``None`` as argument: everything. ``fast``: a drop
+        (or Apply, see :meth:`request_plan_for`) uses PLAN_FAST_DEBOUNCE_MS instead of PLAN_DEBOUNCE_MS.
+        """
+        if origins is None:
+            self._plan_dirty_all = True
+        else:
+            self._plan_dirty.update(origins)
+        self._plan_fast = self._plan_fast or fast
         self._plan_gen += 1
         self.worker.note_change(self._plan_gen)  # a running or queued older plan check stops
         self._plan_stale = True
-        self._plan_timer.start(self.PLAN_DEBOUNCE_MS)
+        self._plan_timer.start(self.PLAN_FAST_DEBOUNCE_MS if self._plan_fast else self.PLAN_DEBOUNCE_MS)
         self._update_actions()
+
+    def request_plan_for(self, origins: set[str | None] | None, *, fast: bool = True) -> None:
+        """Hook for a caller that knows which origins to plan (e.g. after Apply): marks them dirty and
+        schedules the check with the short debounce."""
+        self._invalidate_plan(origins, fast=fast)
 
     def _abandon_plan_check(self) -> None:
         """A task that rebuilds the plan itself starts: the pending check is void."""
@@ -1382,7 +1552,8 @@ class MainWindow(QMainWindow):
         self._plan_stale = False
 
     def _request_plan_check(self) -> None:
-        self.worker.refresh_plan_later(self._plan_gen)
+        origins = None if self._plan_dirty_all else frozenset(self._plan_dirty)
+        self.worker.refresh_plan_later(self._plan_gen, origins)
 
     @Slot(object)
     def _on_type_applied(self, result: EditResult) -> None:
@@ -1418,6 +1589,11 @@ class MainWindow(QMainWindow):
         if generation != self._plan_gen:
             return
         self._plan_stale = False
+        self._plan_dirty.clear()
+        self._plan_dirty_all = self._plan_fast = False
+        if self._drop_t0 is not None:
+            log.info("drop: ready in %d ms", (time.perf_counter() - self._drop_t0) * 1000)
+            self._drop_t0 = None
         self.model.refresh_all()
         self._reset_folders(coalesce=True)
         self._refresh_counts()
@@ -1429,6 +1605,7 @@ class MainWindow(QMainWindow):
         current = self._current_item() if self._view == VIEW_FILES else None
         keep = ([i.id for i in self.selected_items()], current.id if current is not None else None)
         self._set_busy(False)
+        self._apply_queued_checks()  # before anything queued (Apply, a drop) can start
         QTimer.singleShot(0, self._run_queued_verify)
         self.model.set_pending(False)
         structure = self.model.apply_edit_result(result.ids, result.rows)
@@ -1439,6 +1616,7 @@ class MainWindow(QMainWindow):
         else:
             self._on_model_changed()
         self._sync_badges()
+        self._owed_plan_check()
 
     def _finish_edit_view(self) -> None:
         keep, self._keep_selection = self._keep_selection, None
@@ -1505,9 +1683,33 @@ class MainWindow(QMainWindow):
             self.tree.check_header.set_check_state(
                 self.model.check_state_of_items(self._visible_items(), include_children=False))
 
+    def _queue_checks(self, paths: list[Path], value: bool, linked: bool) -> None:
+        """A check toggled while a task runs: queued by source path (see ``_apply_queued_checks``)."""
+        self._check_queue.append(("paths", list(paths), value, linked))
+
+    def _apply_queued_checks(self) -> None:
+        """End of a task (UI thread): give the queued toggles to the session, in order, and drop the overlay."""
+        queue, self._check_queue = self._check_queue, []
+        self._check_overlay.clear()
+        if not queue:
+            return
+        session = self.session
+        by_path = {i.source: i for i in session.items}
+        for entry in queue:
+            if entry[0] == "all":
+                session.check_all(entry[1], entry[2])
+                continue
+            _, paths, value, linked = entry
+            items = [by_path[p] for p in paths if p in by_path]  # removed items are skipped
+            if linked:
+                items = session.linked_to(items)
+            if items:
+                session.set_checked(items, value)
+        self._on_checks_changed()
+
     def toggle_visible_checks(self) -> None:
         """Header check box: check everything visible, or uncheck it when it is all checked."""
-        if self._busy:
+        if self._busy and self._executing:
             return
         if self._view == VIEW_FOLDERS:
             rows = self._visible_folder_rows()
@@ -1523,7 +1725,7 @@ class MainWindow(QMainWindow):
 
     def toggle_selected_checks(self) -> None:
         """Space: check the selected rows, or uncheck them when they are all checked."""
-        if self._busy:
+        if self._busy and self._executing:
             return
         if self._view == VIEW_FOLDERS:
             rows = [self.folder_model.row_at(self.folder_proxy.mapToSource(i).row())
@@ -1539,9 +1741,16 @@ class MainWindow(QMainWindow):
 
     def set_source_checked(self, value: bool) -> None:
         """Check All / Uncheck All: every item of the source on screen."""
-        if self._busy:
+        if self._busy and self._executing:
             return
-        self.session.check_all(value, self._item_filter())
+        if self._busy:  # shown now, given to the session when the task ends
+            ok = self._item_filter()
+            shown = [*self.model._items.values(),
+                     *(r.item for r in self.folder_model._rows if r.item is not None)]
+            self._check_overlay.update({i.source: value for i in shown if ok(i)})
+            self._check_queue.append(("all", value, ok))
+        else:
+            self.session.check_all(value, self._item_filter())
         self._on_checks_changed()
 
     def _on_folders_edited(self) -> None:
@@ -1671,18 +1880,42 @@ class MainWindow(QMainWindow):
 
     def _load_cache_at_launch(self) -> None:
         """List the cached content of the shortcuts at once (no parsing); the index then updates it."""
-        todo = [b for b in self.session.bookmarks if self.session.has_cache(b)]  # offline ones too
+        todo = [b for b in self.session.bookmarks if self.session.has_cache(b, allow_stale=True)]  # offline too
         self._cached_at_launch = set(todo)
         if todo:
             self._launch_load = True
-            self._begin_task("Loading")
-            self.worker.load_cache(todo)
+            self._begin_task("Loading")  # only the SQLite read and the JSON decode
+            self.worker.load_cache(todo, allow_stale=True)
+        if self.session.bookmarks:  # never wipe the cache because the shortcut list came back empty
+            self.worker.prune_cache(list(self.session.bookmarks))  # queued after the load: once per launch
+
+    def _request_added_backfill(self) -> None:
+        """Ask the worker for the creation date of cached files that lack it, once per shortcut whose volume
+        the monitor says is reachable (never a disk call here)."""
+        if self._closed:
+            return
+        ready = [o for o in sorted(self.session.added_missing) if o in self.session.bookmarks
+                 and o not in self._backfill_sent
+                 and (not volume_state.on_volume(o) or self.volumes.is_known(o)) and self._is_available(o)]
+        if ready:
+            self._backfill_sent.update(ready)
+            self.worker.backfill_added(ready)
+
+    @Slot(object)
+    def _on_added_filled(self, done: list[str]) -> None:
+        """The creation dates were read: repaint the Date Added column (folder rows included)."""
+        if not self._closed:
+            self.model.refresh_added()
 
     @Slot(object)
     def _on_cache_loaded(self, loaded: list[str]) -> None:
         # The cache is trusted as is: only the startup check (if enabled), the refresh icon,
-        # Verify All and Apply compare with the disk.
+        # Verify All and Apply compare with the disk. A cache written under other settings is shown as it
+        # is and verified in the background once its volume is known to be reachable.
         self._launch_load = False
+        stale = self.session.stale_origins
+        self._stale_pending.update(p for p in loaded if p in stale)
+        self._request_added_backfill()
 
     @Slot(str, object)
     def _on_cache_diff(self, shortcut: str, diff: object) -> None:
@@ -1702,7 +1935,8 @@ class MainWindow(QMainWindow):
         """Verify a shortcut the first time it is selected (queued while a task runs); a cached
         shortcut is listed from its cache instead."""
         if (path in self.session.loaded_origins or path in self._loading or path in self._queued_verify
-                or path not in self.session.bookmarks):
+                or path not in self.session.bookmarks
+                or (self._launch_load and path in self._cached_at_launch)):  # listed by the launch load
             return
         cached = self._has_cache(path)
         if not cached and not self._is_available(path):
@@ -1762,21 +1996,63 @@ class MainWindow(QMainWindow):
         """Start the verification of the shortcuts added during a task (retried at each task end)."""
         if self._busy or self._closed:
             return
+        if self._queued_drops:  # drops first: what the user just did
+            paths, allow, origins = self._queued_drops.pop(0)
+            self.add_paths(paths, allow_exceed=allow, origins=origins)
+            return
+        if self._apply_after_preempt:  # Apply clicked during a verification: it runs before the verify restarts
+            self._apply_after_preempt = False
+            self.apply()
+            if self._busy:
+                return
+        if self._requeue_verify:  # a verification cancelled by a drop / Apply restarts, same arguments
+            bookmarks, background, auto = self._requeue_verify.pop(0)
+            if bookmarks is not None:
+                bookmarks = [b for b in bookmarks if b in self.session.bookmarks]
+            if bookmarks is None or bookmarks:
+                self.verify(bookmarks, background=background, auto=auto)
+                self._goto_all_after_verify = False  # a restart never moves the view the user went to
+                if self._busy:
+                    return
         if not self._queued_verify:
             if self._queued_deltas:
                 deltas, self._queued_deltas = self._queued_deltas, []
                 self._begin_task("Updating")
+                self._preemptible = ("deltas", list(deltas))
                 self.worker.apply_deltas(deltas)
+            else:
+                self._start_stale_verify()
             return
         paths, self._queued_verify = self._queued_verify, []
         paths = [p for p in paths if p in self.session.bookmarks and p not in self.session.loaded_origins]
-        cached = [p for p in paths if self.session.has_cache(p)]
+        cached = [p for p in paths if self.session.has_cache(p, allow_stale=True)]
         if cached:
             self._queued_verify = [p for p in paths if p not in cached]
             self._begin_task("Loading")
             self.worker.load_cache(cached)
         elif paths:
             self.verify(paths)
+
+    def _start_stale_verify(self) -> bool:
+        """Verify, in the background and without any modal sheet, the shortcuts listed from a stale cache.
+
+        Only the ones whose volume is known to be reachable (the monitor's cached answer; never a disk
+        call here): an unreachable one stays as listed, an unknown one waits for the monitor's answer.
+        """
+        ready: list[str] = []
+        for path in sorted(self._stale_pending):
+            if path not in self.session.bookmarks or path not in self.session.stale_origins:
+                self._stale_pending.discard(path)  # removed, or already verified
+            elif (not volume_state.on_volume(path) or self.volumes.is_known(path)) and self._is_available(path):
+                ready.append(path)
+        if not ready:
+            return False
+        self._stale_pending.difference_update(ready)
+        self.verify(ready, background=True)
+        if self._busy:
+            self._preemptible = ("verify", list(ready))
+            self._update_actions()
+        return True
 
     def reveal_shortcut(self, path: str) -> None:
         reveal_in_finder(path, window=self)
@@ -1799,8 +2075,9 @@ class MainWindow(QMainWindow):
                auto: bool = False) -> None:
         """Scan every shortcut (or only ``bookmarks``) and list its content, what must be renamed first.
 
-        ``background``: no scan sheet, progress in the footer only (startup verification).
-        ``auto``: started by the selection of a shortcut: the sheet closes by itself when all is well.
+        Progress, phase and Cancel are in the footer (no modal sheet); the summary goes to the status
+        bar. ``background``: not started by the user (stale cache, startup). ``auto``: started by the
+        selection of a shortcut.
         """
         if self._busy or not self.session.bookmarks:
             return
@@ -1810,10 +2087,9 @@ class MainWindow(QMainWindow):
         self._goto_all_after_verify = not (auto or background) and self._source[0] == SOURCE_DROPS
         self._pending_message = ""
         self._verify_result = None
-        if background:
-            self._begin_task("Verifying")
-        else:
-            self._begin_task("Verifying", dialog_title="Verifying Shortcuts")
+        self._begin_task("Verifying")
+        self._preemptible = ("uverify", (None if bookmarks is None else list(bookmarks), background, auto))
+        self._update_actions()  # Apply stays available while it runs
         self.worker.verify(bookmarks)
 
     def run_startup_verify(self) -> bool:
@@ -1930,17 +2206,94 @@ class MainWindow(QMainWindow):
 
         folder_picker.pick_folders(self, self._last_dir(), chosen)
 
+    def choose_paths_dialog(self) -> None:
+        """« Select a file » link: native chooser for files and folders; the choice is a drop."""
+        if self._picking_paths:
+            return
+        self._picking_paths = True
+
+        def chosen(paths: list[Path]) -> None:
+            self._picking_paths = False
+            if paths:
+                self._remember_dir(paths[0].parent)  # no disk access: the parent is enough to start from
+                self.add_paths(paths)
+
+        folder_picker.pick_paths(self, self._last_dir(), chosen)
+
+    def _focus_active_view(self) -> None:
+        view = self.active_view
+        if view is not None and not self.search.hasFocus() and QApplication.activeModalWidget() is None:
+            view.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def select_all_rows(self) -> None:
+        """Ctrl+A: the text field that has the focus keeps it; otherwise every row of the list on screen."""
+        focus = QApplication.focusWidget() or self.focusWidget()
+        if focus is not None and hasattr(focus, "selectAll") and not isinstance(focus, ItemTreeView):
+            focus.selectAll()
+            return
+        view = self.active_view
+        if view is not None and not view.is_editing():
+            view.selectAll()
+
+    def clear_drops(self) -> None:
+        """Clear button: empty the Drops list (the worker removes the dropped items and unpins the others)."""
+        if self._busy or self._source[0] != SOURCE_DROPS:
+            return
+        self._begin_edit_task("Clearing…")
+        self.worker.clear_drops()
+
+    def _update_clear_button(self) -> None:
+        """Visible on Drops when something is listed there; enabled unless a task runs."""
+        if not hasattr(self, "clear_button"):
+            return
+        listed = False
+        if self._source[0] == SOURCE_DROPS:
+            ids = {i.id for i in self.session.items}
+            listed = (bool(self._stream_counts.get(None)) or any(i.origin is None for i in self.session.items)
+                      or any(p in ids for p in self.session.drop_pins))
+        self.clear_button.setVisible(listed)
+        self.clear_button.setEnabled(not self._busy)
+
     def add_paths(self, paths: list[Path], *, allow_exceed: bool = False,
                   origins: dict[Path, str] | None = None) -> None:
-        """Scan then analyse ``paths`` in the background (ignored while busy).
+        """Scan then analyse ``paths`` in the background (queued while a task runs).
 
         They are drops (listed under Drop Files or Folders) unless ``origins`` says which shortcut
         a path was found in; ``origins`` is None for a drop, which also selects that source.
         """
-        if self._busy or not paths:
+        if not paths:
+            return
+        if origins is None and self._drop_queued_t0 is None:
+            self._drop_queued_t0 = time.perf_counter()
+        if origins is None:
+            self._focus_list_pending = True  # the list takes the keyboard focus once it is on screen
+        if origins is None:  # a drop shows its rows at once: Drops source, Files list (Folders can stay empty)
+            if self._source != (SOURCE_DROPS, None):
+                self.shortcuts.select_source((SOURCE_DROPS, None))
+            if self._view == VIEW_FOLDERS:
+                self.set_view(VIEW_FILES)
+                self.view_actions[VIEW_FILES].setChecked(True)
+        if self._busy:  # started when the running task ends, before the queued verifications
+            entry = (list(paths), allow_exceed, dict(origins) if origins else None)
+            if self._preemptible is not None and origins is None and not self._preempted:
+                # automatic background work: the drop goes first, the work restarts after it
+                self._preempted = True
+                self._queued_drops.insert(0, entry)
+                self.worker.cancel()
+                if origins is None:
+                    log.info("drop: %d path(s) received — queued behind %s (pausing it)", len(paths), self._task_phase)
+                    self._show_waiting_drop(len(paths))
+                return
+            self._queued_drops.append(entry)
+            if origins is None:
+                log.info("drop: %d path(s) received — queued behind %s", len(paths), self._task_phase)
+                self._show_waiting_drop(len(paths))
+            else:
+                self.statusBar().showMessage("Busy: the added items are processed when the current task ends.", 6000)
             return
         if origins is None:
-            self.shortcuts.select_source((SOURCE_DROPS, None))
+            log.info("drop: %d path(s) received — started", len(paths))
+        self._clear_waiting_drop()
         self._silent_verify = False
         self._current_paths = list(paths)
         self._current_origins = origins
@@ -1948,8 +2301,40 @@ class MainWindow(QMainWindow):
         self._pending_message = ""
         self._scan_result = None
         self._verify_result = None
-        self._begin_task("Scanning", dialog_title="Scanning")
+        t0, self._drop_queued_t0 = self._drop_queued_t0, None
+        self._begin_task("Scanning")
+        if origins is None:
+            self._drop_task, self._drop_t0, self._drop_first_logged = True, t0, False
         self.worker.add_paths(self._current_paths, allow_exceed, origins)
+
+    def _log_drop_done(self, cancelled: bool, plan_stale: bool) -> None:
+        """End of a drop task: one line, and ``_drop_t0`` only survives when a plan check follows."""
+        t0 = self._drop_t0
+        result = self._scan_result
+        ms = (time.perf_counter() - t0) * 1000 if t0 is not None else 0
+        if cancelled:
+            log.info("drop: cancelled after %d ms", ms)
+        elif result is not None:
+            pinned = len(result.pinned_ids)
+            log.info("drop: done in %d ms — %d added, %d already listed (%d shown in Drops), %d skipped",
+                     ms, len(result.items), len(result.duplicates), pinned, len(result.skipped))
+            for entry in result.skipped[:5]:
+                log.info("drop: skipped %s — %s", entry.path, entry.reason)
+        if cancelled or not plan_stale:
+            self._drop_t0 = None  # no plan check follows: "drop: ready" would be about something else
+
+    def _show_waiting_drop(self, count: int) -> None:
+        """A drop is queued behind the running task: say so on the DropZone and in the status bar."""
+        self._waiting_drops += count
+        n = self._waiting_drops
+        what = f"{n} dropped item{'s' if n != 1 else ''} waiting — {self._task_phase}…"
+        self.empty_state.set_pending(what)
+        self.statusBar().showMessage(what)  # no timeout: it stays until the drop starts
+
+    def _clear_waiting_drop(self) -> None:
+        if self._waiting_drops or self.empty_state.pending_text() is not None:
+            self._waiting_drops = 0
+            self.empty_state.set_pending(None)
 
     def reanalyze(self) -> None:
         if self._busy or not self.session.items:
@@ -1965,40 +2350,22 @@ class MainWindow(QMainWindow):
         self.session.discard_manual_changes([i.id for i in items])
         self.reanalyze()
 
-    def _begin_task(self, phase: str, *, dialog_title: str | None = None) -> None:
-        self._close_scan_dialog()
+    def _begin_task(self, phase: str) -> None:
         self._activity = ScanActivity()
-        if dialog_title is not None:
-            dialog = ScanDialog(dialog_title, self)
-            dialog.cancel_requested.connect(self.worker.cancel)
-            dialog.finished.connect(lambda _r, d=dialog: self._scan_dialog_closed(d))
-            self._scan_dialog = dialog
-            dialog.open()
+        self._progress_key, self._progress_done = ("", 0), 0
         self._abandon_plan_check()
+        self._preemptible = None
+        self._first_flushed = False
+        self._drop_task = False
+        self._task_phase = phase
         self._set_busy(True)
         self.progress_bar.setRange(0, 0)
         self.progress_label.setText(f"{phase}…")
         self.statusBar().clearMessage()
 
-    def _scan_dialog_closed(self, dialog: ScanDialog) -> None:
-        if self._scan_dialog is dialog:
-            self._scan_dialog = None
-        dialog.deleteLater()
-
-    def _close_scan_dialog(self) -> None:
-        dialog, self._scan_dialog = self._scan_dialog, None
-        if dialog is not None:
-            dialog.hide()
-            dialog.deleteLater()
-
     @Slot(object)
     def _on_scan_activity(self, activity: ScanActivity) -> None:
-        self._activity = activity
-        dialog = self._scan_dialog
-        if dialog is not None:
-            dialog.add_entries(activity.entries)
-            dialog.set_counters(activity.folders, activity.files, activity.media)
-            dialog.set_current_path(activity.path)
+        self._activity = activity  # the counters of the end-of-scan summary
 
     @Slot(object, object)
     def _on_partial_rows(self, origin: str | None, rows: list[RowNode]) -> None:
@@ -2007,7 +2374,11 @@ class MainWindow(QMainWindow):
             return
         self._streamed = True
         self._partials.append((origin, rows))
-        if not self._partial_timer.isActive():
+        if not self._first_flushed:  # the first rows are shown at once; the timer batches the next ones
+            self._first_flushed = True
+            self._partial_timer.stop()
+            self._flush_partials()
+        elif not self._partial_timer.isActive():
             self._partial_timer.start()
 
     def _flush_partials(self) -> None:
@@ -2016,6 +2387,9 @@ class MainWindow(QMainWindow):
         if not self._busy or not batches:
             return
         started = time.perf_counter()
+        if self._drop_task and self._drop_t0 is not None and not self._drop_first_logged:
+            self._drop_first_logged = True
+            log.info("drop: first rows in %d ms", (started - self._drop_t0) * 1000)
         groups = False
         for origin, rows in batches:
             if is_pending_batch(rows):
@@ -2054,46 +2428,37 @@ class MainWindow(QMainWindow):
 
     @Slot(int, int, str)
     def _on_progress(self, done: int, total: int, phase: str) -> None:
-        dialog = self._scan_dialog
-        if dialog is not None:
-            analyzing = phase == PHASE_ANALYZE
-            dialog.set_phase(PHASE_ANALYZING if analyzing else PHASE_SCANNING)
-            dialog.set_progress(done if analyzing else 0, total if analyzing else 0)
+        """Footer progress. A phase is told by (name, total): within one the bar never goes back."""
+        key = (phase, total)
+        if key == self._progress_key and done < self._progress_done:
             return
+        self._progress_key, self._progress_done = key, done
         if total > 0:
             self.progress_bar.setRange(0, total)
             self.progress_bar.setValue(done)
             self.progress_label.setText(f"{phase} {done:,} / {total:,}…")
+        elif phase == PHASE_VERIFY and (self._activity.folders or done):
+            self.progress_bar.setRange(0, 0)
+            self.progress_label.setText(f"{phase}… {self._activity.folders:,} folders · {done:,} files")
         else:
             self.progress_bar.setRange(0, 0)
             self.progress_label.setText(f"{phase}… {done:,} files" if done else f"{phase}…")
 
-    def _finish_scan_dialog(self, cancelled: bool) -> None:
-        dialog = self._scan_dialog
-        if dialog is None:
-            return
-        a = self._activity
-        dialog.add_entries([])
-        dialog.set_counters(a.folders, a.files, a.media)
-        details: list[str] = []
+    def _summarize_task(self, cancelled: bool) -> None:
+        """Text of the status bar when a scan or a verification ends (``_pending_message``)."""
         if self._verify_result is not None:
-            r = self._verify_result
-            summary = self._verify_summary(r)
-            details = [f"Warning: {w}" for w in r.warnings] + [f"Missing shortcut: {m}" for m in r.missing]
-        else:
-            result = self._scan_result
-            c = self.model.counts()
-            skipped = len(result.skipped) if result is not None else 0
-            summary = (f"Scanned {_plural(a.files, 'file')} · {self.session.pending_count} to rename · "
-                       f"{c['unchanged']} already compliant · {skipped} skipped")
-            details = [f"Warning: {w}" for w in (result.warnings if result is not None else [])]
-        if cancelled:
-            summary = "Cancelled · " + summary
-        elif self._silent_verify and not details:  # a shortcut loaded by a click: nothing to read
-            self._close_scan_dialog()
-            self.statusBar().showMessage(summary)
+            warnings = len(self._verify_result.warnings)
+            if warnings and self._pending_message:
+                self._pending_message += f" · {_plural(warnings, 'warning')}"
             return
-        dialog.finish(summary, details)
+        result = self._scan_result
+        if result is None or cancelled:
+            return
+        counts = self.model.counts()
+        summary = (f"Scanned {_plural(self._activity.files, 'file')} · {self.session.rename_estimate()} "
+                   f"to rename · {counts['unchanged']} already compliant")
+        notes = self._pending_message.rstrip(".")
+        self._pending_message = f"{summary} · {notes[:1].lower()}{notes[1:]}" if notes else summary
 
     def _ask(self, title: str, text: str) -> bool:
         answer = QMessageBox.question(self, title, text,
@@ -2112,15 +2477,19 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _on_scan_finished(self, result: ScanResult) -> None:
         notes = []
-        if result.duplicates:
-            notes.append(f"{len(result.duplicates)} already in the list")
+        pinned = [i for i in self.session.items if i.id in set(result.pinned_ids)]
+        if pinned:
+            names = sorted({Path(i.origin).name or i.origin for i in pinned if i.origin})
+            notes.append(f"{len(pinned)} already listed in {', '.join(names)} — shown here")
+        plain = len(result.duplicates) - len(pinned)
+        if plain > 0:
+            notes.append(f"{plain} already in the list")
         if result.skipped:
             notes.append(f"{len(result.skipped)} skipped")
         text = ", ".join(notes)
         self._pending_message = text[:1].upper() + text[1:] + "." if text else ""
         self._scan_result = result
         if result.limit_exceeded and not self._allow_exceed:
-            self._close_scan_dialog()
             limit = self.settings.scan.max_items
             if self._ask("Large folder", f"This folder contains more than {limit} items. Continue?"):
                 self._rescan_paths = list(self._current_paths)
@@ -2128,7 +2497,18 @@ class MainWindow(QMainWindow):
     # -- apply / undo ------------------------------------------------------------------------
     def apply(self) -> None:
         """Rename everything that is pending in the source on screen, without any preview."""
-        if self._busy or self._plan_stale or not self._apply_count():
+        if self._busy:
+            if self._verify_running() and (self._plan_stale or self._apply_count()):
+                # a verification never blocks Apply: it is cancelled, Apply runs, then it restarts
+                self._apply_after_preempt = True
+                if not self._preempted:
+                    self._preempted = True
+                    self.worker.cancel()
+                    self.statusBar().showMessage("Pausing the verification to rename…", 6000)
+            return
+        # a pending / running plan check never blocks Apply: _begin_task abandons it and the worker
+        # builds the plan of the items to rename itself
+        if not self._plan_stale and not self._apply_count():
             return
         self._executing = True
         self._auto_cleanup = None
@@ -2166,6 +2546,7 @@ class MainWindow(QMainWindow):
     def _on_apply_finished(self, report: ExecutionReport) -> None:
         self._sync_shortcut_state(report)
         self._pending_report = ("apply", report)
+        self._inplace_final = True  # the rows prebuilt by the worker are swapped in place
 
     @Slot(object)
     def _on_auto_cleanup_finished(self, result: object) -> None:
@@ -2242,47 +2623,101 @@ class MainWindow(QMainWindow):
         self._executing = False
         self._dropped_cache = None
         self._loading.clear()
+        preempted, self._preempted = self._preempted, False
+        task, self._preemptible = self._preemptible, None
+        if preempted and cancelled and task is not None:  # a drop cancelled this automatic work: it restarts later
+            if task[0] == "uverify":
+                self._requeue_verify.append(task[1])
+            elif task[0] == "verify":
+                self._stale_pending.update(p for p in task[1] if p in self.session.stale_origins)
+            else:
+                self._queued_deltas = [*task[1], *(d for d in self._queued_deltas
+                                                   if all(d[0] != t[0] for t in task[1]))]
         goto_all, self._goto_all_after_verify = self._goto_all_after_verify, False
+        if self._partials and not cancelled:  # streamed rows not shown yet: the final swap needs them
+            self._flush_partials()
         self._partial_timer.stop()
         self._partials.clear()
         streamed, self._streamed = self._streamed, False
         self._streaming = False
         self._stream_counts.clear()
         self._set_busy(False)
+        self._apply_queued_checks()  # before anything queued (Apply, a drop) can start
         QTimer.singleShot(0, self._run_queued_verify)
         self.model.set_pending(False)
         rows = self.worker.take_prebuilt_rows()  # built on the worker: no tree walk here
-        if streamed and not cancelled and rows is not None:
+        plan_stale = self.worker.take_plan_stale()  # the task left its plan check to the background
+        inplace, self._inplace_final = self._inplace_final, False
+        if (streamed or inplace) and not cancelled and rows is not None:
             self._finish_streamed(rows)
         else:  # nothing streamed, or cancelled: the streamed rows are rolled back by this one reset
+            current = self._current_item() if self._view == VIEW_FILES else None
+            keep = ([i.id for i in self.selected_items()], current.id if current is not None else None)
             self.model.reset(rows)
+            if keep[0] or keep[1]:  # the rows the user selected meanwhile (by item id) stay selected
+                self._restore_selection(*keep)
+        plan_origins = self.worker.take_plan_origins()
+        if self._drop_task:
+            self._log_drop_done(cancelled, plan_stale)
+        self._drop_skipped_text = ""
+        if self._drop_task and not cancelled:
+            result = self._scan_result
+            if result is not None and not result.items and result.skipped:
+                first = result.skipped[0]
+                more = len(result.skipped) - 1
+                self._drop_skipped_text = (f'Skipped "{first.path.name}": {first.reason}'
+                                           + (f" (+{more} more)" if more else ""))
+        if plan_stale:  # verify / cache / add / delta / reanalyze: rows first, plan checked in the background
+            self._invalidate_plan(plan_origins, fast=self._drop_task)
+        else:
+            self._owed_plan_check()
         self._reset_folders()
         self._on_model_changed()
         if self._history_dialog is not None:
             self._history_dialog.refresh()
         self._refresh_shortcuts()
+        after_prune, self._after_prune = self._after_prune, None
+        if after_prune is not None and not cancelled:
+            self._continue_cleanup_refresh(after_prune)
         if goto_all and not cancelled and self._source[0] == SOURCE_DROPS:
             self.shortcuts.select_path(None)
         if self._rescan_paths is not None:
             paths, self._rescan_paths = self._rescan_paths, None
             self.add_paths(paths, allow_exceed=True, origins=self._current_origins)
             return
-        self._finish_scan_dialog(cancelled)
+        self._summarize_task(cancelled)
         review, self._review_pending = self._review_pending, False
         if self._pending_report is not None:
             self._present_report()
         elif review and not cancelled:
             self.shortcuts.select_path(None)  # All shortcuts: nothing hidden by a filter
-            self.statusBar().showMessage(f"{self.session.pending_count} to rename from the new items in your shortcuts")
+            self.statusBar().showMessage(f"{self.session.rename_estimate()} to rename from the new items in your shortcuts")
         elif cancelled:
             self.statusBar().showMessage("Cancelled.", 6000)
+        elif self._drop_skipped_text:
+            self.statusBar().showMessage(self._drop_skipped_text)
         elif self._pending_message:
             self.statusBar().showMessage(self._pending_message)
+        self._drop_skipped_text = ""
+
+    def _owed_plan_check(self) -> None:
+        """End of a task: a plan check that was owed (dirty origins, or no plan at all) is never lost."""
+        if self._plan_stale or self._closed:
+            return
+        if self._plan_dirty_all:
+            self._invalidate_plan(None, fast=True)
+        elif self._plan_dirty:
+            self._invalidate_plan(set(self._plan_dirty), fast=True)
+        elif self.session.plan is None and self.session.items:
+            self._invalidate_plan(None, fast=True)
 
     @Slot(str)
     def _on_failed(self, message: str) -> None:
+        if not self._busy:
+            self._apply_queued_checks()
         self._loading.clear()
-        self._close_scan_dialog()
+        self._after_prune = None
+        self._owed_plan_check()
         self._show_error(f"{message}")
 
     # -- editing actions ---------------------------------------------------------------------
@@ -2393,7 +2828,7 @@ class MainWindow(QMainWindow):
 
     def _preview_naming(self, naming: object, separator: object) -> None:
         """Apply formats in memory on the worker; the plan is re-checked after the debounce."""
-        self._invalidate_plan()
+        self._invalidate_plan(None)  # every target changes
         self.worker.apply_naming(naming, separator)
 
     def _naming_done(self, dialog: NamingDialog, previous: tuple, accepted: bool) -> None:
@@ -2408,6 +2843,8 @@ class MainWindow(QMainWindow):
                 self._show_error(f"Could not save the naming format: {exc}")
         if dialog.last_emitted != (naming, separator):
             self._preview_naming(naming, separator)
+        if accepted:  # the fingerprint changed: re-save the caches so the next launch finds them valid
+            self.worker.save_cache_later()
         dialog.deleteLater()
 
     def _naming_sample(self, kind: str) -> dict | None:
@@ -2502,7 +2939,14 @@ class MainWindow(QMainWindow):
         """After a cleanup or a restoration: drop vanished items, then re-verify or re-analyse."""
         if self._busy:
             return
-        self.session.prune_missing()
+        self._after_prune = list(roots)  # continued in _on_finished, once the worker has pruned
+        self._begin_task("Refreshing")
+        self.worker.prune_missing()
+
+    def _continue_cleanup_refresh(self, roots: list[Path]) -> None:
+        """Second half of :meth:`refresh_after_cleanup`, after the vanished items were pruned."""
+        if self._busy:
+            return
         touched = [b for b in self.session.bookmarks
                    if any(Path(b) == r or r in Path(b).parents or Path(b) in r.parents for r in roots)]
         if touched:
@@ -2524,7 +2968,7 @@ class MainWindow(QMainWindow):
 
     # -- drag and drop -----------------------------------------------------------------------
     def _can_drop(self, mime: QMimeData) -> bool:
-        return not self._busy and bool(paths_from_mime(mime))
+        return not self._closed and bool(paths_from_mime(mime))  # during a task it is queued
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
         if self._can_drop(event.mimeData()):
@@ -2546,10 +2990,12 @@ class MainWindow(QMainWindow):
     def dropEvent(self, event) -> None:  # noqa: N802
         self.central.set_drop_active(False)
         paths = paths_from_mime(event.mimeData())
-        if self._busy or not paths:
+        if self._closed or not paths:
             event.ignore()
             return
         event.acceptProposedAction()
+        urls = [u.toString() for u in event.mimeData().urls()]
+        log.info("drop: raw URLs %s", urls)
         self.add_paths(paths)
 
     # -- lifecycle ---------------------------------------------------------------------------
@@ -2572,6 +3018,7 @@ class MainWindow(QMainWindow):
             return max(0, int((deadline - time.monotonic()) * 1000))
 
         self.worker.abort()
+        parse_memo.shutdown_pool()  # parse pool processes: never waited for
         self._thread.quit()
         self._index_runner.request_stop()
         stuck = not abandon_if_running(self._thread, left())
@@ -2589,6 +3036,9 @@ class MainWindow(QMainWindow):
             return
         if not self._closed:
             self._closed = True
+            self._check_queue.clear()
+            self._check_overlay.clear()
+            self._clear_waiting_drop()
             self._save_state()
             self.shutdown()
         super().closeEvent(event)
@@ -2604,6 +3054,18 @@ def _hard_exit(code: int) -> None:
         except Exception:  # noqa: BLE001
             pass
     os._exit(code)
+
+
+def _warm_up_parser() -> None:
+    """Import guessit (and run it once) in a daemon thread: the first drop does not pay for it."""
+    def work() -> None:
+        try:
+            from guessit import guessit
+            guessit("Warm.Up.2020.1080p.BluRay-GRP", {"name_only": True})
+        except Exception:  # noqa: BLE001 - only a warm-up
+            log.debug("guessit warm-up failed", exc_info=True)
+
+    threading.Thread(target=work, name="guessit-warmup", daemon=True).start()
 
 
 def run_gui(argv: list[str], *, diagnostics: bool | None = None) -> int:
@@ -2626,6 +3088,8 @@ def run_gui(argv: list[str], *, diagnostics: bool | None = None) -> int:
     window = MainWindow(settings)
     window.show()
     QTimer.singleShot(300, window.run_startup_verify)  # once the window is up
+    if diagnostics:  # real launch only (tests keep their imports lazy)
+        QTimer.singleShot(600, _warm_up_parser)
     watchdog = None
     if diagnostics:
         install_excepthook()

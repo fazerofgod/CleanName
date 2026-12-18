@@ -13,9 +13,10 @@ from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess
-from PySide6.QtWidgets import QAbstractItemView, QFileDialog, QListView, QTreeView, QWidget
+from PySide6.QtWidgets import QAbstractItemView, QDialog, QFileDialog, QListView, QTreeView, QWidget
 
 PROMPT = "Add Shortcut"
+PATHS_PROMPT = "Add"
 FORCE_QT_ENV = "CLEANNAME_QT_FOLDER_PICKER"
 
 
@@ -112,3 +113,104 @@ def pick_folders(parent: QWidget | None, start_dir: Path | str,
     proc.finished.connect(on_finished)
     proc.errorOccurred.connect(on_error)
     proc.start("osascript", osascript_args(start_dir))
+
+
+# -- files and folders (the « Select a file » link of the drop zone) ------------------------------
+#: JXA run by ``osascript -l JavaScript -e <script> <start dir>``: ``argv[0]`` is the start folder, never
+#: spliced into the source, so no escaping is needed.
+PATHS_JXA = """\
+ObjC.import('AppKit');
+function run(argv) {
+  var p = $.NSOpenPanel.openPanel;
+  p.canChooseFiles = true;
+  p.canChooseDirectories = true;
+  p.allowsMultipleSelection = true;
+  p.prompt = argv.length > 1 ? argv[1] : 'Add';
+  if (argv.length > 0 && argv[0]) { p.directoryURL = $.NSURL.fileURLWithPath(argv[0]); }
+  $.NSApplication.sharedApplication.activateIgnoringOtherApps(true);
+  var out = [];
+  var r = (typeof p.runModal === 'function') ? p.runModal() : p.runModal;
+  if (r == $.NSModalResponseOK) {
+    var u = p.URLs;
+    for (var i = 0; i < u.count; i++) { out.push(u.objectAtIndex(i).path.js); }
+  }
+  return out.join('\\n');
+}
+"""
+
+
+def osascript_paths_args(start_dir: Path | str, prompt: str = PATHS_PROMPT) -> list[str]:
+    """Arguments of ``osascript`` showing an NSOpenPanel for files AND folders, several at once."""
+    return ["-l", "JavaScript", "-e", PATHS_JXA, str(start_dir or ""), prompt]
+
+
+class _FilesAndFoldersDialog(QFileDialog):
+    """Non-native dialog where a highlighted folder is chosen like a file (instead of being entered)."""
+
+    def accept(self) -> None:  # noqa: A003
+        chosen = self.selectedFiles()
+        if chosen and all(os.path.exists(n) for n in chosen):
+            QDialog.accept(self)
+            return
+        super().accept()
+
+
+def build_paths_dialog(parent: QWidget | None, start_dir: Path | str) -> QFileDialog:
+    dialog = _FilesAndFoldersDialog(parent, PATHS_PROMPT, str(start_dir))
+    dialog.setFileMode(QFileDialog.FileMode.ExistingFiles)
+    dialog.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+    for view in (*dialog.findChildren(QListView), *dialog.findChildren(QTreeView)):
+        if view.objectName() in ("listView", "treeView"):
+            view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+    return dialog
+
+
+def qt_dialog_paths(parent: QWidget | None, start_dir: Path | str) -> list[Path]:
+    """Fallback: non-native dialog where files and folders can be highlighted together."""
+    dialog = build_paths_dialog(parent, start_dir)
+    if not dialog.exec():
+        return []
+    return [Path(n) for n in dialog.selectedFiles() if n]
+
+
+def pick_paths(parent: QWidget | None, start_dir: Path | str,
+               callback: Callable[[list[Path]], None]) -> None:
+    """Ask for files and folders and call ``callback(list)`` (empty on cancel); same contract as
+    :func:`pick_folders` (osascript in a QProcess, Qt dialog as the fallback)."""
+    if _use_qt():
+        callback(qt_dialog_paths(parent, start_dir))
+        return
+    proc = QProcess(parent if isinstance(parent, QObject) else None)
+    state = {"done": False}
+
+    def finish(paths: list[Path]) -> None:
+        if state["done"]:
+            return
+        state["done"] = True
+        proc.deleteLater()
+        callback(paths)
+
+    def fallback() -> None:
+        if state["done"]:
+            return
+        state["done"] = True
+        proc.deleteLater()
+        callback(qt_dialog_paths(parent, start_dir))
+
+    def on_finished(code: int, _status) -> None:
+        out = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace")
+        err = bytes(proc.readAllStandardError()).decode("utf-8", "replace")
+        if code == 0:
+            finish(parse_osascript_output(out))
+        elif is_cancel(code, err):
+            finish([])
+        else:
+            fallback()
+
+    def on_error(_error) -> None:
+        if proc.state() == QProcess.ProcessState.NotRunning:
+            fallback()
+
+    proc.finished.connect(on_finished)
+    proc.errorOccurred.connect(on_error)
+    proc.start("osascript", osascript_paths_args(start_dir))

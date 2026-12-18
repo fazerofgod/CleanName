@@ -2,10 +2,25 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QKeyEvent, QMouseEvent, QPainter, QPalette, QPen
+import html
+
+from PySide6.QtCore import (
+    QItemSelection,
+    QItemSelectionModel,
+    QModelIndex,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QColor, QFont, QKeyEvent, QKeySequence, QMouseEvent, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QButtonGroup,
     QComboBox,
     QHBoxLayout,
@@ -318,9 +333,16 @@ class _DropIcon(QWidget):
 class DropZone(QWidget):
     """Empty-list state: a big dashed rounded frame inviting to drop files or folders."""
 
-    def __init__(self, title: str, subtitle: str, parent: QWidget | None = None) -> None:
+    select_requested = Signal()  # the link of the subtitle was clicked
+
+    def __init__(self, title: str, subtitle: str, parent: QWidget | None = None, *,
+                 link: str | None = None) -> None:
+        """``link``: the part of ``subtitle`` that is a clickable link (``select_requested``)."""
         super().__init__(parent)
         self._active = False
+        self._subtitle = subtitle
+        self._link = link if link and link in subtitle else None
+        self._pending: str | None = None
         box = QVBoxLayout(self)
         box.setSpacing(8)
         box.addStretch(1)
@@ -330,7 +352,11 @@ class DropZone(QWidget):
         font.setPointSize(font.pointSize() + 7)
         font.setWeight(QFont.Weight.DemiBold)
         self.title_label.setFont(font)
-        self.subtitle_label = QLabel(subtitle)
+        self.subtitle_label = QLabel()
+        self.subtitle_label.setTextFormat(Qt.TextFormat.RichText)
+        self.subtitle_label.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
+        self.subtitle_label.setOpenExternalLinks(False)
+        self.subtitle_label.linkActivated.connect(lambda _href: self.select_requested.emit())
         subfont = self.subtitle_label.font()
         subfont.setPointSize(subfont.pointSize() + 1)
         self.subtitle_label.setFont(subfont)
@@ -341,7 +367,24 @@ class DropZone(QWidget):
         box.addWidget(self.title_label)
         box.addWidget(self.subtitle_label)
         box.addStretch(1)
+        self._refresh_subtitle()
         style.ThemeHook(self, lambda _t: self._recolor())
+
+    def _refresh_subtitle(self) -> None:
+        """Subtitle text: the waiting-drop message, or the default one with its link in the accent colour."""
+        if self._pending is not None:
+            self.subtitle_label.setText(html.escape(self._pending))
+            return
+        accent = style.current_theme().accent
+        palette = self.subtitle_label.palette()
+        palette.setColor(QPalette.ColorRole.Link, accent)
+        self.subtitle_label.setPalette(palette)
+        text = html.escape(self._subtitle)
+        if self._link is not None:
+            anchor = (f'<a href="select" style="color: {accent.name()}; text-decoration: none;">'
+                      f"{html.escape(self._link)}</a>")
+            text = text.replace(html.escape(self._link), anchor, 1)
+        self.subtitle_label.setText(text)
 
     def _recolor(self) -> None:
         t = style.current_theme()
@@ -349,7 +392,19 @@ class DropZone(QWidget):
         self.icon.active = accent
         self.icon.update()
         self.title_label.setStyleSheet(f"color: {style.css(t.accent if accent else t.text)};")
-        self.subtitle_label.setStyleSheet(f"color: {style.css(t.accent if accent else t.dim)};")
+        shown = accent or self._pending is not None
+        self.subtitle_label.setStyleSheet(f"color: {style.css(t.accent if shown else t.dim)};")
+        self._refresh_subtitle()
+
+    def set_pending(self, text: str | None) -> None:
+        """Show ``text`` (a drop waiting for the running task) in the subtitle; None restores it."""
+        if text == self._pending:
+            return
+        self._pending = text
+        self._recolor()
+
+    def pending_text(self) -> str | None:
+        return self._pending
 
     def set_active(self, active: bool) -> None:
         if active != self._active:
@@ -545,6 +600,31 @@ class CheckHeader(QHeaderView):
         super().mouseReleaseEvent(event)
 
 
+class _BandOverlay(QWidget):
+    """Translucent accent rectangle drawn over the viewport while a selection band is dragged."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.hide()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        t = style.current_theme()
+        fill, edge = QColor(t.accent), QColor(t.accent)
+        fill.setAlpha(46 if t.dark else 36)
+        edge.setAlpha(190)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(edge, 1))
+        p.setBrush(fill)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
+        p.end()
+
+
+_BAND_MODIFIERS = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier  # Ctrl = Cmd on macOS
+_AUTOSCROLL_EDGE = 24  # px from the top / bottom edge where the band scrolls the list
+
+
 class ItemTreeView(QTreeView):
     """Compact multi-selection tree/list; Return starts editing the name, Space toggles the checks."""
 
@@ -583,6 +663,17 @@ class ItemTreeView(QTreeView):
         self.setIconSize(QSize(16, 16))
         self.setMouseTracking(False)
         style.ThemeWatcher(self, self._build_qss)
+        # selection band (rubber band) dragged with the left button
+        self._band_press: QPoint | None = None  # press position, in content coordinates
+        self._band_active = False
+        self._band_base: set[QModelIndex] | None = None  # rows kept when Cmd / Shift was held
+        self._band_rows: list[QModelIndex] = []
+        self._band_span: tuple[int, int] | None = None  # first / last band row of the last update
+        self._band_last = QPoint()  # last mouse position, viewport coordinates
+        self._band_overlay = _BandOverlay(self.viewport())
+        self._band_timer = QTimer(self)
+        self._band_timer.setInterval(40)
+        self._band_timer.timeout.connect(self._band_autoscroll)
 
     @property
     def check_header(self) -> CheckHeader:
@@ -636,7 +727,139 @@ class ItemTreeView(QTreeView):
     def sizeHintForRow(self, row: int) -> int:  # noqa: N802
         return style.ROW_HEIGHT
 
+    # -- selection band ----------------------------------------------------------------------
+    def _content_pos(self, pos: QPoint) -> QPoint:
+        return QPoint(pos.x() + self.horizontalOffset(), pos.y() + self.verticalOffset())
+
+    def _band_may_start(self, pos: QPoint) -> bool:
+        """Not from a check box or a branch arrow: those keep their own click."""
+        index = self.indexAt(pos)
+        if not index.isValid():
+            return True
+        if index.column() != 0:
+            return True
+        left = self.visualRect(index).left()
+        if pos.x() < left:  # branch area
+            return not self.model().hasChildren(index)
+        has_check = index.data(Qt.ItemDataRole.CheckStateRole) is not None
+        return not (has_check and pos.x() < left + 28)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        self._band_stop()
+        left = event.button() == Qt.MouseButton.LeftButton
+        pos = event.position().toPoint()
+        arm = left and self._band_may_start(pos)
+        super().mousePressEvent(event)
+        if arm:
+            self._band_press = self._content_pos(pos)
+            self._band_last = pos
+            if event.modifiers() & _BAND_MODIFIERS and self.selectionModel() is not None:
+                self._band_base = {i.siblingAtColumn(0) for i in self.selectionModel().selectedRows(0)}
+            else:
+                self._band_base = None
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._band_press is None or not event.buttons() & Qt.MouseButton.LeftButton:
+            super().mouseMoveEvent(event)
+            return
+        self._band_last = event.position().toPoint()
+        if not self._band_active:
+            moved = (self._content_pos(self._band_last) - self._band_press).manhattanLength()
+            if moved < QApplication.startDragDistance():
+                return
+            self._band_start()
+        self._band_update()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._band_active:
+            self._band_stop()
+            self.setState(QAbstractItemView.State.NoState)
+            event.accept()
+            return
+        self._band_stop()
+        super().mouseReleaseEvent(event)
+
+    def _band_start(self) -> None:
+        model = self.model()
+        rows: list[QModelIndex] = []
+        index = model.index(0, 0) if model is not None and model.rowCount() else QModelIndex()
+        while index.isValid():
+            rows.append(index)
+            index = self.indexBelow(index)
+        self._band_rows = rows
+        self._band_span = None
+        self._band_active = bool(rows)
+        if self._band_active:
+            self._band_timer.start()
+
+    def _band_stop(self) -> None:
+        self._band_press = None
+        self._band_active = False
+        self._band_base = None
+        self._band_rows = []
+        self._band_span = None
+        self._band_timer.stop()
+        self._band_overlay.hide()
+
+    def _band_rect(self) -> QRect:
+        """The band in content coordinates (press → current position)."""
+        return QRect(self._band_press, self._content_pos(self._band_last)).normalized()
+
+    def _band_update(self) -> None:
+        rect = self._band_rect()
+        shown = rect.translated(-self.horizontalOffset(), -self.verticalOffset()) \
+            .intersected(self.viewport().rect())
+        self._band_overlay.setGeometry(shown)
+        self._band_overlay.setVisible(shown.width() > 0 and shown.height() > 0)
+        self._band_overlay.raise_()
+        height = self.visualRect(self._band_rows[0]).height() if self._band_rows else 0
+        height = height or style.ROW_HEIGHT
+        span = None
+        if rect.right() >= 0 and rect.left() <= self.header().length():
+            first = max(0, rect.top() // height)
+            last = min(len(self._band_rows) - 1, rect.bottom() // height)
+            if first <= last:
+                span = (first, last)
+        if span == self._band_span:
+            return
+        self._band_span = span
+        chosen = set(self._band_rows[span[0]:span[1] + 1]) if span else set()
+        if self._band_base:
+            chosen |= self._band_base
+        self._select_rows(chosen)
+
+    def _select_rows(self, rows: set[QModelIndex]) -> None:
+        model = self.selectionModel()
+        if model is None:
+            return
+        last = self.model().columnCount() - 1
+        selection = QItemSelection()
+        for index in rows:
+            selection.select(index, index.siblingAtColumn(last))
+        model.select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect
+                     | QItemSelectionModel.SelectionFlag.Rows)
+
+    def _band_autoscroll(self) -> None:
+        if not self._band_active:
+            return
+        y, bar = self._band_last.y(), self.verticalScrollBar()
+        height = self.viewport().height()
+        if y < _AUTOSCROLL_EDGE:
+            bar.setValue(bar.value() - (1 if y >= 0 else 2))
+        elif y > height - _AUTOSCROLL_EDGE:
+            bar.setValue(bar.value() + (1 if y <= height else 2))
+        else:
+            return
+        self._band_update()
+
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if not self.is_editing():
+            if event.matches(QKeySequence.StandardKey.SelectAll):
+                self.selectAll()
+                return
+            if event.key() == Qt.Key.Key_Escape and not event.modifiers():
+                self.clearSelection()
+                return
         command = (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier
                    | Qt.KeyboardModifier.MetaModifier | Qt.KeyboardModifier.ShiftModifier)
         if not self.is_editing() and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) \

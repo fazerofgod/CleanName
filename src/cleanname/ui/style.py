@@ -6,6 +6,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import shiboken6
 from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, QSize, QSizeF, Qt, QTimer
 from PySide6.QtGui import (
     QBrush,
@@ -665,12 +666,21 @@ class ThemeHook(QObject):
         self._apply = apply
         self._dark: bool | None = None
         widget.installEventFilter(self)
-        hints = QGuiApplication.styleHints()
-        if hints is not None:
-            hints.colorSchemeChanged.connect(lambda _scheme: QTimer.singleShot(0, self.refresh))
+        self._hints = QGuiApplication.styleHints()
+        self._scheme_slot = lambda _scheme: QTimer.singleShot(0, self.refresh)
+        if self._hints is not None:
+            self._hints.colorSchemeChanged.connect(self._scheme_slot)
         self.refresh()
 
     def refresh(self) -> None:
+        if not shiboken6.isValid(self._widget):  # the widget is gone: nothing to restyle, stop listening
+            if self._hints is not None:
+                try:
+                    self._hints.colorSchemeChanged.disconnect(self._scheme_slot)
+                except (RuntimeError, TypeError):
+                    pass
+                self._hints = None
+            return
         theme = current_theme()
         if theme.dark != self._dark:
             self._dark = theme.dark

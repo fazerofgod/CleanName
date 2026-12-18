@@ -299,12 +299,9 @@ def _plex_cleanup_dirs(plan: OperationPlan, dir_ops: list[Operation],
     return sorted(found, key=lambda p: (-len(p.parts), str(p)))
 
 
-def _build_plex_plan(items: list[MediaItem], settings: Settings,
-                     cancel: Callable[[], bool] | None = None,
-                     listing: dict[Path, dict[str, str]] | None = None) -> OperationPlan:
-    """PLEX mode: one operation per item that has a target (files, then folders deepest first)."""
+def _collect_plex(items: list[MediaItem]) -> tuple[list[Operation], list[Operation]]:
+    """PLEX mode: (file ops, folder ops deepest first) of ``items``, not validated."""
     by_id = {i.id: i for i in items}
-    plan = OperationPlan(Mode.PLEX)
     op_of: dict[str, Operation] = {}
     file_ops: list[Operation] = []
     dir_ops: list[Operation] = []
@@ -327,25 +324,30 @@ def _build_plex_plan(items: list[MediaItem], settings: Settings,
         if parent_op is not None:
             parent_op.associated_op_ids.append(op.id)
     dir_ops.sort(key=lambda op: -len(op.source.parts))
+    return file_ops, dir_ops
+
+
+def _build_plex_plan(items: list[MediaItem], settings: Settings,
+                     cancel: Callable[[], bool] | None = None,
+                     listing: dict[Path, dict[str, str]] | None = None,
+                     probe: _Probe | None = None) -> OperationPlan:
+    """PLEX mode: one operation per item that has a target (files, then folders deepest first)."""
+    plan = OperationPlan(Mode.PLEX)
+    file_ops, dir_ops = _collect_plex(items)
     plan.operations = file_ops + dir_ops
-    probe = _Probe(listing)
+    probe = probe or _Probe(listing)
     _refresh_dirs(plan, probe, cancel)
     plan.cleanup_dirs = _plex_cleanup_dirs(plan, dir_ops, cancel)
     revalidate(plan, settings, probe=probe, cancel=cancel)
     return plan
 
 
-def build_plan(items: list[MediaItem], mode: Mode, settings: Settings, *,
-               cancel: Callable[[], bool] | None = None,
-               listing: dict[Path, dict[str, str]] | None = None) -> OperationPlan:
-    """Build and validate the plan for analysed ``items`` (files first, then folders).
-
-    ``cancel`` is polled between operations; when it answers True, :class:`PlanCancelled` is raised.
-    """
+def _collect_ops(items: list[MediaItem], mode: Mode, settings: Settings
+                 ) -> tuple[list[Operation], list[Operation]]:
+    """(file ops, folder ops deepest first) of ``items``, not validated."""
     if mode is Mode.PLEX:
-        return _build_plex_plan(items, settings, cancel, listing)
+        return _collect_plex(items)
     by_id = {i.id: i for i in items}
-    plan = OperationPlan(mode)
     file_ops: list[Operation] = []
     dir_ops: list[Operation] = []
     for item in items:
@@ -371,11 +373,100 @@ def build_plan(items: list[MediaItem], mode: Mode, settings: Settings, *,
                 if parent_op is not None:
                     parent_op.associated_op_ids.append(sop.id)
     dir_ops.sort(key=lambda op: -len(op.source.parts))
+    return file_ops, dir_ops
+
+
+def build_plan(items: list[MediaItem], mode: Mode, settings: Settings, *,
+               cancel: Callable[[], bool] | None = None,
+               listing: dict[Path, dict[str, str]] | None = None,
+               probe: _Probe | None = None) -> OperationPlan:
+    """Build and validate the plan for analysed ``items`` (files first, then folders).
+
+    ``cancel`` is polled between operations; when it answers True, :class:`PlanCancelled` is raised.
+    ``probe``: memo of disk answers shared with the caller (e.g. the executor of an Apply).
+    """
+    if mode is Mode.PLEX:
+        return _build_plex_plan(items, settings, cancel, listing, probe)
+    plan = OperationPlan(mode)
+    file_ops, dir_ops = _collect_ops(items, mode, settings)
     plan.operations = file_ops + dir_ops
-    probe = _Probe()
+    probe = probe or _Probe()
     _refresh_dirs(plan, probe)
     revalidate(plan, settings, probe=probe)
     return plan
+
+
+def build_group_plans(
+    groups: dict[object, list[MediaItem]], clean_ops: list[Operation], mode: Mode, settings: Settings, *,
+    cancel: Callable[[], bool] | None = None, listing: dict[Path, dict[str, str]] | None = None,
+) -> dict[object, OperationPlan]:
+    """One validated plan per group of items (the "dirty" origins of an incremental refresh).
+
+    Disk probes (shared memo) only concern the operations of ``groups``; the collisions with
+    ``clean_ops`` (operations of the groups that are reused) are checked in memory.
+    """
+    probe = _Probe(listing)
+    plans: dict[object, OperationPlan] = {}
+    for key, items in groups.items():
+        _check(cancel)
+        plan = OperationPlan(mode)
+        file_ops, dir_ops = _collect_ops(items, mode, settings)
+        plan.operations = file_ops + dir_ops
+        _refresh_dirs(plan, probe, cancel)
+        if mode is Mode.PLEX:
+            plan.cleanup_dirs = _plex_cleanup_dirs(plan, dir_ops, cancel)
+        plans[key] = plan
+    for key, plan in plans.items():
+        others = [*clean_ops]
+        for other_key, other in plans.items():
+            if other_key is not key:
+                others.extend(other.operations)
+        revalidate(plan, settings, probe=probe, cancel=cancel, extra_ops=others)
+    return plans
+
+
+_CONFLICT_RANK = {k: n for n, k in enumerate((
+    ConflictKind.CHANGED_SINCE_PLAN, ConflictKind.SOURCE_MISSING, ConflictKind.TARGET_EXISTS,
+    ConflictKind.DUPLICATE_TARGET, ConflictKind.PERMISSION, ConflictKind.OUTSIDE_ROOT,
+    ConflictKind.INVALID_NAME, ConflictKind.NAME_TOO_LONG))}
+
+
+def recheck_collisions(ops: list[Operation], everyone: list[Operation]) -> None:
+    """Recompute, in memory only, the collisions of already validated ``ops`` with ``everyone``.
+
+    Same rules as :func:`revalidate` for DUPLICATE_TARGET and "target is the source of another
+    operation"; everything that needed the disk is kept from the previous validation.
+    """
+    sources = {_key(op.source): op for op in everyone if op.op_type is not OpType.DELETE}
+    by_target: dict[str, list[Operation]] = {}
+    for op in everyone:
+        if op.op_type is not OpType.DELETE:
+            by_target.setdefault(_key(op.target), []).append(op)
+    for op in ops:
+        if op.op_type is OpType.DELETE:
+            continue
+        # a disk TARGET_EXISTS (no other_op_id) or a case-only rename means the target exists
+        exists = CASE_ONLY_WARNING in op.warnings or any(
+            c.kind is ConflictKind.TARGET_EXISTS and c.other_op_id is None for c in op.conflicts)
+        kept = [c for c in op.conflicts if c.kind is not ConflictKind.DUPLICATE_TARGET
+                and not (c.kind is ConflictKind.TARGET_EXISTS and c.other_op_id is not None)]
+        added: list[Conflict] = []
+        target = op.target
+        if not exists:
+            other = sources.get(_key(target))
+            if other is not None and other is not op:
+                added.append(Conflict(
+                    ConflictKind.TARGET_EXISTS, f"target is the source of another operation: {target}",
+                    other_op_id=other.id))
+        for other in by_target.get(_key(target), []):
+            if other is not op:
+                added.append(Conflict(
+                    ConflictKind.DUPLICATE_TARGET, f"same target as another operation: {target}",
+                    other_op_id=other.id))
+        if added or len(kept) != len(op.conflicts):
+            op.conflicts = sorted([*kept, *added], key=lambda c: _CONFLICT_RANK.get(c.kind, 99))
+            if op.state in (OpState.PENDING, OpState.VALID, OpState.BLOCKED):
+                op.state = OpState.BLOCKED if op.is_blocked else OpState.VALID
 
 
 def protected_dirs_for(input_paths: list[Path], settings: Settings) -> list[Path]:
@@ -450,15 +541,21 @@ def _revalidate_delete(op: Operation, plan: OperationPlan, probe: _Probe) -> Non
 
 
 def revalidate(plan: OperationPlan, settings: Settings, *, roots: LibraryRoots | None = None,
-               probe: _Probe | None = None, cancel: Callable[[], bool] | None = None) -> None:
-    """Recompute the conflicts of every operation (read-only filesystem checks)."""
+               probe: _Probe | None = None, cancel: Callable[[], bool] | None = None,
+               extra_ops: list[Operation] | None = None) -> None:
+    """Recompute the conflicts of every operation (read-only filesystem checks).
+
+    ``extra_ops``: operations of the same session that are not part of ``plan`` (the other origins of
+    an incremental plan). They only take part in the collision checks (in memory), never validated.
+    """
     probe = probe or _Probe()
     roots = roots or settings.roots
     real_roots = _roots_real(roots)
     ops = plan.operations
-    sources = {_key(op.source): op for op in ops if op.op_type is not OpType.DELETE}
+    everyone = ops if not extra_ops else [*ops, *extra_ops]
+    sources = {_key(op.source): op for op in everyone if op.op_type is not OpType.DELETE}
     by_target: dict[str, list[Operation]] = {}
-    for op in ops:
+    for op in everyone:
         if op.op_type is OpType.DELETE:
             continue
         by_target.setdefault(_key(op.target), []).append(op)

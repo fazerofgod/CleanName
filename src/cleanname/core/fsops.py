@@ -187,21 +187,25 @@ def copy_verify_move(
     src.unlink()
 
 
-def make_dirs(path: Path, *, on_create: Callable[[Path], None] | None = None) -> list[Path]:
+def make_dirs(path: Path, *, on_create: Callable[[Path], None] | None = None,
+              known: set[Path] | None = None) -> list[Path]:
     """Create the missing ancestors of ``path`` (and itself), top-down; return those created.
 
     ``on_create`` is called right after each directory is created, so callers can journal
-    directories even when a later one fails.
+    directories even when a later one fails. ``known``: directories already created or seen in this
+    run (memo shared by the calls of one execution; filled here).
     """
     path = Path(path)
+    if known is not None and path in known:
+        return []
     missing: list[Path] = []
     current = path
-    while not os.path.lexists(current):
+    while current not in (known or ()) and not os.path.lexists(current):
         missing.append(current)
         if current.parent == current:
             break
         current = current.parent
-    if os.path.lexists(current) and not os.path.isdir(current):
+    if (known is None or current not in known) and os.path.lexists(current) and not os.path.isdir(current):
         raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(current))
     created: list[Path] = []
     for directory in reversed(missing):
@@ -212,8 +216,13 @@ def make_dirs(path: Path, *, on_create: Callable[[Path], None] | None = None) ->
                 raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(directory))
             continue
         created.append(directory)
+        if known is not None:
+            known.add(directory)
         if on_create is not None:
             on_create(directory)
+    if known is not None:
+        known.add(path)
+        known.add(current)
     return created
 
 

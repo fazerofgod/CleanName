@@ -14,6 +14,7 @@ from typing import Any
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QHBoxLayout,
@@ -67,8 +68,14 @@ class NamingDialog(QDialog):
         top.addWidget(self.preset_combo, 1)
         root.addLayout(top)
 
+        self.folders_check = QCheckBox("One folder per movie")
+        self.folders_check.setToolTip(
+            "Unchecked: a loose movie is only renamed where it is, without a Title (Year) folder.")
+        self.folders_check.setChecked(naming.movie_folders)
         for kind in nf.KINDS:
             root.addLayout(self._row(kind))
+            if kind == "movie_folder":
+                root.addWidget(self.folders_check)
 
         self.warning_label = QLabel()
         self.warning_label.setWordWrap(True)
@@ -89,12 +96,14 @@ class NamingDialog(QDialog):
         self.cancel_button.clicked.connect(self.reject)
         self.ok_button.clicked.connect(self.accept)
 
+        self.folders_check.toggled.connect(self._folders_toggled)
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(DEBOUNCE_MS)
         self._timer.timeout.connect(self._emit_changed)
 
         self._set_templates(dataclasses.asdict(naming))
+        self._folders_toggled(naming.movie_folders)
         self._sync_preset()
         self.preset_combo.currentTextChanged.connect(self._preset_chosen)
 
@@ -153,7 +162,7 @@ class NamingDialog(QDialog):
         return {k: e.text() for k, e in self.edits.items()}
 
     def naming(self) -> NamingSettings:
-        return NamingSettings(**self.templates())
+        return NamingSettings(**self.templates(), movie_folders=self.folders_check.isChecked())
 
     def separator(self) -> str:
         return self._separator
@@ -172,6 +181,11 @@ class NamingDialog(QDialog):
         finally:
             self._loading = False
         self._refresh()
+
+    def _folders_toggled(self, checked: bool) -> None:
+        self.edits["movie_folder"].setEnabled(checked)
+        self.add_buttons["movie_folder"].setEnabled(checked)
+        self._schedule()
 
     def _sync_preset(self) -> None:
         current = self.templates()

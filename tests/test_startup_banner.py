@@ -66,7 +66,7 @@ def test_second_launch_announces_top_level_news_only(qtbot, tmp_path: Path, libs
     win = _relaunch(qtbot, tmp_path, list(libs), 2)
     assert win.banner.isVisibleTo(win)
     assert win.banner.label.text() == "1 new folder · 1 new file in Films"
-    assert win._scan_dialog is None and not win.is_busy
+    assert not win.is_busy
 
 
 def test_ui_stays_free_while_indexing(qtbot, tmp_path: Path, libs) -> None:
@@ -84,13 +84,9 @@ def test_review_loads_the_new_items_then_shows_all_shortcuts(qtbot, tmp_path: Pa
     with wait_worker(qtbot, win.worker.finished):
         win.shortcuts.select_path(str(libs[1]))  # loads that shortcut by itself
     qtbot.waitUntil(lambda: not win.is_busy, timeout=30000)
-    if win._scan_dialog is not None:
-        win._scan_dialog.accept()
     with wait_worker(qtbot, win.worker.finished):
         win.banner.review_button.click()
     qtbot.waitUntil(lambda: not win.is_busy, timeout=30000)
-    if win._scan_dialog is not None:
-        win._scan_dialog.accept()
     names = {i.source.name for i in win.session.items}
     assert any(n.startswith("New.Film") for n in names) and "Lone.Movie.2023.720p-GRP.mkv" in names
     assert not any(n.startswith("Old.Movie") for n in names)  # Films was not loaded: only its news were

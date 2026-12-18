@@ -12,7 +12,7 @@ from cleanname.core.config import Settings
 from cleanname.ui.header import apply_text
 from cleanname.ui.main_window import MainWindow
 from cleanname.ui.table_model import COL_ORIGINAL
-from helpers import BB, MATRIX, build_plex_tree, wait_worker
+from helpers import BB, MATRIX, build_plex_tree, wait_idle, wait_worker
 
 EP3 = "Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv"
 EP4 = "Breaking.Bad.S02E04.1080p.BluRay.x264-GROUP.mkv"
@@ -33,7 +33,7 @@ def window(dl: Path, qtbot) -> MainWindow:
     qtbot.addWidget(win)
     with wait_worker(qtbot, win.worker.finished):
         win.add_paths([dl])
-    qtbot.waitUntil(lambda: not win.is_busy, timeout=30000)
+    wait_idle(qtbot, win)
     return win
 
 
@@ -146,7 +146,7 @@ def test_checks_survive_a_reanalysis_and_a_type_change(window: MainWindow, qtbot
     _set(window, "Gag Reel.mkv", False)
     with wait_worker(qtbot, window.worker.finished):
         window.reanalyze()
-    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    wait_idle(qtbot, window)
     assert _state(window, "Dune.2021.2160p.BluRay-GRP.mkv") == Qt.CheckState.Unchecked
     reel = window.model.node_item(window.proxy.mapToSource(_index(window, "Gag Reel.mkv")))
     window.model.set_content_type(reel, "trailer")
@@ -182,7 +182,7 @@ def test_apply_runs_only_the_checked_items(window: MainWindow, dl: Path, qtbot) 
     _set(window, EP4, False)  # unchecks the whole Breaking Bad folder
     with wait_worker(qtbot, window.worker.apply_finished):
         window.apply()
-    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    wait_idle(qtbot, window)
     assert (dl / "The Matrix (1999)" / "Gag Reel.mkv").exists()  # unchecked: keeps its name
     assert not list((dl / "The Matrix (1999)").glob("Gag Reel-*"))
     assert (dl / BB / EP3).exists() and (dl / BB / EP4).exists()
@@ -201,7 +201,7 @@ def test_sidecars_follow_an_unchecked_video(window: MainWindow, dl: Path, qtbot)
     assert _sources(window).isdisjoint({f"{MATRIX}.mkv", f"{MATRIX}.nfo", "English.srt"})
     with wait_worker(qtbot, window.worker.apply_finished):
         window.apply()
-    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    wait_idle(qtbot, window)
     assert (dl / MATRIX / f"{MATRIX}.mkv").exists() and (dl / MATRIX / f"{MATRIX}.nfo").exists()
     assert (dl / MATRIX / "Subs" / "English.srt").exists()
     assert not (dl / MATRIX / "The Matrix (1999).mkv").exists()
@@ -218,7 +218,7 @@ def test_a_folder_checked_in_the_folders_view_is_renamed_alone(window: MainWindo
     assert window.apply_button.text() == "Apply 1 change"
     with wait_worker(qtbot, window.worker.apply_finished):
         window.apply()
-    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    wait_idle(qtbot, window)
     assert not (dl / BB).exists() and (dl / "Breaking Bad" / "Breaking Bad - Saison 2").is_dir()
     assert (dl / MATRIX).is_dir()  # nothing else moved
 
@@ -250,3 +250,17 @@ def test_a_cancelled_plan_keeps_the_conflicts(window: MainWindow, dl: Path) -> N
     with pytest.raises(PlanCancelled):
         window.session.refresh_plan(cancel=lambda: True)
     assert {i.id for i in window.session.items if i.status.value == "conflict"} == blocked
+
+
+def test_count_key_follows_stale_and_offline_origins(window: MainWindow, monkeypatch) -> None:
+    base = window._count_key()
+    window.session.stale_origins.add("/some/shortcut")
+    stale = window._count_key()
+    assert stale != base
+    window.session.stale_origins.discard("/some/shortcut")
+    assert window._count_key() == base
+    monkeypatch.setattr(window, "_offline_origins", lambda: {"/some/volume"})
+    assert window._count_key() != base
+    # The cached count is not reused across that change: it is recomputed on the new key.
+    window._apply_count()
+    assert window._count_cache is not None and window._count_cache[1] == window._count_key()

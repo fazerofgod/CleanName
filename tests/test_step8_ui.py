@@ -1,4 +1,4 @@
-"""Step 8 (UI, offscreen): scan sheet, header/footer style, columns, status icons, shortcuts."""
+"""Step 8 (UI, offscreen): scan feedback in the footer, header/footer style, columns, status icons, shortcuts."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from cleanname.core.config import Settings
 from cleanname.core.models import ItemStatus
 from cleanname.ui import style
 from cleanname.ui.main_window import MainWindow
-from cleanname.ui.scan_dialog import MAX_LOG_LINES, ScanDialog, counters_text
 from cleanname.ui.table_model import COL_STATUS, DEFAULT_VISIBLE_COLUMNS, state_kind
 from helpers import wait_worker, MATRIX, build_plex_tree
 
@@ -40,57 +39,22 @@ def window(dl: Path, qtbot, tmp_path: Path) -> MainWindow:
 
 def _idle(window: MainWindow, qtbot) -> None:
     qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    qtbot.waitUntil(lambda: not window._plan_stale, timeout=30000)  # the plan is checked after the rows
 
 
-def test_scan_dialog_journal_summary_cancel_then_done(qtbot) -> None:
-    dialog = ScanDialog("Scanning")
-    qtbot.addWidget(dialog)
-    cancelled: list[bool] = []
-    dialog.cancel_requested.connect(lambda: cancelled.append(True))
-    dialog.add_entries([("Movies", True), ("Dune.mkv", False)])
-    dialog.set_counters(1, 1, 1)
-    assert dialog.log_lines() == ["▸ Movies", "    Dune.mkv"]
-    assert dialog.counters_label.text() == counters_text(1, 1, 1) == "Folders 1 · Files 1 · Media 1"
-    assert dialog.progress.maximum() == 0  # indeterminate while scanning
-    dialog.set_progress(5, 10)
-    assert dialog.progress.maximum() == 100 and dialog.progress.value() == 50
-    assert dialog.button.text() == "Cancel" and dialog.log.isReadOnly()
-    dialog.button.click()
-    assert cancelled == [True] and not dialog.is_finished
-    dialog.finish("Verified 1 shortcut · 1 files scanned", ["Missing shortcut: /x"])
-    assert dialog.is_finished and dialog.button.text() == "Done" and dialog.button.isDefault()
-    assert "Missing shortcut: /x" in dialog.summary_label.text()
-    dialog.open()
-    dialog.button.click()
-    assert not dialog.isVisible()
-
-
-def test_scan_dialog_caps_the_journal(qtbot) -> None:
-    dialog = ScanDialog("Scanning")
-    qtbot.addWidget(dialog)
-    dialog.add_entries([(f"f{i}.mkv", False) for i in range(MAX_LOG_LINES + 500)])
-    assert len(dialog.log_lines()) <= MAX_LOG_LINES
-    assert dialog.log_lines()[-1].strip() == f"f{MAX_LOG_LINES + 499}.mkv"
-
-
-def test_every_scan_opens_the_sheet_with_journal_and_summary(window: MainWindow, qtbot, dl: Path) -> None:
+def test_every_scan_reports_in_the_footer_and_the_status_bar(window: MainWindow, qtbot, dl: Path) -> None:
+    seen: list[tuple[bool, bool]] = []  # (cancel button shown, window modal) while the task runs
+    window.worker.progress.connect(
+        lambda *_: seen.append((window.cancel_button.isVisibleTo(window), window.isModal())))
     with wait_worker(qtbot, window.worker.finished):
         window.add_paths([dl])
     _idle(window, qtbot)
-    dialog = window._scan_dialog
-    assert dialog is not None and dialog.windowTitle() == "Scanning"
-    assert dialog.windowModality().name == "WindowModal"
-    lines = "\n".join(dialog.log_lines())
-    assert f"▸ {MATRIX}" in lines and f"    {MATRIX}.mkv" in lines
-    assert dialog.is_finished and dialog.button.text() == "Done"
-    assert dialog.summary_label.text().startswith("Scanned ")
-    assert not window.cancel_button.isVisibleTo(window)  # no status-bar progress for a scan
-    dialog.button.click()
-    qtbot.waitUntil(lambda: window._scan_dialog is None)
+    assert seen and all(cancel and not modal for cancel, modal in seen)  # Cancel is in the footer, no sheet
+    assert window.statusBar().currentMessage().startswith("Scanned ")
+    assert not window.cancel_button.isVisibleTo(window)  # hidden again once the task is over
 
 
-def test_verify_sheet_summary_lists_missing_shortcuts(window: MainWindow, qtbot, dl: Path,
-                                                      tmp_path: Path) -> None:
+def test_verify_summary_goes_to_the_status_bar(window: MainWindow, qtbot, dl: Path, tmp_path: Path) -> None:
     gone = tmp_path / "gone"
     window.add_shortcuts([dl])
     window.session.add_bookmark(gone)
@@ -99,13 +63,9 @@ def test_verify_sheet_summary_lists_missing_shortcuts(window: MainWindow, qtbot,
     with wait_worker(qtbot, window.worker.verify_finished):
         window.verify()
     _idle(window, qtbot)
-    dialog = window._scan_dialog
-    assert dialog is not None and dialog.windowTitle() == "Verifying Shortcuts"
-    text = dialog.summary_label.text()
+    text = window.statusBar().currentMessage()
     assert text.startswith("Verified 1 shortcut · ") and "files scanned" in text
-    assert "to rename" in text and "already compliant" in text and "skipped" in text
-    assert f"Missing shortcut: {gone}" in text
-    assert "Folders" in dialog.counters_label.text() and dialog.log_lines()
+    assert "to rename" in text and "already compliant" in text and "1 skipped" in text
 
 
 def test_window_title_counts_items(window: MainWindow, qtbot, dl: Path) -> None:

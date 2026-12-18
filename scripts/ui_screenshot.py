@@ -1,4 +1,4 @@
-"""Render screenshots of the main window and of the scan sheet without ever showing a window.
+"""Render screenshots of the main window and of the scan footer without ever showing a window.
 
 Usage: ``.venv/bin/python scripts/ui_screenshot.py [--offscreen]``
 
@@ -9,7 +9,7 @@ cannot render without ``show()``) the offscreen platform is used instead: Fusion
 explicit dark palette for the dark shots.
 
 Output in ``build/screenshots/``: files_light, files_dark, folders_dark, header_light, header_dark,
-empty_dark, menu_dark, new_items_dark, scan_dialog, scan_done_dark (real end of a Verify) and
+empty_dark, menu_dark, new_items_dark, scan_footer_scanning, scan_footer_analyzing, scan_done_dark (real end of a Verify) and
 drop_done_dark (real end of a drag-and-drop add) and shortcut_filter_dark (a shortcut selected).
 Step 6 adds sizes_dark, sizes_light and sizes_zoom_dark (the « Sizes » sunburst, sparse files with realistic sizes). Step 5 adds startup_banner_dark (launch banner). Step 10b adds cleanup_dark (candidate tree), cleanup_report_dark and settings_cleanup_dark.
 A temporary CLEANNAME_HOME and temporary folders are used.
@@ -92,22 +92,14 @@ def _set_scheme(app, dark: bool) -> None:
 
 
 def _scan_shots(window, app, work: Path, out: Path) -> None:
-    from cleanname.ui.scan_dialog import PHASE_SCANNING, ScanDialog
-
-    dialog = ScanDialog("Verifying Shortcuts", window)
-    dialog.resize(600, 460)
-    entries = []
-    for movie in ("The Matrix", "Dune Part Two", "Breaking Bad", "House of the Dragon"):
-        entries.append((f"{movie.replace(' ', '.')}.1080p.BluRay.x264-GROUP", True))
-        for n in range(1, 9):
-            entries.append((f"{movie.replace(' ', '.')}.S01E0{n}.1080p.BluRay.x264-GROUP.mkv", False))
-    dialog.set_phase(PHASE_SCANNING)
-    dialog.set_current_path(str(work / "downloads" / "Breaking.Bad.S02.1080p.BluRay.x264-GROUP"))
-    dialog.add_entries(entries)
-    dialog.set_counters(4, 32, 28)
-    dialog.set_progress(0, 0)
-    _grab(dialog, app, out / "scan_dialog.png")
-    dialog.deleteLater()
+    """A scan has no modal sheet: its progress, phase and Cancel are in the footer (status bar)."""
+    window._begin_task("Verifying")
+    window._on_progress(1240, 0, "Scanning")
+    _grab(window.statusBar(), app, out / "scan_footer_scanning.png")
+    window._on_progress(340, 2100, "Analyzing")
+    _grab(window.statusBar(), app, out / "scan_footer_analyzing.png")
+    window._set_busy(False)
+    window.statusBar().clearMessage()
 
 
 def _banner_shot(app, work: Path, out: Path) -> None:
@@ -166,9 +158,7 @@ def _extra_shots(dark, app, work: Path, out: Path) -> None:
     _wait_idle(drop, app)
     boxes = [w for w in app.topLevelWidgets() if w.isWindow() and w is not drop and w.isVisible()]
     print("other windows after the drop:", [type(w).__name__ for w in boxes])
-    if drop._scan_dialog is not None:
-        _grab(drop._scan_dialog, app, out / "drop_done_dark.png")
-        drop._scan_dialog.accept()
+    _grab(drop, app, out / "drop_done_dark.png")
     drop.close()
 
 
@@ -328,8 +318,6 @@ def _nav_shots(app, work: Path, out: Path) -> None:
     _grab(window, app, out / "nav_drop_dark.png")
     window.shortcuts.select_path(str(mixed))  # first selection loads it by itself
     _wait_idle(window, app)
-    if window._scan_dialog is not None:
-        window._scan_dialog.accept()
     window.tree.expandAll()
     _grab(window, app, out / "nav_shortcut_dark.png")
     _grab(window.header, app, out / "header_icons_dark.png")
@@ -382,10 +370,8 @@ def main() -> int:
         window.add_shortcuts([work / "downloads", work / "library", work / "gone"])
         window.verify()
         _wait_idle(window, app)
-        if window._scan_dialog is not None:
-            if shot_sheet:
-                _grab(window._scan_dialog, app, out / "scan_done_dark.png")
-            window._scan_dialog.accept()
+        if shot_sheet:
+            _grab(window, app, out / "scan_done_dark.png")
         for widget in app.topLevelWidgets():
             if widget is not window and widget.isVisible():
                 print("other window after the Verify:", type(widget).__name__, widget.windowTitle())

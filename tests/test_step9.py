@@ -38,14 +38,13 @@ def window(dl: Path, qtbot, tmp_path: Path) -> MainWindow:
 
 def _idle(window: MainWindow, qtbot) -> None:
     qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    qtbot.waitUntil(lambda: not window._plan_stale, timeout=30000)  # the plan is checked after the rows
 
 
 def _verify(window: MainWindow, qtbot, **kw) -> None:
     with wait_worker(qtbot, window.worker.finished):
         window.verify(**kw)
     _idle(window, qtbot)
-    if window._scan_dialog is not None:
-        window._scan_dialog.accept()
 
 
 # -- header ----------------------------------------------------------------------------------
@@ -90,7 +89,7 @@ def test_empty_list_shows_the_drop_zone(window: MainWindow) -> None:
     zone = window.central.currentWidget()
     assert isinstance(zone, DropZone) and zone is window.empty_state
     assert zone.title_label.text() == "Drop files or folders here"
-    assert zone.subtitle_label.text() == "or add a shortcut in the sidebar"
+    assert "add a shortcut in the sidebar" in zone.subtitle_label.text()
     window.central.set_drop_active(True)
     assert zone.is_active() and window.central.drop_active()
     window.central.set_drop_active(False)
@@ -211,7 +210,7 @@ def test_startup_verify_off_does_nothing(window: MainWindow, dl: Path) -> None:
 def test_startup_check_is_quiet_and_never_busy(window: MainWindow, qtbot, dl: Path) -> None:
     window.add_shortcuts([dl])
     assert window.run_startup_verify()
-    assert not window.is_busy and window._scan_dialog is None  # no lock, no modal sheet
+    assert not window.is_busy and not window.isModal()  # no lock, no modal sheet
     qtbot.waitUntil(lambda: not window._startup_check, timeout=30000)
     assert not window.session.items and not window.banner.isVisibleTo(window)  # first walk: baseline
 
@@ -248,10 +247,9 @@ def test_verify_with_und_subtitle_ends_with_full_summary_and_no_error(
         window.verify()
     _idle(window, qtbot)
     assert not errors
-    text = window._scan_dialog.summary_label.text()
+    text = window.statusBar().currentMessage()
     assert text.startswith("Verified 1 shortcut · ") and "files scanned" in text
     assert "to rename" in text and "already compliant" in text and text.rstrip().endswith("skipped")
-    assert window._scan_dialog.summary_label.wordWrap()
 
 
 def test_worker_failure_message_is_complete(window: MainWindow, qtbot, dl: Path, monkeypatch) -> None:

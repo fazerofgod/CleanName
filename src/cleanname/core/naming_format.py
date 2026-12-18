@@ -34,7 +34,7 @@ KIND_LABELS = {
     "movie_folder": "Movie folder", "movie_file": "Movie file", "series_folder": "Series folder",
     "season_folder": "Season folder", "episode_file": "Episode file",
 }
-DEFAULTS: dict[str, str] = asdict(NamingSettings())
+DEFAULTS: dict[str, str] = {k: v for k, v in asdict(NamingSettings()).items() if k in KINDS}
 
 # lower-case token name -> (field key, availability group)
 _FIXED: dict[str, tuple[str, str]] = {

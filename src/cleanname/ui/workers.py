@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import threading
 import time
@@ -10,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QFileSystemWatcher, QObject, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QFileSystemWatcher, QObject, Qt, QThread, QTimer, Signal, Slot
 
 from cleanname.core import volume_state, volumes
 from cleanname.core.cleanup import CleanupReport, quarantine_roots, list_quarantine
@@ -19,16 +20,19 @@ from cleanname.core.library_index import IndexResult, LibraryIndex
 from cleanname.core.models import FileRole, MediaItem
 from cleanname.core.planner import PlanCancelled
 from cleanname.core.progressive import PROGRESSIVE_MIN_ITEMS
-from cleanname.core.session import RowNode, Session, is_pending_batch
+from cleanname.core.session import STAGE_SAVING, STAGE_UPDATING, RowNode, Session, is_pending_batch
 
 log = logging.getLogger(__name__)
 
 PHASE_SCAN = "Scanning"
 PHASE_ANALYZE = "Analyzing"
+PHASE_PREVIEW = "Previewing"  # the streamed preview of a first listing (a phase of its own, before the main pass)
 PHASE_VERIFY = "Verifying"
 PHASE_APPLY = "Renaming"
 PHASE_UNDO = "Undoing"
 PHASE_CLEANUP = "Cleaning"
+PHASE_SAVING = STAGE_SAVING  # "Saving cache"
+PHASE_UPDATING = STAGE_UPDATING  # "Updating list"
 _PROGRESS_INTERVAL = 0.05
 _INDEX_PROGRESS_INTERVAL = 0.1
 _FLUSH_INTERVAL = 0.1  # names scanned are sent to the UI in batches at this pace
@@ -49,6 +53,7 @@ class ScanActivity:
 EDIT_CONTENT = "content"
 EDIT_RESET_NAMES = "reset_names"
 EDIT_REMOVE = "remove"
+EDIT_CLEAR_DROPS = "clear_drops"
 
 
 @dataclass(slots=True)
@@ -59,6 +64,15 @@ class EditResult:
     ids: list[str]  # items to repaint (changed ones and the requested ones)
     rows: list[RowNode]  # session.tree() after the edit (computed once, off the UI thread)
     seconds: float = 0.0
+
+
+def _user_task(fn):
+    """A worker slot started by a user request: it is no longer waiting once it runs."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        self._user_done()
+        return fn(self, *args, **kwargs)
+    return wrapper
 
 
 class AnalysisWorker(QObject):
@@ -90,6 +104,8 @@ class AnalysisWorker(QObject):
     type_applied = Signal(object)  # EditResult of a content-type change (plan not rebuilt yet)
     cache_loaded = Signal(object)  # list[str]: shortcuts listed from the cache
     delta_applied = Signal(object)  # list[str]: shortcuts updated from a diff
+    added_filled = Signal(object)  # list[str]: shortcuts whose creation dates were backfilled
+    cache_pruned = Signal(int)  # shortcuts dropped from the cache at launch
     plan_ready = Signal(int)  # generation of a finished full plan (stale ones are never reported)
     finished = Signal(bool)  # cancelled
     failed = Signal(str)
@@ -105,8 +121,12 @@ class AnalysisWorker(QObject):
     _request_name = Signal(str, object)
     _request_naming = Signal(object, object)
     _request_plan = Signal(int)
-    _request_cache = Signal(object)
+    _request_cache = Signal(object, bool)
+    _request_save_cache = Signal(object)  # origins still to save (None: all the loaded ones)
     _request_delta = Signal(object)
+    _request_backfill = Signal(object, object)  # shortcuts, remaining work (None: not started)
+    _request_prune = Signal(object)
+    _request_prune_missing = Signal()
 
     def __init__(self, session: Session, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -122,6 +142,11 @@ class AnalysisWorker(QObject):
         self._partial_sent = 0.0
         self._batch_count = 0  # scan batches streamed by the running task
         self.prebuilt_rows: list[RowNode] | None = None  # set by a task before ``finished``
+        self._plan_stale_after = False  # set by a task before ``finished``: its plan check is still to do
+        self._pending_user = 0  # user requests posted and not started yet (hidden jobs give way to them)
+        self._pending_lock = threading.Lock()
+        self._plan_origins: frozenset | None = None  # origins the next plan check must probe (None: all)
+        self._plan_origins_after: frozenset | None = None  # same, for the check a finished task leaves
         self._latest_gen = 0  # newest plan generation wanted (written by the UI thread, read here)
         self._request_add.connect(self._run_add)
         self._request_reanalyze.connect(self._run_reanalyze)
@@ -135,47 +160,88 @@ class AnalysisWorker(QObject):
         self._request_naming.connect(self._run_naming)
         self._request_plan.connect(self._run_plan)
         self._request_cache.connect(self._run_cache)
+        # hidden jobs re-enqueue themselves from the worker thread: always through the queue
+        self._request_save_cache.connect(self._run_save_cache, Qt.ConnectionType.QueuedConnection)
         self._request_delta.connect(self._run_delta)
+        self._request_backfill.connect(self._run_backfill, Qt.ConnectionType.QueuedConnection)
+        self._request_prune.connect(self._run_prune)
+        self._request_prune_missing.connect(self._run_prune_missing)
+
+    # -- user requests in the queue ----------------------------------------------------------
+    def _post(self, signal, *args) -> None:
+        """Queue a user request (counted until its slot starts: see :meth:`user_waiting`)."""
+        with self._pending_lock:
+            self._pending_user += 1
+        signal.emit(*args)
+
+    def _user_done(self) -> None:
+        with self._pending_lock:
+            self._pending_user = max(0, self._pending_user - 1)
+
+    def user_waiting(self) -> bool:
+        """A user request (add, apply, edit, verify...) waits in the queue: hidden jobs give way."""
+        return self._pending_user > 0
 
     # -- UI-thread API -----------------------------------------------------------------------
     def add_paths(self, paths: list[Path], allow_exceed_limit: bool = False,
                   origins: dict[Path, str] | None = None) -> None:
         """Add ``paths``; ``origins`` maps a path to the shortcut it was found in (default: a drop)."""
         self._cancel.clear()
-        self._request_add.emit(list(paths), allow_exceed_limit, dict(origins) if origins else None)
+        self._post(self._request_add, list(paths), allow_exceed_limit, dict(origins) if origins else None)
 
     def reanalyze(self) -> None:
         self._cancel.clear()
-        self._request_reanalyze.emit()
+        self._post(self._request_reanalyze, )
 
     def verify(self, bookmarks: list[str] | None = None) -> None:
         """Verify ``bookmarks`` (None: all of them)."""
         self._cancel.clear()
-        self._request_verify.emit(None if bookmarks is None else list(bookmarks))
+        self._post(self._request_verify, None if bookmarks is None else list(bookmarks))
 
-    def load_cache(self, shortcuts: list[str]) -> None:
-        """List the cached content of shortcuts (no parsing)."""
+    def load_cache(self, shortcuts: list[str], allow_stale: bool = False) -> None:
+        """List the cached content of shortcuts (no parsing); ``allow_stale``: also a cache written
+        under another configuration (the session records which ones)."""
         self._cancel.clear()
-        self._request_cache.emit(list(shortcuts))
+        self._post(self._request_cache, list(shortcuts), allow_stale)
+
+    def save_cache_later(self) -> None:
+        """Write the analysis cache of the loaded shortcuts once the queued edits are done, so that the
+        next launch finds a cache valid for the current settings (queued: not a task)."""
+        self._request_save_cache.emit(None)
+
+    def backfill_added(self, shortcuts: list[str]) -> None:
+        """Queued (not a task): read the creation date of the cached files that lack it, on the
+        shortcuts known to be reachable, re-save their cache, then emit :attr:`added_filled`."""
+        self._request_backfill.emit(list(shortcuts), None)
+
+    def prune_cache(self, keep: list[str]) -> None:
+        """Queued (not a task): drop from the analysis cache every shortcut not in ``keep``."""
+        self._request_prune.emit(list(keep))
+
+    def prune_missing(self) -> None:
+        """Drop the items whose file left the disk (one ``lexists`` each: never on the UI thread),
+        then end like any task (``finished``: the rows are rebuilt, the plan is checked)."""
+        self._cancel.clear()
+        self._post(self._request_prune_missing, )
 
     def apply_deltas(self, deltas: list) -> None:
         """Update shortcuts from (shortcut, CacheDiff) pairs: only additions and changes are analysed."""
         self._cancel.clear()
-        self._request_delta.emit(list(deltas))
+        self._post(self._request_delta, list(deltas))
 
     def apply(self, history: HistoryStore, item_filter: Callable[[MediaItem], bool] | None = None,
               cleanup_roots: list[Path] | None = None) -> None:
         """Apply (only the items accepted by ``item_filter``; the automatic cleanup on ``cleanup_roots``)."""
         self._cancel.clear()
-        self._request_apply.emit(history, item_filter, cleanup_roots)
+        self._post(self._request_apply, history, item_filter, cleanup_roots)
 
     def undo(self, history: HistoryStore) -> None:
         self._cancel.clear()
-        self._request_undo.emit(history)
+        self._post(self._request_undo, history)
 
     def undo_batch(self, history: HistoryStore, batch_id: str) -> None:
         self._cancel.clear()
-        self._request_undo_batch.emit(history, batch_id)
+        self._post(self._request_undo_batch, history, batch_id)
 
     def note_change(self, generation: int) -> None:
         """The UI changed something: plan requests of an older generation are obsolete (thread-safe)."""
@@ -183,27 +249,37 @@ class AnalysisWorker(QObject):
 
     def set_content_type(self, ids: list[str], key: str | None) -> None:
         """Set the content type of ``ids`` and re-analyse their groups (no plan rebuild), queued."""
-        self._request_type.emit(list(ids), key)
+        self._post(self._request_type, list(ids), key)
 
     def set_user_name(self, item_id: str, name: str | None) -> None:
         """Re-analyse the group of an item whose name the user typed (the row already shows it), queued."""
-        self._request_name.emit(item_id, name)
+        self._post(self._request_name, item_id, name)
 
     def apply_naming(self, naming: object, word_separator: str | None = None) -> None:
         """Use ``naming`` in memory (live preview, not saved) and re-propose all targets, queued."""
-        self._request_naming.emit(naming, word_separator)
+        self._post(self._request_naming, naming, word_separator)
 
-    def refresh_plan_later(self, generation: int) -> None:
-        """Rebuild the whole plan unless a newer change arrives first; ``plan_ready`` reports it."""
+    def refresh_plan_later(self, generation: int, origins: frozenset | set | None = None) -> None:
+        """Rebuild the plan unless a newer change arrives first; ``plan_ready`` reports it.
+
+        ``origins``: only these origins (None = drops) are probed on disk, the others reuse their
+        previous plan; None: every origin. The caller passes the union of what changed since the last
+        plan that completed.
+        """
+        self._plan_origins = None if origins is None else frozenset(origins)
         self._request_plan.emit(generation)
 
     def reset_names(self, ids: list[str]) -> None:
         """Forget the manual name of ``ids``."""
-        self._request_edit.emit(EDIT_RESET_NAMES, list(ids), None)
+        self._post(self._request_edit, EDIT_RESET_NAMES, list(ids), None)
 
     def remove(self, ids: list[str]) -> None:
         """Take ``ids`` (and their sidecars) out of the list."""
-        self._request_edit.emit(EDIT_REMOVE, list(ids), None)
+        self._post(self._request_edit, EDIT_REMOVE, list(ids), None)
+
+    def clear_drops(self) -> None:
+        """Empty the Drops list (shortcut items stay in their shortcut)."""
+        self._post(self._request_edit, EDIT_CLEAR_DROPS, [], None)
 
     def cancel(self) -> None:
         """Request cancellation of the running task (thread-safe)."""
@@ -224,6 +300,20 @@ class AnalysisWorker(QObject):
         self._phase = PHASE_ANALYZE
         self._emit_progress(done, total, PHASE_ANALYZE)
 
+    def _preview_progress(self, done: int, total: int) -> None:
+        """Progress of the streamed preview: its own phase, so the main pass starts a new bar."""
+        self._phase = PHASE_PREVIEW
+        self._emit_progress(done, total, PHASE_PREVIEW)
+
+    def _save_loaded_caches(self) -> None:
+        """Re-save the cache of the loaded shortcuts (offline and stale ones are skipped by the session)."""
+        self.session.save_analysis_cache(self.session.loaded_fresh_origins())
+
+    def _emit_stage(self, stage: str) -> None:
+        """A named step without a count ("Saving cache…"): shown at once, replaces any percentage."""
+        self._phase = stage
+        self._emit_progress(0, 0, stage, force=True)
+
     def _on_path(self, path: Path, is_dir: bool) -> None:
         if self._phase != PHASE_SCAN:
             self._phase = PHASE_SCAN
@@ -238,6 +328,23 @@ class AnalysisWorker(QObject):
             self._emit_progress(buf.files, 0, PHASE_SCAN)  # "Scanning… N files" in the footer
         self._flush_activity()
 
+    def _on_verify_path(self, path: Path, is_dir: bool) -> None:
+        """Verify scan tracking: the footer reads "Verifying… N folders · M files", refreshed every ~0.1 s."""
+        if self._phase != PHASE_VERIFY:
+            self._phase = PHASE_VERIFY
+            self._emit_progress(0, 0, PHASE_VERIFY, force=True)
+        buf = self._buffer
+        buf.entries.append((path.name or str(path), is_dir))
+        buf.path = str(path)
+        if is_dir:
+            buf.folders += 1
+        else:
+            buf.files += 1
+        now = time.monotonic()
+        if now - self._last_flush >= _FLUSH_INTERVAL:
+            self._flush_activity(force=True)  # the counters first: the footer text reads them
+            self._emit_progress(buf.files, 0, PHASE_VERIFY, force=True)
+
     def _on_batch(self, origin: str | None, items: list[MediaItem]) -> None:
         """Scan batch (streaming): the new files are listed at once as "Analyzing…" rows."""
         rows = self.session.pending_rows(items, origin, self._drop_paths)
@@ -246,19 +353,25 @@ class AnalysisWorker(QObject):
             self.partial_rows.emit(origin, rows)
 
     def _stream_added(self, items: list[MediaItem], paths: list[Path], origins: object) -> bool:
-        """Phase 2 of an add: analyse the new items chunk by chunk (previews only); False if cancelled."""
-        if not (self._batch_count or len(items) >= PROGRESSIVE_MIN_ITEMS):
+        """Phase 2 of an add: analyse the new items chunk by chunk (previews only); False if cancelled.
+
+        A drop always goes through it (its "Analyzing…" row first, then its analysed row, never a reset);
+        a bigger scan of a shortcut only when it was streamed or is large.
+        """
+        drop = any(i.origin is None for i in items)
+        if not (drop or self._batch_count or len(items) >= PROGRESSIVE_MIN_ITEMS):
             return True
         known = origins if isinstance(origins, dict) else {}
         absolute = [Path(p).expanduser().absolute() for p in paths]
+        files = {i.source for i in items if not i.is_dir}  # known not to be folders: no stat
         by_origin: dict[str | None, list[MediaItem]] = {}
         for item in items:
             by_origin.setdefault(item.origin, []).append(item)
         for origin, group in by_origin.items():
-            bases = [p for p in absolute if p.is_dir() and known.get(p) == origin]
+            bases = [p for p in absolute if p not in files and p.is_dir() and known.get(p) == origin]
             if not self.session.stream_analysis(
                     group, bases, origin=origin, on_partial=self._stream_partial, cancel=self._cancel,
-                    progress=self._analyze_progress):
+                    progress=self._preview_progress, siblings_cache=self.session._siblings):
                 return False
         return True
 
@@ -294,7 +407,8 @@ class AnalysisWorker(QObject):
     # -- helpers -----------------------------------------------------------------------------
     def _emit_progress(self, done: int, total: int, phase: str, *, force: bool = False) -> None:
         now = time.monotonic()
-        if force or now - self._last_emit >= _PROGRESS_INTERVAL:
+        complete = total > 0 and done >= total  # the end of a phase is never throttled away
+        if force or complete or now - self._last_emit >= _PROGRESS_INTERVAL:
             self._last_emit = now
             self.progress.emit(done, total, phase)
 
@@ -305,6 +419,7 @@ class AnalysisWorker(QObject):
 
     # -- tasks (run in the worker thread) ----------------------------------------------------
     @Slot(object, bool, object)
+    @_user_task
     def _run_add(self, paths: list[Path], allow_exceed_limit: bool, origins: object) -> None:
         session = self.session
         try:
@@ -323,27 +438,84 @@ class AnalysisWorker(QObject):
             if result.limit_exceeded and not allow_exceed_limit:
                 self._finish(False)  # nothing was added: the UI may ask and retry
                 return
-            if self._cancel.is_set() or not result.items:
-                self._rollback(before, previous_paths)
+            if self._cancel.is_set() or not (result.items or result.pinned_ids):
+                self._rollback(before, previous_paths, result.pinned_ids)
                 self._finish(self._cancel.is_set())
                 return
-            self._emit_progress(0, len(session.items), PHASE_ANALYZE, force=True)
+            if not result.items:  # only re-listed shortcut items, now pinned to Drops: nothing to analyse
+                self._finish(False)
+                return
+            if not self._batch_count:  # a small drop: its "Analyzing…" rows appear right after the scan
+                for origin, group in self._group_by_origin(result.items).items():
+                    if origin is None:
+                        self._on_batch(origin, group)
+            scope, whole = self._analysis_scope(paths, origins, result.items)
+            self._emit_progress(0, 2 * len(scope), PHASE_ANALYZE, force=True)
             self._buffer.media = 0
             self._phase = PHASE_ANALYZE
             ok = self._stream_added(result.items, paths, origins)
-            ok = ok and session.analyze(cancel=self._cancel, on_item=self._on_item,
-                                        progress=self._analyze_progress)
+            if ok and whole:  # a loaded shortcut is nested in an added path (or contains it)
+                ok = session.analyze(cancel=self._cancel, on_item=self._on_item,
+                                     progress=self._analyze_progress)
+            elif ok:  # only the items that can group with the new ones; the rest of the list is untouched
+                ok = session.analyze_subset(scope, siblings_cache=session._siblings, cancel=self._cancel,
+                                            progress=self._analyze_progress, on_item=self._on_item)
             self._flush_activity(force=True)
             if not ok:  # cancelled: roll the addition back
-                self._rollback(before, previous_paths)
+                self._rollback(before, previous_paths, result.pinned_ids)
             else:
-                session.refresh_plan()
-            self._finish(not ok)
+                self._emit_progress(0, 0, PHASE_UPDATING, force=True)
+            # the plan is checked later, in the background, for the origins that received something
+            self._finish(not ok, plan_stale=ok,
+                         plan_origins={i.origin for i in [*result.items, *scope]})
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The analysis", exc)
 
-    def _finish(self, cancelled: bool) -> None:
-        """End a task: the rows of the list are built here, off the UI thread, for ``model.reset``."""
+    @staticmethod
+    def _group_by_origin(items: list[MediaItem]) -> dict[str | None, list[MediaItem]]:
+        groups: dict[str | None, list[MediaItem]] = {}
+        for item in items:
+            groups.setdefault(item.origin, []).append(item)
+        return groups
+
+    def _analysis_scope(self, paths: list[Path], origins: object,
+                        new_items: list[MediaItem] | None = None) -> tuple[list[MediaItem], bool]:
+        """(items to analyse after an add, whether it must be the whole session).
+
+        A drop is analysed with the earlier drops that can group with it (same ``scope_root`` or same
+        parent folder as a new item; the others are left alone); paths found in shortcuts with
+        the items of those shortcuts. The whole session is analysed only when a loaded shortcut is
+        nested inside an added path or contains it (its items could group across the boundary).
+        """
+        known = origins if isinstance(origins, dict) else {}
+        wanted: set[str | None] = {known.get(p) for p in paths}
+        for path in paths:
+            for loaded in self.session.loaded_origins:
+                if loaded == known.get(path):
+                    continue  # the shortcut the path was found in
+                base = Path(loaded)
+                if base.is_relative_to(path) or path.is_relative_to(base):
+                    return list(self.session.items), True
+        if None in wanted and new_items is not None:
+            fresh = {i.id for i in new_items}
+            news = [i for i in new_items if i.origin is None]
+            roots = {i.scope_root for i in news if i.scope_root is not None}
+            parents = {i.source.parent for i in news}
+            return [i for i in self.session.items
+                    if i.id in fresh or (i.origin in wanted and (
+                        i.origin is not None or i.scope_root in roots or i.source.parent in parents
+                        or i.source.parent in roots))], False
+        return [i for i in self.session.items if i.origin in wanted], False
+
+    def _finish(self, cancelled: bool, *, plan_stale: bool = False,
+                plan_origins: set | frozenset | None = None) -> None:
+        """End a task: the rows of the list are built here, off the UI thread, for ``model.reset``.
+
+        ``plan_stale``: the task changed the items without checking the plan; the window starts the
+        deferred plan check (:meth:`take_plan_stale`); ``plan_origins``: the origins it changed (None: all).
+        """
+        self._plan_stale_after = plan_stale
+        self._plan_origins_after = None if plan_origins is None else frozenset(plan_origins)
         try:
             self.prebuilt_rows = self.session.tree()
         except Exception:  # noqa: BLE001 - the UI rebuilds them itself
@@ -351,33 +523,100 @@ class AnalysisWorker(QObject):
             self.prebuilt_rows = None
         self.finished.emit(cancelled)
 
+    def take_plan_stale(self) -> bool:
+        """Did the last task leave the plan to be checked (UI thread, after ``finished``)?"""
+        stale, self._plan_stale_after = self._plan_stale_after, False
+        return stale
+
+    def take_plan_origins(self) -> frozenset | None:
+        """Origins changed by the last task whose plan check is deferred (None: all of them)."""
+        origins, self._plan_origins_after = self._plan_origins_after, None
+        return origins
+
     def take_prebuilt_rows(self) -> list[RowNode] | None:
         """Rows built by the last task (UI thread, after ``finished``); None when there are none."""
         rows, self.prebuilt_rows = self.prebuilt_rows, None
         return rows
 
-    def _rollback(self, before: set[str], previous_paths: list[Path]) -> None:
+    def _rollback(self, before: set[str], previous_paths: list[Path], pinned: list[str] = ()) -> None:
+        self.session.drop_pins.difference_update(pinned)
         self.session.remove([i.id for i in self.session.items if i.id not in before])
         self.session.input_paths = previous_paths
 
     @Slot()
+    @_user_task
     def _run_reanalyze(self) -> None:
         try:
             self._emit_progress(0, len(self.session.items), PHASE_ANALYZE, force=True)
             ok = self.session.analyze(
                 cancel=self._cancel, progress=lambda d, t: self._emit_progress(d, t, PHASE_ANALYZE))
-            if ok:
-                self.session.refresh_plan()
-            self._finish(not ok)
+            if ok:  # settings changed: the next launch must find a cache valid for them
+                self._emit_stage(PHASE_SAVING)
+                self._save_loaded_caches()
+            self._finish(not ok, plan_stale=ok)
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The analysis", exc)
 
+    BACKFILL_CHUNK = 200  # files probed between two looks at the queue
+
+    @Slot(object, object)
+    def _run_backfill(self, shortcuts: list[str], state: object = None) -> None:
+        """Probe the creation dates by chunks; a user request waiting in the queue goes first (this job
+        goes back to the end of the queue with what is left)."""
+        try:
+            if self._stopping.is_set():
+                return
+            session = self.session
+            if state is None:
+                ready, targets = session.backfill_plan(shortcuts)
+            else:
+                ready, targets = state
+            if not ready:
+                return
+            while targets:
+                if self._stopping.is_set():
+                    return
+                if self.user_waiting():
+                    self._request_backfill.emit(shortcuts, (ready, targets))
+                    return
+                chunk, targets = targets[:self.BACKFILL_CHUNK], targets[self.BACKFILL_CHUNK:]
+                session.backfill_probe(chunk, self._stopping)
+            done = session.backfill_complete(ready)
+            if done:
+                self.added_filled.emit(done)
+        except Exception:  # noqa: BLE001 - the column stays empty for those rows, nothing else
+            log.exception("creation-date backfill failed")
+
+    @Slot(object)
+    def _run_prune(self, keep: list[str]) -> None:
+        try:
+            if self._stopping.is_set():
+                return
+            self.cache_pruned.emit(self.session.analysis_cache.prune(keep))
+        except Exception:  # noqa: BLE001 - an unpruned cache only costs disk space
+            log.exception("analysis cache prune failed")
+
+    @Slot()
+    @_user_task
+    def _run_prune_missing(self) -> None:
+        try:
+            if self.session.prune_missing():
+                self.session.analyze(cancel=self._cancel)  # sidecars may have left: groups are recomputed
+            self._finish(False, plan_stale=True)
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            self._fail("The refresh", exc)
+
     @Slot(str, object, object)
+    @_user_task
     def _run_edit(self, kind: str, ids: list[str], value: str | None) -> None:
         try:
             started = time.perf_counter()
             session = self.session
             changed: list[MediaItem] = []
+            wanted = set(ids)
+            origins = {i.origin for i in session.items if i.id in wanted}  # before a removal
+            if kind == EDIT_CLEAR_DROPS:
+                origins = {None}
             if kind == EDIT_CONTENT:
                 changed = session.set_content_types(ids, value)
             elif kind == EDIT_RESET_NAMES:
@@ -390,9 +629,13 @@ class AnalysisWorker(QObject):
                 session.remove(ids)
                 if not session.items:
                     session.clear()
-            session.refresh_plan()
+            elif kind == EDIT_CLEAR_DROPS:
+                session.clear_drops()
+            origins.update(i.origin for i in changed)
+            session.refresh_plan(origins=origins)  # the other origins keep their plan
             rows = session.tree()
-            touched = list(dict.fromkeys([*ids, *(i.id for i in changed)])) if kind != EDIT_REMOVE else []
+            removal = kind in (EDIT_REMOVE, EDIT_CLEAR_DROPS)
+            touched = [] if removal else list(dict.fromkeys([*ids, *(i.id for i in changed)]))
             elapsed = time.perf_counter() - started
             log.debug("edit %s on %d item(s): %.1f ms", kind, len(ids), elapsed * 1000)
             self.edit_finished.emit(EditResult(kind, touched, rows, elapsed))
@@ -400,6 +643,7 @@ class AnalysisWorker(QObject):
             self._fail("The edit", exc)
 
     @Slot(object, object)
+    @_user_task
     def _run_type(self, ids: list[str], value: str | None) -> None:
         try:
             started = time.perf_counter()
@@ -413,6 +657,7 @@ class AnalysisWorker(QObject):
             self._fail("The content type change", exc)
 
     @Slot(str, object)
+    @_user_task
     def _run_name(self, item_id: str, name: str | None) -> None:
         try:
             started = time.perf_counter()
@@ -426,6 +671,7 @@ class AnalysisWorker(QObject):
             self._fail("The rename", exc)
 
     @Slot(object, object)
+    @_user_task
     def _run_naming(self, naming: object, word_separator: str | None) -> None:
         try:
             started = time.perf_counter()
@@ -445,7 +691,7 @@ class AnalysisWorker(QObject):
         try:
             if obsolete():
                 return
-            self.session.refresh_plan(cancel=obsolete)
+            self.session.refresh_plan(cancel=obsolete, origins=self._plan_origins)
             if not obsolete():
                 self.plan_ready.emit(generation)
         except PlanCancelled:
@@ -454,19 +700,31 @@ class AnalysisWorker(QObject):
             self._fail("The plan check", exc)
 
     @Slot(object)
-    def _run_cache(self, shortcuts: list[str]) -> None:
+    def _run_save_cache(self, remaining: object = None) -> None:
+        """Save the cache of the loaded shortcuts one by one; a user request waiting goes first."""
         try:
-            loaded = self.session.load_cached(shortcuts)
-            if loaded:
-                self.session.refresh_plan(cancel=self._stopping.is_set)
+            todo = list(remaining) if remaining is not None else list(self.session.loaded_fresh_origins())
+            while todo and not self._stopping.is_set():
+                if self.user_waiting():
+                    self._request_save_cache.emit(todo)
+                    return
+                self.session.save_analysis_cache([todo.pop(0)])
+        except Exception:  # noqa: BLE001 - a cache that is not refreshed is rebuilt by the next verify
+            log.exception("analysis cache refresh failed")
+
+    @Slot(object, bool)
+    @_user_task
+    def _run_cache(self, shortcuts: list[str], allow_stale: bool = False) -> None:
+        try:
+            loaded = (self.session.load_cached(shortcuts, allow_stale=True) if allow_stale
+                      else self.session.load_cached(shortcuts))
             self.cache_loaded.emit(loaded)
-            self._finish(False)
-        except PlanCancelled:  # shutdown: nothing left to report
-            log.debug("plan check abandoned at shutdown")
+            self._finish(False, plan_stale=bool(loaded))
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("Loading the cache", exc)
 
     @Slot(object)
+    @_user_task
     def _run_delta(self, deltas: list) -> None:
         try:
             done: list[str] = []
@@ -476,34 +734,32 @@ class AnalysisWorker(QObject):
                 if self.session.apply_cache_diff(shortcut, diff, cancel=self._cancel):
                     done.append(shortcut)
             if done:
-                self.session.refresh_plan(cancel=self._stopping.is_set)  # recalculated once, in the background
                 self.session.save_analysis_cache(done)
             self.delta_applied.emit(done)
-            self._finish(self._cancel.is_set())
-        except PlanCancelled:  # shutdown: nothing left to report
-            log.debug("plan check abandoned at shutdown")
+            self._finish(self._cancel.is_set(), plan_stale=bool(done))
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The update", exc)
 
     @Slot(object)
+    @_user_task
     def _run_verify(self, bookmarks: list[str] | None) -> None:
         try:
             self._reset_activity()
             self._emit_progress(0, 0, PHASE_VERIFY, force=True)
             self._batch_count = 0
             result = self.session.verify(
-                bookmarks, cancel=self._cancel, on_path=self._on_path, on_item=self._on_item,
-                progress=self._analyze_progress, on_partial=self._stream_partial_or_batch)
+                bookmarks, cancel=self._cancel, on_path=self._on_verify_path, on_item=self._on_item,
+                progress=self._analyze_progress, on_partial=self._stream_partial_or_batch,
+                on_stage=self._emit_stage, preview_progress=self._preview_progress)
             self._flush_activity(force=True)
-            self.session.refresh_plan(cancel=self._stopping.is_set, use_scan_listing=True)
+            self._emit_stage(PHASE_UPDATING)  # the rows are built next
             self.verify_finished.emit(result)
-            self._finish(self._cancel.is_set())
-        except PlanCancelled:  # shutdown: nothing left to report
-            log.debug("plan check abandoned at shutdown")
+            self._finish(self._cancel.is_set(), plan_stale=True)  # checked later, in the background
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The verification", exc)
 
     @Slot(object, object, object)
+    @_user_task
     def _run_apply(self, history: HistoryStore, item_filter: object, cleanup_roots: object) -> None:
         try:
             if self.session.settings.cleanup.mode == "auto":  # automatic cleanup first, own batch
@@ -521,13 +777,17 @@ class AnalysisWorker(QObject):
             self._emit_progress(0, 0, PHASE_APPLY, force=True)
             report = self.session.apply(
                 history, cancel=self._cancel, item_filter=item_filter if callable(item_filter) else None,
-                progress=lambda d, t, _op: self._emit_progress(d, t, PHASE_APPLY))
+                progress=lambda d, t, _op: self._emit_progress(d, t, PHASE_APPLY), defer_cache=True)
             self.apply_finished.emit(report)
-            self.finished.emit(report.cancelled)
+            self._finish(report.cancelled)  # rows prebuilt here, swapped in place by the window
+            origins = self.session.take_cache_origins()
+            if origins:  # saved by the interruptible background job, not inside the "Renaming…" task
+                self._request_save_cache.emit(origins)
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("Apply", exc)
 
     @Slot(object)
+    @_user_task
     def _run_undo(self, history: HistoryStore) -> None:
         try:
             self._emit_progress(0, 0, PHASE_UNDO, force=True)
@@ -538,6 +798,7 @@ class AnalysisWorker(QObject):
             self._fail("Undo", exc)
 
     @Slot(object, str)
+    @_user_task
     def _run_undo_batch(self, history: HistoryStore, batch_id: str) -> None:
         try:
             self._emit_progress(0, 0, PHASE_UNDO, force=True)

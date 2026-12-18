@@ -13,7 +13,7 @@ from cleanname.core.config import Settings
 from cleanname.ui import folder_picker
 from cleanname.ui.main_window import MainWindow
 from cleanname.ui.shortcuts_panel import ShortcutsPanel
-from helpers import wait_worker
+from helpers import wait_idle, wait_worker
 
 
 @pytest.fixture
@@ -35,7 +35,7 @@ def win(qtbot, tmp_path: Path, two) -> MainWindow:
     window.add_shortcuts(list(two))
     with wait_worker(qtbot, window.worker.verify_finished):
         window.verify()
-    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    wait_idle(qtbot, window)
     return window
 
 
@@ -110,11 +110,12 @@ def test_selection_kept_after_refresh_and_persisted(win: MainWindow, two, qtbot,
     assert str(a) in state
     again = MainWindow(Settings(bookmarks=[str(a)]), state_path=tmp_path / "ui.json")
     qtbot.addWidget(again)
-    # the selection is saved but the app always opens on Drop Files or Folders
-    assert again.shortcuts.selected_source() == ("drops", None) and again.central.currentWidget() is again.empty_state
+    # the saved shortcut is selected again at launch
+    assert again.shortcuts.selected_source() == ("shortcut", str(a))
     again.shortcuts.select_path(str(a))
     again.remove_shortcuts([str(a)])
-    assert again.shortcuts.selected_source() == ("drops", None) and again._source == ("drops", None)
+    # the only shortcut is gone: "All shortcuts" (empty state), never the drops
+    assert again.shortcuts.selected_source() == ("all", None) and again._source == ("all", None)
 
 
 def test_double_click_no_longer_verifies(win: MainWindow, two) -> None:
@@ -142,7 +143,7 @@ def test_context_menu_actions(win: MainWindow, two, qtbot, monkeypatch) -> None:
     win.session.clear()
     with wait_worker(qtbot, win.worker.verify_finished):
         menu.actions()[0].trigger()
-    qtbot.waitUntil(lambda: not win.is_busy, timeout=30000)
+    wait_idle(qtbot, win)
     assert win.session.items
     opened: list = []
     monkeypatch.setattr(MainWindow, "clean_directory", lambda self, roots=None: opened.append(roots))
@@ -169,7 +170,7 @@ def test_plus_scans_indexes_and_selects(qtbot, tmp_path: Path, two, monkeypatch)
     monkeypatch.setattr(folder_picker, "pick_folders", lambda parent, start, cb: cb([a]))
     with wait_worker(qtbot, window.worker.verify_finished):
         window.shortcuts.add_button.click()
-    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    wait_idle(qtbot, window)
     assert indexed == [[str(a)]] and window.shortcuts.selected_path() == str(a)
     assert window.session.items and window.shortcuts.badge_of(str(a)) > 0
 
@@ -186,7 +187,7 @@ def test_drop_on_panel_scans_indexes_and_selects(qtbot, tmp_path: Path, two, mon
                        Qt.KeyboardModifier.NoModifier)
     with wait_worker(qtbot, window.worker.verify_finished):
         ShortcutsPanel.dropEvent(window.shortcuts, event)
-    qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
+    wait_idle(qtbot, window)
     assert indexed == [[str(tmp_path / "a"), str(b)]]
     assert window.shortcuts.selected_path() == str(tmp_path / "a")
     assert window.statusBar().currentMessage().startswith("Verified 2 shortcuts")
@@ -204,3 +205,68 @@ def test_verify_is_queued_while_busy(win: MainWindow, two, qtbot, tmp_path: Path
         pass
     qtbot.waitUntil(lambda: not win.is_busy and not win._queued_verify, timeout=30000)
     assert win.shortcuts.badge_of(str(extra)) > 0
+
+
+# -- focus after removing a shortcut -----------------------------------------------------------
+def _panel(qtbot, paths: list[str]) -> ShortcutsPanel:
+    panel = ShortcutsPanel()
+    qtbot.addWidget(panel)
+    panel.set_bookmarks(paths)
+    return panel
+
+
+def test_removing_a_middle_shortcut_selects_the_one_above(qtbot) -> None:
+    panel = _panel(qtbot, ["/x/a", "/x/b", "/x/c"])
+    panel.select_path("/x/b")
+    seen: list = []
+    panel.shortcut_selected.connect(seen.append)
+    panel.set_bookmarks(["/x/a", "/x/c"])
+    assert panel.selected_source() == ("shortcut", "/x/a") and seen == [("shortcut", "/x/a")]
+
+
+def test_removing_the_first_shortcut_selects_the_next(qtbot) -> None:
+    panel = _panel(qtbot, ["/x/a", "/x/b", "/x/c"])
+    panel.select_path("/x/a")
+    panel.set_bookmarks(["/x/b", "/x/c"])
+    assert panel.selected_source() == ("shortcut", "/x/b")
+
+
+def test_removing_the_only_shortcut_selects_all(qtbot) -> None:
+    panel = _panel(qtbot, ["/x/a"])
+    panel.select_path("/x/a")
+    panel.set_bookmarks([])
+    assert panel.selected_source() == ("all", None)
+
+
+def test_removing_skips_neighbours_that_left_too(qtbot) -> None:
+    panel = _panel(qtbot, ["/x/a", "/x/b", "/x/c"])
+    panel.select_path("/x/c")
+    panel.set_bookmarks(["/x/a"])  # b and c both gone: the nearest remaining one above
+    assert panel.selected_source() == ("shortcut", "/x/a")
+
+
+def test_removal_gives_the_focus_to_the_list(qtbot, monkeypatch) -> None:
+    panel = _panel(qtbot, ["/x/a", "/x/b"])
+    panel.select_path("/x/b")
+    calls: list[bool] = []
+    monkeypatch.setattr(panel.list, "setFocus", lambda *a: calls.append(True))  # offscreen focus is unreliable
+    panel.set_bookmarks(["/x/a"])
+    assert calls
+
+
+def test_a_plain_refresh_keeps_the_selection_and_the_focus_alone(qtbot, monkeypatch) -> None:
+    panel = _panel(qtbot, ["/x/a", "/x/b"])
+    panel.select_path("/x/b")
+    calls: list[bool] = []
+    monkeypatch.setattr(panel.list, "setFocus", lambda *a: calls.append(True))
+    panel.set_bookmarks(["/x/a", "/x/b"])
+    assert panel.selected_source() == ("shortcut", "/x/b") and not calls
+
+
+def test_window_lists_the_neighbour_after_a_removal(win: MainWindow, two) -> None:
+    a, b = two
+    _click(win, b)
+    win.remove_shortcuts([str(b)])
+    assert win._source == ("shortcut", str(a))
+    assert "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv" in _files(win)
+    assert not any(n.startswith("Show.S01") for n in _files(win))

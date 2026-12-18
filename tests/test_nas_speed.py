@@ -197,7 +197,7 @@ def test_quit_with_a_worker_stuck_in_a_disk_call_does_not_abort(qtbot, tmp_path:
 def test_quit_cancels_a_running_plan_check_and_exits_normally(qtbot, tmp_path: Path, monkeypatch, exits) -> None:
     entered = threading.Event()
 
-    def slow_plan(self, *, cancel=None, use_scan_listing=False):
+    def slow_plan(self, *, cancel=None, use_scan_listing=False, origins=None):
         entered.set()
         while True:  # the planner polls cancel between operations
             if cancel is not None and cancel():
@@ -209,7 +209,7 @@ def test_quit_cancels_a_running_plan_check_and_exits_normally(qtbot, tmp_path: P
     win = MainWindow(Settings(), state_path=tmp_path / "ui.json", shortcut_state_file=tmp_path / "sc.json")
     qtbot.addWidget(win)
     win.worker.load_cache(["/x"])
-    assert entered.wait(5)
+    qtbot.waitUntil(entered.is_set, timeout=10000)  # the window's deferred plan check, after the rows
     start = time.monotonic()
     win.close()
     assert time.monotonic() - start < 2.0

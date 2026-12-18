@@ -11,14 +11,16 @@ import sqlite3
 import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from cleanname.core.analysis import AnalysisContext, is_generic_folder, analyze_items, make_context, refresh_item_proposal
-from cleanname.core import volumes
+from cleanname.core import volume_state, volumes
 from cleanname.core.config import NamingSettings, Settings, save_settings
 from cleanname.core.executor import ExecutionReport, execute
+from cleanname.core.ondisk import on_disk_path
 from cleanname.core.cleanup import (
     CleanupCandidate,
     CleanupReport,
@@ -43,10 +45,18 @@ from cleanname.core.models import (
     Operation,
     OperationPlan,
     OpState,
+    valid_added,
 )
 from cleanname.core.normalize import sanitize_component
 from cleanname.core.plex import build_sidecar_target
-from cleanname.core.planner import build_plan, protected_dirs_for
+from cleanname.core.planner import (
+    _SIDECAR_ROLES,
+    _Probe,
+    build_group_plans,
+    build_plan,
+    protected_dirs_for,
+    recheck_collisions,
+)
 from cleanname.core.structural import (
     StructuralAction,
     StructuralChange,
@@ -56,13 +66,16 @@ from cleanname.core.structural import (
 from cleanname.core.rename_rules import Rule
 from cleanname.core.shortcut_state import ShortcutRecord, now_iso
 from cleanname.core.progressive import PROGRESSIVE_MIN_ITEMS, pending_items, plan_chunks
-from cleanname.core.scanner import ScanResult, is_filtered_name, scan
+from cleanname.core.scanner import ScanResult, birthtime_ns, is_filtered_name, scan
 
 log = logging.getLogger(__name__)
 
 MSG_CHANGED = "Changed on disk since last scan — verify this shortcut"
 MSG_MISSING = "Missing on disk — verify this shortcut"
 MSG_OFFLINE = "Volume offline"
+#: stages reported by :meth:`Session.verify` through ``on_stage`` (the UI shows them in its footer)
+STAGE_UPDATING = "Updating list"
+STAGE_SAVING = "Saving cache"
 
 _TOGGLEABLE = (ItemStatus.READY, ItemStatus.REVIEW)
 _SIDECAR_ROLES = (FileRole.SUBTITLE, FileRole.METADATA, FileRole.IMAGE)
@@ -127,6 +140,7 @@ class GroupInfo:
 
     kind: str = "folder"
     files: int = 0  # file rows in the folder and its sub-folders (linked files included)
+    added: int | None = None  # most recent creation date (ns) of the files below; None: unknown
 
 
 @dataclass(slots=True)
@@ -229,6 +243,15 @@ def _changes(item: MediaItem) -> bool:
     return item.target_path is not None and _nfc(str(item.target_path)) != _nfc(str(item.source))
 
 
+@dataclasses.dataclass(slots=True)
+class _OriginPlan:
+    """The plan of one origin, kept for the incremental refresh."""
+
+    prints: tuple
+    ops: list[Operation]
+    cleanup_dirs: list[Path]
+
+
 class Session:
     """Items being worked on, with manual overrides that survive re-analysis."""
 
@@ -249,19 +272,29 @@ class Session:
         self.pending_count = 0
         self._conflicts: dict[str, tuple[ItemStatus, str]] = {}
         self._reported: set[str] = set()
+        self._cache_origins_after: set[str] = set()  # shortcuts whose cache an Apply left to be saved
         self.mode = mode
         self.rename_rules: list[Rule] = list(rename_rules or [])
         self.items: list[MediaItem] = []
         self.input_paths: list[Path] = []
+        #: ids of shortcut items a drop re-listed: they stay in their shortcut and Drops shows them too
+        self.drop_pins: set[str] = set()
         self.inclusion_overrides: dict[str, bool] = {}
         self._previous_status: dict[str, ItemStatus] = {}
         self._ctx: AnalysisContext | None = None
         #: folder listings used by the in-place analysis, per (folder, excluded folder); dropped
         #: whenever the disk or the item list may have changed
         self._siblings: dict[tuple[Path, Path | None], list[str]] = {}
+        self._real_sources: dict[Path, str] = {}  # source -> realpath, memoized when scanned (drop dedup)
         self.bookmark_moves: list[tuple[str, str]] = []  # (old, new) of renamed/moved bookmarks, until taken
         #: shortcuts whose full content was loaded by a verification
         self.loaded_origins: set[str] = set()
+        #: loaded shortcuts whose content comes from a cache written under another configuration
+        #: (shown as is until a verify analyses them again; never saved before that)
+        self.stale_origins: set[str] = set()
+        #: shortcuts loaded from a cache written before the creation date ("added") existed: some of their
+        #: files lack it until :meth:`backfill_added` has run
+        self.added_missing: set[str] = set()
         #: operations ready to run per origin (None: dropped items), refreshed with the plan
         self.pending_by_origin: dict[str | None, int] = {}
         #: what the user chose (selection), kept in memory until Apply
@@ -272,12 +305,20 @@ class Session:
         self._plan_lock = threading.RLock()
         #: folders listed by the last verify (kept for the one plan check that follows it, then dropped)
         self._scan_listing: dict[Path, dict[str, str]] | None = None
+        #: plan kept per origin (None: drops) for the incremental refresh: what the items looked like
+        #: (fingerprint), their validated operations and the folders their plan would clean up
+        self._origin_plans: dict[str | None, _OriginPlan] = {}
         #: is a shortcut folder reachable? The window plugs the volume monitor's cached answer in; the
         #: default asks the disk (a stale empty mountpoint of an unmounted NAS counts as unreachable)
         self.is_origin_available: Callable[[str], bool] = lambda origin: volumes.is_available(origin)
         #: markers written on rows by an Apply (changed on disk, offline, failed), by source path;
         #: re-applied after every analysis, dropped when the shortcut is verified again
         self.apply_alerts: dict[str, tuple[ItemStatus, str]] = {}
+
+    def rename_estimate(self) -> int:
+        """Items that would be renamed, from the analysis alone (no plan, no disk): what a summary can
+        say before the background plan check has produced the exact :attr:`pending_count`."""
+        return sum(1 for i in self.items if i.included and _changes(i))
 
     def offline_origins(self, origins: Iterable[str | None]) -> set[str]:
         """The shortcuts among ``origins`` that are not reachable (one availability call each)."""
@@ -299,9 +340,10 @@ class Session:
     def cache_fingerprint(self) -> str:
         return config_fingerprint(self.settings)
 
-    def has_cache(self, origin: str) -> bool:
+    def has_cache(self, origin: str, *, allow_stale: bool = False) -> bool:
+        """Is the shortcut cached? ``allow_stale``: also when written under another configuration."""
         try:
-            return self.analysis_cache.has(origin, self.cache_fingerprint())
+            return self.analysis_cache.has(origin, self.cache_fingerprint(), allow_stale=allow_stale)
         except (sqlite3.Error, OSError):
             return False
 
@@ -312,6 +354,8 @@ class Session:
         offline = self.offline_origins(origins)
         for origin in origins:
             if origin in offline:  # never overwrite the cache with what an unreachable volume shows
+                continue
+            if origin in self.stale_origins:  # only a verify (which clears the mark) may write it again
                 continue
             base = Path(origin)
             rows: dict[str, CacheRow] = dict(self._cache_blanks.get(origin, {}))
@@ -335,8 +379,15 @@ class Session:
             except (sqlite3.Error, OSError) as exc:
                 log.warning("Analysis cache: could not save %s: %s", origin, exc)
 
-    def load_cached(self, origins: Iterable[str]) -> list[str]:
-        """List the cached content of shortcuts without parsing anything; returns those loaded."""
+    def loaded_fresh_origins(self) -> list[str]:
+        """Loaded shortcuts whose cache may be written (not shown from a stale cache), sorted."""
+        return sorted(self.loaded_origins - self.stale_origins)
+
+    def load_cached(self, origins: Iterable[str], *, allow_stale: bool = False) -> list[str]:
+        """List the cached content of shortcuts without parsing anything; returns those loaded.
+
+        ``allow_stale``: a cache written under another configuration is listed too (its origin is
+        then in :attr:`stale_origins`); otherwise it is ignored."""
         loaded: list[str] = []
         fingerprint = self.cache_fingerprint()
         for origin in origins:
@@ -344,12 +395,13 @@ class Session:
             if origin in self.loaded_origins:
                 continue
             try:
-                rows = self.analysis_cache.load(origin, fingerprint)
+                state = self.analysis_cache.load_state(origin, fingerprint, allow_stale=allow_stale)
             except (sqlite3.Error, OSError, ValueError) as exc:
                 log.warning("Analysis cache: could not read %s: %s", origin, exc)
                 continue
-            if rows is None:
+            if state is None:
                 continue
+            rows, stale = state
             try:
                 items = [item_from_data(r.data, base) for r in rows if r.data]
             except (ValueError, KeyError, TypeError) as exc:
@@ -363,8 +415,66 @@ class Session:
             self.add_items(items, [], apply_edits=False)
             self._restore_edits(items)
             self.loaded_origins.add(origin)
+            if stale:
+                self.stale_origins.add(origin)
+            if any(i.added is None and not i.is_dir for i in items):
+                self.added_missing.add(origin)
             loaded.append(origin)
         return loaded
+
+    def origin_known_reachable(self, origin: str) -> bool:
+        """Is the shortcut known to be reachable without touching the disk? A folder on a volume needs
+        the monitor's positive answer; a local one is simply asked."""
+        if volume_state.on_volume(origin):
+            return volume_state.active().get(origin) is True
+        return self.is_origin_available(origin)
+
+    def backfill_added(self, origins: Iterable[str], *, cancel: threading.Event | None = None,
+                       threads: int = 8) -> list[str]:
+        """Fill the creation date of the cached items that lack it (one lstat each, ``threads`` at a
+        time), for the loaded shortcuts of ``origins`` known to be reachable; then re-save their cache.
+        Never call it from the UI thread. Returns the shortcuts completed."""
+        ready, targets = self.backfill_plan(origins)
+        if not ready:
+            return []
+        self.backfill_probe(targets, cancel, threads)
+        if cancel is not None and cancel.is_set():
+            return []
+        return self.backfill_complete(ready)
+
+    def backfill_plan(self, origins: Iterable[str]) -> tuple[list[str], list[MediaItem]]:
+        """(shortcuts to backfill, their files without creation date); empty when none is reachable."""
+        ready = sorted(o for o in origins if o in self.added_missing and o in self.loaded_origins
+                       and self.origin_known_reachable(o))
+        if not ready:
+            return [], []
+        wanted = set(ready)
+        return ready, [i for i in list(self.items)
+                       if i.origin in wanted and not i.is_dir and i.added is None]
+
+    @staticmethod
+    def backfill_probe(targets: list[MediaItem], cancel: threading.Event | None = None,
+                       threads: int = 8) -> None:
+        """One lstat per file (``threads`` at a time): sets ``added`` on the ones that answer."""
+        def probe(item: MediaItem) -> int | None:
+            if cancel is not None and cancel.is_set():
+                return None
+            try:
+                return birthtime_ns(os.lstat(item.source))
+            except OSError:
+                return None
+
+        with ThreadPoolExecutor(threads) as pool:
+            for item, ns in zip(targets, pool.map(probe, targets)):
+                if ns is not None:
+                    item.added = ns
+
+    def backfill_complete(self, ready: list[str]) -> list[str]:
+        """End of a backfill: re-save the cache of the shortcuts still loaded; returns them."""
+        done = [o for o in ready if o in self.loaded_origins]
+        self.added_missing.difference_update(done)  # a file that gave nothing stays unknown: not retried
+        self.save_analysis_cache(done)
+        return done
 
     def _restore_edits(self, items: list[MediaItem]) -> None:
         """Re-apply the saved user edits to cached items; groups whose edits differ are re-analysed."""
@@ -431,7 +541,8 @@ class Session:
         if wanted:
             result = scan([base / r for r in wanted], self.settings, Mode.PLEX, cancel=cancel,
                           allow_exceed_limit=True, folder_behavior="itself",
-                          existing={i.source for i in self.items})
+                          existing_real=self._known_reals())
+            self._real_sources.update(result.reals)
             new = result.items
         if cancel is not None and cancel.is_set():
             return False
@@ -577,17 +688,30 @@ class Session:
     ) -> ScanResult:
         """Scan ``paths`` into new items (not yet added to the session)."""
         return scan(list(paths), self.settings, self.mode,
-                    existing={i.source for i in self.items}, cancel=cancel, progress=progress,
+                    existing_real=self._known_reals(), cancel=cancel, progress=progress,
                     allow_exceed_limit=allow_exceed_limit)
 
-    def invalidate_caches(self) -> None:
-        """Forget the cached folder listings (the disk or the item list changed)."""
-        self._siblings.clear()
+    def invalidate_caches(self, folders: Iterable[Path] | None = None) -> None:
+        """Forget the cached folder listings (the disk or the item list changed).
+
+        ``folders``: only the listings of these folders (what a drop or an edit touched); None: all.
+        """
+        if folders is None:
+            self._siblings.clear()
+            self._scan_listing = None  # what the last verify listed may be out of date now
+        else:
+            touched = set(folders)
+            for key in [k for k in self._siblings if k[0] in touched or k[1] in touched]:
+                del self._siblings[key]
+            if self._scan_listing is not None:
+                for folder in touched:
+                    self._scan_listing.pop(folder, None)
         self.structural_by_origin = None
         self.actions_by_origin = None
 
     def add_items(self, items: list[MediaItem], paths: Iterable[Path], *, apply_edits: bool = True) -> None:
-        self.invalidate_caches()
+        # only the folders of the new items changed for the listings (the rest of the session is untouched)
+        self.invalidate_caches({f for i in items for f in (i.source.parent, i.scope_root) if f is not None})
         if apply_edits:
             self._load_edits(items)
         self.items.extend(items)
@@ -618,6 +742,36 @@ class Session:
         self._reapply_overrides(self.items)
         return True
 
+    def analyze_subset(
+        self, items: list[MediaItem], *,
+        siblings_cache: dict[tuple[Path, Path | None], list[str]] | None = None,
+        cancel: threading.Event | None = None,
+        progress: Callable[[int, int], None] | None = None,
+        on_item: Callable[[MediaItem], None] | None = None,
+    ) -> bool:
+        """Analyse only ``items`` (a self-contained part of the session, e.g. whole shortcuts).
+
+        Same result as :meth:`analyze` for those items; the others and the derived caches that belong
+        to them are left alone. Outside PLEX mode it falls back to a full :meth:`analyze`.
+        """
+        if self.mode is not Mode.PLEX:
+            return self.analyze(cancel=cancel, progress=progress, on_item=on_item)
+        ids = {i.id for i in items}
+        for item_id in ids:  # their old conflicts / statuses describe a state that is gone
+            self._conflicts.pop(item_id, None)
+            self._previous_status.pop(item_id, None)
+        origins = {i.origin for i in items}
+        for cache in (self.structural_by_origin, self.actions_by_origin):
+            for origin in origins:
+                if cache is not None:
+                    cache.pop(origin, None)
+        if not analyze_plex(items, self.settings, self._context().parser, cancel=cancel,
+                            progress=progress, on_item=on_item, siblings_cache=siblings_cache):
+            return False
+        self._apply_manual_names(items)
+        self._apply_ignores(items)
+        return True
+
     def apply_naming(self, naming: NamingSettings, word_separator: str | None = None) -> list[str]:
         """Use ``naming`` (and ``word_separator``) in memory only, nothing is saved, and re-propose
         every target from the already parsed releases. Returns the ids of all items.
@@ -628,7 +782,9 @@ class Session:
         if word_separator is not None:
             self.settings.clean.word_separator = word_separator
         self._ctx = None
-        self.invalidate_caches()
+        # naming does not change the disk: the folder listings (siblings) are kept
+        self.structural_by_origin = None
+        self.actions_by_origin = None
         self._conflicts.clear()
         if self.mode is Mode.PLEX:
             analyze_plex(self.items, self.settings, self._context().parser, reuse_release=True,
@@ -654,6 +810,7 @@ class Session:
             self.user_edits.unchecked.discard(item_id)
             self.user_edits.checked_dirs.discard(item_id)
             self.pending_check.discard(item_id)
+            self.drop_pins.discard(item_id)
         if self.mode is Mode.PLEX:  # folders of groups that left the list have nothing to do any more
             live = {i.group_id for i in self.items if not i.is_dir}
             self.items = [i for i in self.items if not (i.is_dir and i.group_id and i.group_id not in live)]
@@ -661,6 +818,13 @@ class Session:
             item.linked_ids = [s for s in item.linked_ids if s not in doomed]
             if item.parent_id in doomed:
                 item.parent_id = None
+
+    def clear_drops(self) -> None:
+        """Empty the Drops list: dropped items (and sidecars) leave, re-listed shortcut items are unpinned
+        (they stay in their shortcut)."""
+        self.remove([i.id for i in self.items if i.origin is None])
+        self.drop_pins.clear()
+        self.input_paths = []
 
     def discard_manual_changes(self, ids: Iterable[str]) -> None:
         """Forget user names and inclusion overrides of items (and sidecars); re-analyse after."""
@@ -681,9 +845,12 @@ class Session:
         self.invalidate_caches()
         self.items = []
         self.input_paths = []
+        self.drop_pins.clear()
         self.inclusion_overrides.clear()
         self._previous_status.clear()
         self.loaded_origins.clear()
+        self.stale_origins.clear()
+        self.added_missing.clear()
         self.pending_by_origin = {}
         self.user_edits.clear()
         self.pending_check.clear()
@@ -691,6 +858,8 @@ class Session:
     def remove_origin(self, origin: str) -> None:
         """Drop every item that came from the shortcut ``origin`` (disk untouched)."""
         self.loaded_origins.discard(origin)
+        self.stale_origins.discard(origin)
+        self.added_missing.discard(origin)
         self.remove([i.id for i in self.items if i.origin == origin])
 
     # -- views -------------------------------------------------------------------------------
@@ -966,14 +1135,15 @@ class Session:
     # -- plan --------------------------------------------------------------------------------
     def build_plan(self, item_filter: Callable[[MediaItem], bool] | None = None, *,
                    cancel: Callable[[], bool] | None = None,
-                   listing: dict[Path, dict[str, str]] | None = None) -> OperationPlan:
+                   listing: dict[Path, dict[str, str]] | None = None,
+                   probe: _Probe | None = None) -> OperationPlan:
         """Plan of the items accepted by ``item_filter`` (default: all of them).
 
         A filtered plan only holds the operations, sidecars and folder operations of those items.
         ``cancel`` (polled between operations) aborts the pass with :class:`PlanCancelled`.
         """
         items = list(self.items) if item_filter is None else [i for i in self.items if item_filter(i)]
-        plan = build_plan(items, self.mode, self.settings, cancel=cancel, listing=listing)
+        plan = build_plan(items, self.mode, self.settings, cancel=cancel, listing=listing, probe=probe)
         inputs = self.input_paths
         if self.mode is Mode.PLEX:  # bookmarks are never removed, even when emptied
             inputs = [*self._scope_roots(), *(Path(b) for b in self.settings.bookmarks)]
@@ -1026,28 +1196,51 @@ class Session:
         any other path is a drop (origin None).
         """
         total = ScanResult()
+        known = self._known_reals()  # once per drop; grown with each scan's new items
+        by_real: dict[str, MediaItem] | None = None  # for the duplicates of a drop, built on demand
         for raw in paths:
             path = Path(raw).expanduser().absolute()
-            known = {i.source for i in self.items} | {i.source for i in total.items}
             origin = (origins or {}).get(path)
-            result = scan([path], self.settings, Mode.PLEX, existing=known, cancel=cancel,
+            path = on_disk_path(path)  # an SMB share lists NFD names, a drop hands out NFC ones
+            result = scan([path], self.settings, Mode.PLEX, existing_real=known, cancel=cancel,
                           progress=progress, allow_exceed_limit=allow_exceed_limit, on_path=on_path,
                           on_batch=(None if on_batch is None
                                     else lambda items, o=origin: on_batch(o, items)))
             if result.limit_exceeded and not allow_exceed_limit:
                 total.limit_exceeded = True  # nothing is added: the caller asks, then retries
                 continue
+            self._real_sources.update(result.reals)
+            known.update(result.reals.values())
             for item in result.items:
                 item.scope_root = path.parent
                 item.origin = origin
             total.items.extend(result.items)
             total.skipped.extend(result.skipped)
             total.duplicates.extend(result.duplicates)
+            total.duplicate_reals.update(result.duplicate_reals)
+            if origin is None and result.duplicates:  # a drop of what a shortcut already lists: pin it
+                if by_real is None:
+                    by_real = self._known_items()
+                for dup in result.duplicates:
+                    existing = by_real.get(result.duplicate_reals.get(dup, ""))
+                    if existing is not None and existing.origin is not None and existing.id not in self.drop_pins:
+                        self.drop_pins.add(existing.id)
+                        total.pinned_ids.append(existing.id)
             total.warnings.extend(result.warnings)
             total.limit_exceeded = total.limit_exceeded or result.limit_exceeded
             if result.items:
                 self.add_items(result.items, [] if origin else [path])
         return total
+
+    def _known_reals(self) -> set[str]:
+        """Real paths of the session items without touching the disk (memo, else the source as is)."""
+        get = self._real_sources.get
+        return {get(i.source) or str(i.source) for i in self.items}
+
+    def _known_items(self) -> dict[str, MediaItem]:
+        """``{real path: item}`` of the session without touching the disk (memo, else the source as is)."""
+        get = self._real_sources.get
+        return {get(i.source) or str(i.source): i for i in self.items}
 
     def _container_dirs(self) -> set[Path]:
         roots = self.settings.roots
@@ -1059,13 +1252,18 @@ class Session:
                on_path: Callable[[Path, bool], None] | None = None,
                on_item: Callable[[MediaItem], None] | None = None,
                progress: Callable[[int, int], None] | None = None,
-               on_partial: Callable[[str, list[RowNode], bool], None] | None = None) -> VerifyResult:
+               on_partial: Callable[[str, list[RowNode], bool], None] | None = None,
+               on_stage: Callable[[str], None] | None = None,
+               preview_progress: Callable[[int, int], None] | None = None) -> VerifyResult:
         """Scan the bookmarks (folder included) and add every media group found, compliant ones too.
 
         ``on_partial(origin, rows, flush)`` streams a shortcut not loaded yet (see
         :meth:`stream_analysis`): rows of "Analyzing…" files while scanning, then the analysed rows
         of each chunk; ``flush`` marks the end of the chunks. The final analysis below is unchanged
-        and alone decides the session state.
+        and alone decides the session state. ``preview_progress(done, total)`` reports those chunks
+        (a phase of its own: ``progress`` reports the final analysis).
+
+        A shortcut listed from a stale cache (see :attr:`stale_origins`) is analysed again here.
 
         The items get the bookmark as ``origin`` (an item already listed as a drop takes it). The
         result still counts the groups to rename and the compliant ones. A bookmark folder is itself
@@ -1076,14 +1274,16 @@ class Session:
         self.invalidate_caches()
         parser = self._context().parser
         reals: dict[Path, str] = {}
-        known = {_real_of(i.source, reals): i for i in self.items}
+        known = self._known_items()
         listing: dict[Path, dict[str, str]] = {}
         containers = self._container_dirs()
-        was_empty = not self.items
-        analysed: list[list[MediaItem]] = []  # the item list of each folder analysed in this call
 
         current_files = 0
-        purged = False  # apply markers dropped: the rows are re-analysed below
+        #: per verified shortcut: the freshly analysed items, the folder listings of that scan, and
+        #: whether the verify changed the session's items of it (added, reassigned, markers dropped)
+        fresh_items: dict[str, list[MediaItem]] = {}
+        warms: dict[str, dict[tuple[Path, Path | None], list[str]]] = {}
+        touched: set[str] = set()
 
         def seen(path: Path, is_dir: bool) -> None:
             nonlocal current_files
@@ -1105,11 +1305,12 @@ class Session:
                 out.skipped.append(f"{folder}: not a folder")
                 continue
             container = folder in containers or is_generic_folder(folder.name)
-            purged = self._drop_alerts([folder]) or purged
+            if self._drop_alerts([folder]) or str(folder) in self.stale_origins:
+                touched.add(str(folder))  # markers dropped / cache of another configuration: re-analysed below
             if str(folder) in self.loaded_origins:  # refresh: what left the disk leaves the list
                 self.remove([i.id for i in self.items
                              if i.origin == str(folder) and not os.path.lexists(i.source)])
-                known = {_real_of(i.source, reals): i for i in self.items}
+                known = self._known_items()
             current_files = 0
             streaming = on_partial is not None and str(folder) not in self.loaded_origins
             batches = 0
@@ -1137,13 +1338,14 @@ class Session:
             warm: dict[tuple[Path, Path | None], list[str]] = {}  # folder listings shared by the passes
             if streaming and (batches or len(result.items) >= PROGRESSIVE_MIN_ITEMS):
                 if not self.stream_analysis(result.items, [folder], origin=str(folder), cancel=cancel,
-                                            progress=progress, on_partial=on_partial,  # type: ignore[arg-type]
-                                            siblings_cache=warm):
+                                            on_partial=on_partial,  # type: ignore[arg-type]
+                                            siblings_cache=warm, progress=preview_progress):
                     break
             if not analyze_plex(result.items, self.settings, parser, cancel=cancel,
                                 progress=progress, on_item=on_item, siblings_cache=warm):
                 break
-            analysed.append(result.items)
+            fresh_items[origin] = result.items
+            warms[origin] = warm
             self._apply_manual_names(result.items)
             self._apply_ignores(result.items)
             groups: dict[str, list[MediaItem]] = {}
@@ -1164,15 +1366,19 @@ class Session:
                 fresh = False
                 for m in members:
                     real = result.reals.get(m.source) or _real_of(m.source, reals)
+                    self._real_sources[m.source] = real
                     existing = known.get(real)
                     if existing is None:
                         m.origin = origin
                         known[real] = m
                         out.added.append(m)
                         fresh = True
+                        touched.add(origin)
                     elif existing.origin is None:  # dropped earlier: it now belongs to the shortcut
                         existing.origin = origin
+                        self.drop_pins.add(existing.id)  # it stays in Drops
                         fresh = True
+                        touched.add(origin)
                 if fresh and needs_rename:
                     out.to_rename[origin] = out.to_rename.get(origin, 0) + 1
             for m in result.items:  # ignored items stay listed (greyed), whatever their group
@@ -1181,6 +1387,7 @@ class Session:
                     m.origin = origin
                     known[real] = m
                     out.added.append(m)
+                    touched.add(origin)
             listed = {id(m) for m in out.added}
             blanks: dict[str, CacheRow] = {}  # scanned, not listed (e.g. loose files): no item to cache
             for m in result.items:
@@ -1204,20 +1411,56 @@ class Session:
             out.records[origin] = record
         if out.added:
             self.add_items(out.added, [])
-            only = analysed[0] if len(analysed) == 1 else None
-            # a single folder analysed into an empty session whose list is exactly what was analysed
-            # (same objects, same order): a second pass over everything would give the same result
-            covered = (was_empty and only is not None and len(only) == len(self.items)
-                       and all(a is b for a, b in zip(only, self.items, strict=True)))
-            if self.mode is Mode.PLEX and not covered:
-                self.analyze()
-                purged = False
-        if purged and self.mode is Mode.PLEX:
-            self.analyze()
+        if self.mode is Mode.PLEX and touched:
+            self._reanalyze_verified(touched, fresh_items, warms, cancel=cancel, progress=progress,
+                                     on_item=on_item, on_stage=on_stage)
         self._scan_listing = listing or None
         if self.mode is Mode.PLEX and out.records:
-            self.save_analysis_cache([o for o, r in out.records.items() if not r.missing])
+            if on_stage is not None:
+                on_stage(STAGE_SAVING)
+            done = [o for o, r in out.records.items() if not r.missing]
+            if cancel is not None and cancel.is_set():  # a stale shortcut may be half re-analysed: not saved
+                done = [o for o in done if o not in self.stale_origins]
+            self.stale_origins.difference_update(done)  # analysed again under the current configuration
+            self.save_analysis_cache(done)
         return out
+
+    def _reanalyze_verified(
+        self, touched: set[str], fresh_items: dict[str, list[MediaItem]],
+        warms: dict[str, dict[tuple[Path, Path | None], list[str]]], *,
+        cancel: threading.Event | None, progress: Callable[[int, int], None] | None,
+        on_item: Callable[[MediaItem], None] | None, on_stage: Callable[[str], None] | None,
+    ) -> None:
+        """Bring the analysis of the session up to date after a verify, doing as little as possible.
+
+        A verified shortcut whose items are exactly the objects just analysed needs nothing more. For
+        the others (a refresh merging into items already loaded) only the items under the verified
+        folders are analysed again; the whole session is analysed only when another loaded shortcut
+        is nested inside a verified folder or contains one.
+        """
+        stale = []
+        for origin in sorted(touched & fresh_items.keys()):
+            ids = {id(i) for i in fresh_items[origin]}
+            if not all(id(i) in ids for i in self.items if i.origin == origin):
+                stale.append(origin)
+        if not stale:
+            return
+        if on_stage is not None:
+            on_stage(STAGE_UPDATING)
+        verified = [Path(o) for o in fresh_items]
+        nested = any(
+            other != folder and (other.is_relative_to(folder) or folder.is_relative_to(other))
+            for folder in verified for other in map(Path, self.loaded_origins))
+        if nested:
+            self.analyze(cancel=cancel, progress=progress, on_item=on_item)
+            return
+        folders = [Path(o) for o in stale]
+        subset = [i for i in self.items if any(i.source.is_relative_to(f) for f in folders)]
+        warm: dict[tuple[Path, Path | None], list[str]] = {}
+        for origin in stale:
+            warm.update(warms[origin])
+        self.analyze_subset(subset, siblings_cache=warm, cancel=cancel, progress=progress,
+                            on_item=on_item)
 
     def stream_analysis(
         self, items: list[MediaItem], bases: Iterable[Path], *, origin: str | None,
@@ -1403,25 +1646,105 @@ class Session:
         self._conflicts.clear()
 
     def refresh_plan(self, *, cancel: Callable[[], bool] | None = None,
-                     use_scan_listing: bool = False) -> OperationPlan:
+                     use_scan_listing: bool = True,
+                     origins: set[str | None] | None = None) -> OperationPlan:
         """Rebuild the plan (read-only), flag conflicting items and cache ``pending_count``.
 
+        ``origins``: None re-plans every item (disk probes for all of them). Otherwise only the items
+        whose origin is in ``origins`` (None = drops) are planned against the disk, plus the origins
+        never planned or whose items changed since their last plan; the operations of the others are
+        reused and only their collisions with the new ones are rechecked, in memory.
         ``cancel`` is polled between operations: :class:`PlanCancelled` is raised and the previous
         plan stays in place (the caller has a newer request to run).
-        ``use_scan_listing`` answers the existence checks from the folders the last verify just listed
-        (no disk call); any later plan check goes back to the disk.
+        ``use_scan_listing`` answers the existence checks from the folders the last verify listed (no
+        disk call) as long as that listing is valid: it is dropped when the items or the disk change
+        (:meth:`invalidate_caches`) and once a plan check has completed with it, so a later check goes
+        back to the disk. A cancelled check keeps it for the one that replaces it.
         """
         with self._plan_lock:
-            listing, self._scan_listing = (self._scan_listing if use_scan_listing else None), None
-            return self._refresh_plan_locked(cancel, listing)
+            listing = self._scan_listing if use_scan_listing else None
+            plan = self._refresh_plan_locked(cancel, listing, origins)
+            if listing is not None and self._scan_listing is listing:
+                self._scan_listing = None
+            return plan
+
+    @staticmethod
+    def _plan_fingerprint(item: MediaItem) -> tuple:
+        return (item.id, item.source, item.target_path, item.proposed_name, item.user_name, item.included,
+                tuple(item.errors), tuple(item.warnings), item.confidence, item.media_type, item.role,
+                item.parent_id, item.scope_root, item.is_dir, tuple(item.linked_ids),
+                getattr(item, "ignored", False))
+
+    def _incremental_plan(self, cancel: Callable[[], bool] | None,
+                          listing: dict[Path, dict[str, str]] | None,
+                          origins: set[str | None] | None) -> OperationPlan:
+        """The plan of all items, with the disk probed only for the dirty origins (see refresh_plan)."""
+        started = time.perf_counter()
+        groups: dict[str | None, list[MediaItem]] = {}
+        for item in self.items:
+            groups.setdefault(item.origin, []).append(item)
+        env = (self.mode, repr(self.settings.roots))
+        prints = {o: (env, *(self._plan_fingerprint(i) for i in members)) for o, members in groups.items()}
+        dirty = [o for o in groups
+                 if origins is None or o in origins or o not in self._origin_plans
+                 or self._origin_plans[o].prints != prints[o]]
+        clean = [o for o in groups if o not in dirty]
+        clean_ops = [op for o in clean for op in self._origin_plans[o].ops]
+        fresh = build_group_plans({o: groups[o] for o in dirty}, clean_ops, self.mode, self.settings,
+                                  cancel=cancel, listing=listing)  # raises PlanCancelled: nothing stored
+        entries = {o: _OriginPlan(prints[o], fresh[o].operations, fresh[o].cleanup_dirs) for o in dirty}
+        for o in clean:
+            entries[o] = self._origin_plans[o]
+        everyone = [op for o in groups for op in entries[o].ops]
+        if clean:
+            recheck_collisions(clean_ops, everyone)
+        self._origin_plans = entries
+        plan = OperationPlan(self.mode)
+        by_id = {i.id: i for i in self.items}
+        index = {i.id: n for n, i in enumerate(self.items)}
+
+        def order(op: Operation) -> tuple:
+            item = by_id.get(op.item_id or "")
+            if item is None:
+                return (1, len(index), 0, 0)
+            linked = item.parent_id in by_id and item.role in _SIDECAR_ROLES
+            if self.mode is Mode.PLEX:
+                return (0, int(linked), index[item.id], 0)
+            if not linked:
+                return (0, index[item.id], 0, 0)
+            parent = by_id[item.parent_id]
+            rank = parent.linked_ids.index(item.id) if item.id in parent.linked_ids else 0
+            return (0, index[parent.id], 1, rank)
+
+        file_ops: list[Operation] = []
+        dir_ops: list[Operation] = []
+        for op in everyone:
+            item = by_id.get(op.item_id or "")
+            (dir_ops if item is not None and item.is_dir else file_ops).append(op)
+        file_ops.sort(key=order)
+        dir_ops.sort(key=order)
+        dir_ops.sort(key=lambda op: -len(op.source.parts))
+        plan.operations = file_ops + dir_ops
+        union = {d for op in plan.operations for d in op.dirs_to_create}
+        plan.dirs_to_create = sorted(union, key=lambda p: (len(p.parts), str(p)))
+        plan.cleanup_dirs = sorted({d for o in groups for d in entries[o].cleanup_dirs},
+                                   key=lambda p: (-len(p.parts), str(p)))
+        inputs = self.input_paths
+        if self.mode is Mode.PLEX:  # bookmarks are never removed, even when emptied
+            inputs = [*self._scope_roots(), *(Path(b) for b in self.settings.bookmarks)]
+        plan.protected_dirs = protected_dirs_for(inputs, self.settings)
+        log.debug("incremental plan: %d/%d origins probed in %.1f ms", len(dirty), len(groups),
+                  (time.perf_counter() - started) * 1000)
+        return plan
 
     def _refresh_plan_locked(self, cancel: Callable[[], bool] | None,
-                             listing: dict[Path, dict[str, str]] | None = None) -> OperationPlan:
+                             listing: dict[Path, dict[str, str]] | None = None,
+                             origins: set[str | None] | None = None) -> OperationPlan:
         started = time.perf_counter()
         saved = dict(self._conflicts)
         self._clear_conflicts()  # the old conflict messages must not leak into the new operations
         try:
-            plan = self.build_plan(cancel=cancel, **({"listing": listing} if listing else {}))
+            plan = self._incremental_plan(cancel, listing, origins)
         except BaseException:  # cancelled or failed: the previous plan and its conflicts stay in force
             by_id = {i.id: i for i in self.items}
             for item_id, (status, message) in saved.items():
@@ -1461,16 +1784,18 @@ class Session:
     def apply(
         self, history: HistoryStore, *, progress: Callable[[int, int, Operation], None] | None = None,
         cancel: threading.Event | None = None,
-        item_filter: Callable[[MediaItem], bool] | None = None,
+        item_filter: Callable[[MediaItem], bool] | None = None, defer_cache: bool = False,
     ) -> ExecutionReport:
         """Execute the plan (conflicts are skipped and reported), then update the session.
 
         ``item_filter`` restricts the run to the items it accepts (e.g. one source): the plan is
         rebuilt from those items only, so nothing of the others (sidecars, folder operations) runs.
+        ``defer_cache``: the analysis caches of the touched shortcuts are not written here but left to
+        the caller (:meth:`take_cache_origins`, a background job).
         """
-        plan = self.refresh_plan()
-        if item_filter is not None:
-            plan = self.build_plan(item_filter)
+        started = time.perf_counter()
+        probe = _Probe()  # ONE memo of disk answers for the build, the rebuild and the executor
+        plan = self.build_plan(item_filter, probe=probe)
         skipped: dict[str, str] = {}
         bad = self._preflight_disk(plan)  # one listing per folder: what changed since the last scan
         if bad:
@@ -1484,11 +1809,21 @@ class Session:
                     item.status = ItemStatus.CONFLICT
                     if message not in item.errors:
                         item.errors.append(message)
-            plan = self.build_plan(lambda i: i.id not in out and (item_filter is None or item_filter(i)))
-        self.invalidate_caches()
-        report = execute(plan, self.settings, history=history, progress=progress, cancel=cancel)
+            plan = self.build_plan(lambda i: i.id not in out and (item_filter is None or item_filter(i)),
+                                   probe=probe)
+        by_id = self.item_map()
+        for origin in {by_id[op.item_id].origin for op in plan.operations if op.item_id in by_id}:
+            self._origin_plans.pop(origin, None)  # never reuse operations the executor is about to update
+        planned = time.perf_counter()
+        report = execute(plan, self.settings, history=history, progress=progress, cancel=cancel,
+                         probe=probe, validated=True)
+        executed = time.perf_counter()
         report.preflight_skipped = skipped
-        self.apply_report(report)
+        self.apply_report(report, defer_cache=defer_cache)
+        done = time.perf_counter()
+        log.info("apply: plan %.0f ms · renames %.0f ms (%d ops) · post %.0f ms",
+                 (planned - started) * 1000, (executed - planned) * 1000, len(report.results),
+                 (done - executed) * 1000)
         return report
 
     def _preflight_disk(self, plan: OperationPlan) -> dict[str, tuple[MediaItem, str]]:
@@ -1515,6 +1850,17 @@ class Session:
             else:
                 by_folder.setdefault(item.source.parent, []).append(item)
         known: dict[str, dict[str, tuple[bool, int, int]]] = {}
+        rels: dict[str, list[str]] = {}  # only the entries of the planned files are read from the index
+        for members in by_folder.values():
+            for m in members:
+                origin = m.origin or ""
+                if not m.is_dir and m.source != Path(origin) and Path(origin) in m.source.parents:
+                    rels.setdefault(origin, []).append(str(m.source.relative_to(origin)))
+        for origin, wanted_rels in rels.items():
+            try:
+                known[origin] = self.library_index.entries_for(origin, wanted_rels)
+            except (sqlite3.Error, OSError):
+                known[origin] = {}
         for folder, members in by_folder.items():
             wanted = {_nfc(m.source.name) for m in members}
             found: dict[str, tuple[bool, int, int]] = {}
@@ -1544,10 +1890,7 @@ class Session:
         size, mtime = item.size, item.mtime
         origin = item.origin or ""
         if origin not in known:
-            try:
-                known[origin] = self.library_index.entries(origin)
-            except (sqlite3.Error, OSError):
-                known[origin] = {}
+            known[origin] = {}
         if item.source != Path(origin):
             entry = known[origin].get(str(item.source.relative_to(origin))) if Path(origin) in item.source.parents else None
             if entry is not None and not entry[0]:
@@ -1666,11 +2009,27 @@ class Session:
         self._prune_items(set())
         return len(self.items) != before
 
-    def _prune_items(self, gone: set[Path]) -> None:
+    def _prune_items(self, gone: set[Path], *, only_in: set[Path] | None = None,
+                     skip_ids: set[str] = frozenset()) -> None:  # type: ignore[assignment]
+        """Drop the items whose file is gone (``gone``, or no longer on disk).
+
+        ``only_in``: only the items whose folder is among these (or below ``gone``) are checked on the
+        disk; ``skip_ids``: items known to exist (just renamed). None: every item is checked.
+        """
         offline = self.offline_origins(i.origin for i in self.items)  # never judge an unreachable volume
         flagged = {k for k, (_s, m) in self.apply_alerts.items() if m == MSG_MISSING}  # row stays, with its alert
-        self.items = [i for i in self.items if i.source not in gone
-                      and (i.origin in offline or str(i.source) in flagged or os.path.lexists(i.source))]
+
+        def keep(i: MediaItem) -> bool:
+            if i.source in gone:
+                return False
+            if i.origin in offline or str(i.source) in flagged or i.id in skip_ids:
+                return True
+            if only_in is not None and i.source.parent not in only_in and not any(
+                    g in i.source.parents for g in gone):
+                return True
+            return os.path.lexists(i.source)
+
+        self.items = [i for i in self.items if keep(i)]
         ids = {i.id for i in self.items}
         for item in self.items:
             item.linked_ids = [s for s in item.linked_ids if s in ids]
@@ -1681,13 +2040,29 @@ class Session:
         """PERMANENT deletion of a root's quarantine; returns (listing, execution report)."""
         return empty_quarantine(root, self.settings, history or HistoryStore())
 
-    def apply_report(self, report: ExecutionReport) -> None:
-        """Move the sources of the done operations to their new paths, then re-analyse (idempotent)."""
+    def take_cache_origins(self) -> list[str]:
+        """Shortcuts whose analysis cache an Apply left to be saved (``defer_cache``), once."""
+        origins, self._cache_origins_after = sorted(self._cache_origins_after), set()
+        return origins
+
+    def apply_report(self, report: ExecutionReport, *, defer_cache: bool = False) -> None:
+        """Move the sources of the done operations to their new paths, then re-analyse (idempotent).
+
+        Only what the report touched is revisited: the folders of the moved files, the items renamed
+        and their groups; the other origins keep their listings, analysis and plan.
+        """
         if report.batch_id in self._reported:
             return
         self._reported.add(report.batch_id)
-        self.invalidate_caches()
         done = [(r.source, r.target) for r in report.results if r.state is OpState.DONE]
+        touched_dirs: set[Path] = set()
+        for r in report.results:
+            touched_dirs.update((r.source.parent, r.target.parent))
+        for d in report.removed_dirs:
+            touched_dirs.update((d, d.parent))
+        for src, dst in done:
+            touched_dirs.update((src, dst))  # a renamed folder: its own listing too
+        self.invalidate_caches(touched_dirs)
         if report.kind == KIND_APPLY:  # failures stay visible on their rows
             listed = {str(i.source) for i in self.items}
             for r in report.results:
@@ -1696,19 +2071,36 @@ class Session:
                     self.apply_alerts.pop(key, None)
                 elif r.state is OpState.FAILED and key in listed:
                     self.apply_alerts[key] = (ItemStatus.FAILED, r.message or "Failed")
-        self._remap_many(done)
+        remapped = self._remap_many(done)
         self.edits_store.remap(done)
         if done and self.settings.bookmarks:
             self._index_call("remap", lambda idx: idx.remap_many(done))
         self._remap_bookmarks(report)
-        self._prune_items(set(report.removed_dirs))
-        self._conflicts.clear()
-        self.analyze()
-        self.refresh_plan()
+        touched_origins = {i.origin for i in self.items if i.id in remapped}
+        before = {i.id: i.origin for i in self.items}
+        self._prune_items(set(report.removed_dirs), only_in=touched_dirs, skip_ids=remapped)
+        after = {i.id for i in self.items}
+        touched_origins.update(o for item_id, o in before.items() if item_id not in after)
+        batch = self._touched_group(touched_dirs, remapped)
+        touched_origins.update(i.origin for i in batch)
+        if batch:
+            self.analyze_subset(batch, siblings_cache=self._siblings)
+        self.refresh_plan(origins=touched_origins)
         if done and self.mode is Mode.PLEX:
-            touched = {o for o in self.loaded_origins
-                       if any(str(p).startswith(o + os.sep) for pair in done for p in pair)}
-            self.save_analysis_cache(touched)
+            saved = {o for o in self.loaded_origins
+                     if any(str(p).startswith(o + os.sep) for pair in done for p in pair)}
+            if defer_cache:
+                self._cache_origins_after |= saved
+            else:
+                self.save_analysis_cache(saved)
+
+    def _touched_group(self, folders: set[Path], remapped: set[str]) -> list[MediaItem]:
+        """Items to re-analyse after a change of ``folders``: the renamed ones, those standing in a
+        touched folder and the other members of their groups."""
+        near = [i for i in self.items if i.id in remapped or i.source.parent in folders]
+        groups = {i.group_id for i in near if i.group_id}
+        near_ids = {i.id for i in near}
+        return near + [i for i in self.items if i.id not in near_ids and i.group_id in groups]
 
     def _remap_bookmarks(self, report: ExecutionReport) -> None:
         """Follow renamed or moved bookmark folders (or their ancestors) and persist the change."""
@@ -1727,6 +2119,9 @@ class Session:
                 if old in self.loaded_origins:
                     self.loaded_origins.discard(old)
                     self.loaded_origins.add(new)
+                if old in self.stale_origins:
+                    self.stale_origins.discard(old)
+                    self.stale_origins.add(new)
             self.set_bookmarks(current)
             for old, new in moves:
                 try:
@@ -1741,16 +2136,21 @@ class Session:
         moves, self.bookmark_moves = self.bookmark_moves, []
         return moves
 
-    def _remap_many(self, moves: list[tuple[Path, Path]]) -> None:
+    def _remap_many(self, moves: list[tuple[Path, Path]]) -> set[str]:
         """Follow renames in order, as if each ``(source, target)`` were applied to every item in turn.
 
         Linear: the moves are indexed by source; an item looks its own path and its ancestors up and
         takes the earliest move (after the last one it took) that applies, until none is left.
         """
         by_source = _index_moves(moves)
+        moved: set[str] = set()
         if by_source:
             for item in self.items:
-                item.source = _follow_moves(item.source, by_source)
+                new = _follow_moves(item.source, by_source)
+                if new != item.source:
+                    item.source = new
+                    moved.add(item.id)
+        return moved
 
     # -- PLEX mode: views --------------------------------------------------------------------
     def tree(self, items: list[MediaItem] | None = None) -> list[RowNode]:
@@ -1885,12 +2285,21 @@ class Session:
             else:
                 folder_row(parent, base, item).children.append(row)
 
-        def finish(node: RowNode) -> int:
+        def finish(node: RowNode) -> tuple[int, int | None]:
+            """(file rows, most recent ``added``) of the row and below."""
             if node.group is None:
-                return 1 + sum(finish(c) for c in node.children)
-            node.children.sort(key=lambda n: (n.group is None, n.item.source.name.casefold()))
-            node.group.files = sum(finish(c) for c in node.children)
-            return node.group.files
+                count, newest = 1, valid_added(node.item.added)  # a garbage date never becomes a folder's date
+            else:
+                node.children.sort(key=lambda n: (n.group is None, n.item.source.name.casefold()))
+                count, newest = 0, None
+            for child in node.children:
+                n, a = finish(child)
+                count += n
+                if a is not None and (newest is None or a > newest):
+                    newest = a
+            if node.group is not None:
+                node.group.files, node.group.added = count, newest
+            return count, newest
 
         for node in out:
             finish(node)

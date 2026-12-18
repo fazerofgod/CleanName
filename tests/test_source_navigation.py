@@ -50,8 +50,7 @@ def _window(qtbot, tmp_path: Path, shortcuts: list[Path], name: str = "ui") -> M
 
 def _idle(win: MainWindow, qtbot) -> None:
     qtbot.waitUntil(lambda: not win.is_busy, timeout=30000)
-    if win._scan_dialog is not None:
-        win._scan_dialog.accept()
+    qtbot.waitUntil(lambda: not win._plan_stale, timeout=30000)  # the plan is checked after the rows
 
 
 def _select(win: MainWindow, qtbot, path: Path | None) -> None:
@@ -92,15 +91,45 @@ def test_origin_matches() -> None:
     assert origin_matches("shortcut", "/a", "/a") and not origin_matches("shortcut", "/a", "/b")
 
 
-def test_opens_on_drop_even_with_shortcuts_and_a_saved_selection(qtbot, tmp_path: Path, lib: Path) -> None:
+def test_opens_on_all_shortcuts_without_a_saved_shortcut(qtbot, tmp_path: Path, lib: Path) -> None:
     (tmp_path / "ui.json").write_text(json.dumps({"selected_shortcut": str(lib), "view": "sizes"}))
     win = _window(qtbot, tmp_path, [lib])
+    assert win.shortcuts.selected_source() == ("all", None) and win._source == ("all", None)
+    assert not win.shortcuts.drop_list.selectedItems()
+    assert not win.is_busy and not win.session.items  # nothing is verified behind the user's back
+
+
+def test_opens_on_drop_without_shortcuts(qtbot, tmp_path: Path) -> None:
+    win = _window(qtbot, tmp_path, [])
     assert win.shortcuts.selected_source() == ("drops", None) and win._source == ("drops", None)
-    assert win.shortcuts.drop_list.item(0).text() == "Drop Files or Folders"
     assert win.shortcuts.drop_list.currentItem().isSelected() and not win.shortcuts.list.selectedItems()
     assert win.central.currentWidget() is win.empty_state
-    assert not win.is_busy and not win.session.items  # nothing is verified behind the user's back
     assert not win.segmented.buttons[2].isEnabled()
+
+
+def test_opens_on_the_saved_shortcut_with_its_cached_rows(qtbot, tmp_path: Path, lib: Path) -> None:
+    first = _window(qtbot, tmp_path, [lib], "first")
+    _select(first, qtbot, lib)
+    first.close()  # saves ui_state: the selected shortcut
+    saved = json.loads((tmp_path / "first.json").read_text())
+    assert saved["selected_source"] == ["shortcut", str(lib)]
+
+    second = _window(qtbot, tmp_path, [lib], "first")  # same state file, same cache
+    assert second.shortcuts.selected_source() == ("shortcut", str(lib)) and second._source == ("shortcut", str(lib))
+    qtbot.waitUntil(lambda: not second.is_busy, timeout=30000)
+    assert second._cached_at_launch == {str(lib)} and second.session.loaded_origins == {str(lib)}
+    assert {f"{MATRIX}.mkv", f"{DUNE}.mkv"} <= _names(second)  # its rows, from the cache alone
+    assert second._queued_verify == [] and not second._loading  # no verify, no second cache load
+
+
+def test_saved_shortcut_is_found_in_nfc_whatever_the_bookmark_form(qtbot, tmp_path: Path) -> None:
+    nfd = "/tmp/cleanname-caf" + "e\u0301"
+    nfc = "/tmp/cleanname-caf\u00e9"
+    (tmp_path / "ui.json").write_text(json.dumps({"selected_source": ["shortcut", nfc]}))
+    win = MainWindow(Settings(bookmarks=[nfd]), state_path=tmp_path / "ui.json",
+                     shortcut_state_file=tmp_path / "ui_sc.json")
+    qtbot.addWidget(win)
+    assert win.shortcuts.selected_source() == ("shortcut", nfd)  # the bookmark's own spelling
 
 
 def test_navigate_drop_shortcut_all_drop(qtbot, tmp_path: Path, lib: Path, dropped: Path) -> None:
@@ -207,6 +236,7 @@ def test_apply_singular_label(qtbot, tmp_path: Path) -> None:
 def test_sizes_disabled_on_drops(qtbot, tmp_path: Path, lib: Path) -> None:
     win = _window(qtbot, tmp_path, [lib])
     button = win.segmented.buttons[2]
+    win.shortcuts.select_source(("drops", None))
     assert not button.isEnabled() and button.toolTip() == "Select a shortcut to see sizes"
     win.shortcuts.select_path(None)
     assert button.isEnabled()

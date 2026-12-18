@@ -21,7 +21,7 @@ from cleanname.core import fsops
 from cleanname.core.config import Settings
 from cleanname.core.history import KIND_APPLY, KIND_UNDO, PERMANENT_DELETE_NOTE, HistoryStore
 from cleanname.core.models import ConflictKind, Operation, OperationPlan, OpState, OpType
-from cleanname.core.planner import _nearest_existing, revalidate
+from cleanname.core.planner import _nearest_existing, _Probe, revalidate
 
 CANCELLED = "cancelled"
 PARENT_FAILED = "parent operation did not complete"
@@ -80,13 +80,15 @@ def _block_message(op: Operation) -> str:
     return "; ".join(parts) or "blocked"
 
 
-def preflight(plan: OperationPlan, settings: Settings, *, kind: str = KIND_APPLY) -> PreflightReport:
+def preflight(plan: OperationPlan, settings: Settings, *, kind: str = KIND_APPLY,
+              probe: _Probe | None = None, validated: bool = False) -> PreflightReport:
     """Read-only checks before executing ``plan``: revalidation, cross-volume copies, free space.
 
     Undo plans (``kind="undo"``) restore files outside the library roots, so the
     OUTSIDE_ROOT check is not applied to them.
     """
-    revalidate(plan, settings)
+    if not validated:  # a plan just built with the same probe is already validated
+        revalidate(plan, settings, probe=probe)
     report = PreflightReport()
     if kind == KIND_UNDO:
         for op in plan.operations:
@@ -161,24 +163,32 @@ def _is_volume_root(real: str) -> bool:
     return len(parts) == 3 and parts[1] == "Volumes"
 
 
-def is_protected_dir(path: Path, plan: OperationPlan, settings: Settings) -> bool:
-    """True when ``path`` must never be removed (protected dir or ancestor, root, home...)."""
+def is_protected_dir(path: Path, plan: OperationPlan, settings: Settings,
+                     _memo: dict | None = None) -> bool:
+    """True when ``path`` must never be removed (protected dir or ancestor, root, home...).
+
+    ``_memo``: real paths of the protected folders, computed once per execution by the caller.
+    """
     real = _real(path)
-    if real in _never_removable(settings) or _is_volume_root(real):
+    if _memo is None:
+        _memo = {}
+    if "never" not in _memo:
+        _memo["never"] = _never_removable(settings)
+        _memo["protected"] = [_real(p) for p in plan.protected_dirs]
+    if real in _memo["never"] or _is_volume_root(real):
         return True
     prefix = real.rstrip(os.sep) + os.sep
-    for protected in plan.protected_dirs:
-        p_real = _real(protected)
+    for p_real in _memo["protected"]:
         if p_real == real or (p_real + os.sep).startswith(prefix):
             return True
     return False
 
 
 def _rmdir_if_empty(path: Path, report: ExecutionReport, plan: OperationPlan,
-                    settings: Settings) -> bool:
+                    settings: Settings, memo: dict | None = None) -> bool:
     """Remove ``path`` when it is an empty, unprotected directory; True when removed."""
     try:
-        if is_protected_dir(path, plan, settings):
+        if is_protected_dir(path, plan, settings, memo):
             return False
         if not _is_dir(path):
             return False
@@ -197,9 +207,16 @@ def execute(
     kind: str = KIND_APPLY, undo_of: str | None = None,
     progress: Callable[[int, int, Operation], None] | None = None,
     cancel: threading.Event | None = None,
+    probe: _Probe | None = None, validated: bool = False,
 ) -> ExecutionReport:
-    """Execute the selected operations of ``plan``; ``op.state`` is updated in place."""
-    pre = preflight(plan, settings, kind=kind)
+    """Execute the selected operations of ``plan``; ``op.state`` is updated in place.
+
+    ``validated``: ``plan`` was just built with ``probe`` (shared with the caller's checks): it is
+    not revalidated.
+    """
+    pre = preflight(plan, settings, kind=kind, probe=probe, validated=validated)
+    protect_memo: dict = {}
+    made_dirs: set[Path] = set()
     blocked = dict(pre.blocking)
     # the journal is opened before any change: failure here raises and nothing is touched
     journal = history.begin_batch(plan, kind=kind, undo_of=undo_of)
@@ -217,7 +234,7 @@ def execute(
             if op.id in blocked or _cancelled(cancel) or op.op_type is OpType.DELETE:
                 continue
             try:
-                fsops.make_dirs(op.target.parent, on_create=created.append)
+                fsops.make_dirs(op.target.parent, on_create=created.append, known=made_dirs)
             except OSError as exc:
                 mkdir_errors[op.id] = f"cannot create target folder: {exc}"
         journal.record_dirs_created(created)
@@ -250,15 +267,17 @@ def execute(
                             progress(pos, total, op)
                         continue
                     is_dir = _is_dir(op.source)
-                    if not os.path.lexists(op.source):
-                        raise FileNotFoundError(errno.ENOENT, "source no longer exists", str(op.source))
-                    if os.path.lexists(op.target) and not fsops.is_case_only(op.source, op.target):
-                        raise FileExistsError(errno.EEXIST, "target already exists", str(op.target))
-                    if is_dir:
-                        fsops.rename_no_replace(op.source, op.target)
-                        method = "rename"
-                    else:
-                        method = fsops.move_path(op.source, op.target, verify=verify, cancel=cancel)
+                    # no lexists() pre-checks: the atomic rename (RENAME_EXCL) answers EEXIST / ENOENT itself
+                    try:
+                        if is_dir:
+                            fsops.rename_no_replace(op.source, op.target)
+                            method = "rename"
+                        else:
+                            method = fsops.move_path(op.source, op.target, verify=verify, cancel=cancel)
+                    except FileExistsError:
+                        raise FileExistsError(errno.EEXIST, "target already exists", str(op.target)) from None
+                    except FileNotFoundError:
+                        raise FileNotFoundError(errno.ENOENT, "source no longer exists", str(op.source)) from None
                     state = OpState.DONE
                     if not is_dir:
                         try:
@@ -284,13 +303,13 @@ def execute(
             sources = {op.source.parent for op in selected
                        if op.state is OpState.DONE and op.op_type is OpType.MOVE}
             for folder in sorted(sources, key=lambda p: (-len(p.parts), str(p))):
-                if _rmdir_if_empty(folder, report, plan, settings):
+                if _rmdir_if_empty(folder, report, plan, settings, protect_memo):
                     removed.append(folder)
             journal.record_dirs_removed(removed)
         # f) folders to clean up (undo of created folders)
         cleaned: list[Path] = []
         for folder in plan.cleanup_dirs:
-            if _rmdir_if_empty(folder, report, plan, settings):
+            if _rmdir_if_empty(folder, report, plan, settings, protect_memo):
                 cleaned.append(folder)
         journal.record_dirs_removed(cleaned)
         report.removed_dirs = removed + cleaned

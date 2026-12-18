@@ -121,6 +121,21 @@ les catégories « Auto » (niveau 1 par défaut), dans un lot d'historique dist
 .venv/bin/cleanname-cli history && .venv/bin/cleanname-cli restore BATCH_ID
 ```
 
+## Construire et publier
+
+Prérequis : Python 3.12 « universal2 » (installeur python.org) et Rosetta (pour la version Intel) ; `gh` authentifié pour publier.
+
+| Besoin | Commande |
+|---|---|
+| Construire les deux `.dmg` (double-clic) | `build_CleanName.command` → `dist/CleanName v<version> (Apple Silicon).dmg` et `(Intel).dmg` |
+| Une seule architecture | `bash packaging/build_app.sh` (Apple Silicon, dans `build/`) ou `bash packaging/build_app.sh --intel` (Rosetta, dans `build-intel/`) |
+| Publier une release GitHub (double-clic) | `publish_CleanName.command` (essai à blanc : `bash packaging/publish_release.sh --dry-run`) |
+| Signature Apple + notarisation (une fois) | `signature_Apple_CleanName.command` (compte Apple Developer requis) |
+
+- La version vient de `pyproject.toml` (lue par `packaging/app.conf`) ; `src/cleanname/__init__.py` doit être identique, sinon le build s'arrête. Le build utilise `packaging/CleanName.spec` et un environnement `build*/.venv-build` par architecture (PySide6 6.12 : binaires compilés pour macOS 26 minimum, donc `MIN_OS="26.0"` dans `app.conf`).
+- Sans identité Developer ID, les `.dmg` sont signés « ad hoc » et non notarisés (un `Lisez-moi.txt` dans l'image explique l'ouverture). Avec elle, ils sont notarisés automatiquement.
+- `publish_release.sh` vérifie `gh`, le dépôt (`REPO` dans `app.conf`), le `CHANGELOG.md` (section `## [X.Y.Z] - AAAA-MM-JJ`, reprise comme notes de version), lance les tests, construit les deux images, écrit `SHA256SUMS.txt`, puis crée le tag `v<version>` et la release (`CleanName-v<version>-arm64.dmg`, `-x86_64.dmg`). Il refuse de continuer si le dépôt contient des modifications non commitées étrangères à la release : il ne commite jamais ces fichiers.
+
 ## Tests
 
 ```
