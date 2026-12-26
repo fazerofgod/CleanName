@@ -6,13 +6,18 @@ through ``Session.apply`` / ``Session.undo_last`` (the executor), run in a worke
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import dataclasses
+import html
 import logging
 import os
 import sys
 import threading
+import re
 import time
 import unicodedata
+import weakref
 from collections import Counter
 from pathlib import Path
 
@@ -62,7 +67,7 @@ from cleanname.core.history import HistoryStore
 from cleanname.core.library_index import IndexResult
 from cleanname.core.models import ItemStatus, MediaItem, MediaType, OpState
 from cleanname.core.scanner import ScanResult
-from cleanname.core.session import RowNode, Session, VerifyResult, count_files, is_pending_batch
+from cleanname.core.session import RowNode, Session, VerifyResult, count_files, current_paths, is_pending_batch
 from cleanname.ui.finder import reveal_in_finder
 from cleanname.core.shortcut_state import (
     ShortcutRecord,
@@ -114,7 +119,7 @@ from cleanname.ui.table_model import (
 from cleanname.ui import folder_picker
 from cleanname.ui.ui_state import load_ui_state, save_ui_state, ui_state_path
 from cleanname.ui.sizes_view import SizesView
-from cleanname.ui.widgets import CentralArea, DropZone, FooterBar, ItemTreeView, LoadBar, NoticePane
+from cleanname.ui.widgets import CentralArea, ControlButton, DropZone, FooterBar, ItemTreeView, LoadBar, NoticePane
 from cleanname.ui import style
 from cleanname.ui.workers import PHASE_ANALYZE, PHASE_SAVING, PHASE_UPDATING, PHASE_VERIFY, AnalysisWorker, abandon_if_running, EditResult, IndexWorker, ScanActivity, VolumeMonitor, WorkerThread
 
@@ -140,11 +145,49 @@ _LIST_VIEWS = (VIEW_FILES, VIEW_FOLDERS)  # the views that are item lists (the o
 _DEFAULT_WIDTHS = {COL_CONTENT: 150, COL_STATUS: 120, COL_CONFIDENCE: 90, COL_WARNINGS: 80, COL_ADDED: 130}
 _STRETCHED = (COL_ORIGINAL, COL_TRANSFORMED)
 _SIDEBAR_WIDTH = 240
+#: footer counters: (key of ItemModel.counts, label, Status filter)
+_COUNTERS = (("ready", "ready", "ready"), ("review", "need review", "review"), ("error", "errors", "problems"),
+             ("unchanged", "unchanged", "unchanged"), ("excluded", "excluded", "excluded"))
 SIZES_DISABLED_TIP = "Select a shortcut to see sizes"
 _OPTIONAL_COLUMNS = [COL_CONTENT, COL_STATUS, COL_CONFIDENCE, COL_WARNINGS, COL_ADDED]
 #: the columns that existed before ``columns_known`` was saved
 _HISTORICAL_COLUMNS = [COL_ORIGINAL, COL_TRANSFORMED, COL_CONTENT, COL_STATUS, COL_CONFIDENCE, COL_WARNINGS]
 _DEFAULT_SORT = (COL_ADDED, "desc")  # files view: newest first
+# settings that change neither a name nor the analysis of listed items (launch, Apply, cleanup, next scan)
+_NO_REANALYSIS = frozenset({
+    "verify_shortcuts_on_startup", "default_mode", "execution", "cleanup", "scan.max_depth",
+    "scan.max_items", "scan.follow_symlinks", "scan.include_hidden", "scan.exclude_patterns",
+})
+
+
+def _analysis_view(settings: Settings) -> dict:
+    """``settings`` without :data:`_NO_REANALYSIS`."""
+    data = dataclasses.asdict(settings)
+    for path in _NO_REANALYSIS:
+        section, _, name = path.rpartition(".")
+        del (data[section] if section else data)[name]
+    return data
+
+
+def _problem_groups(report: ExecutionReport) -> dict[tuple[Path, str], str]:
+    """(source, cause) -> state of every operation that did not run; the cause carries no path."""
+    rows = [(Path(src), "skipped", msg) for src, msg in report.preflight_skipped.items()]
+    rows += [(r.source, r.state.value, r.message) for r in report.results
+             if r.state in (OpState.FAILED, OpState.SKIPPED)]
+    out = {}
+    for source, state, message in rows:
+        cause = re.sub(r"^\w+Error: (\[Errno \d+\] )?", "", message)
+        out[source, re.split(r":| \(| '?/", cause)[0] or state] = state
+    return out
+
+
+def _problem_summary(groups: dict[tuple[Path, str], str]) -> list[str]:
+    """One line per state and cause: « 3 skipped: target already exists (a, b, +1 more) »."""
+    names: dict[tuple[str, str], list[str]] = {}
+    for (source, cause), state in groups.items():
+        names.setdefault((state, cause), []).append(source.name)
+    return [f"{len(n)} {state}: {cause} ({', '.join(n[:3])}{f', +{len(n) - 3} more' if len(n) > 3 else ''})"
+            for (state, cause), n in names.items()]
 
 
 def paths_from_mime(mime: QMimeData) -> list[Path]:
@@ -159,7 +202,7 @@ def _plural(count: int, word: str) -> str:
 
 
 def shortcut_tooltip(path: str, record: ShortcutRecord | None) -> str:
-    """Path, then ``Last verified <local date> — N to rename · M compliant`` once verified."""
+    """Path, then ``Last refreshed <local date> — N to rename · M compliant`` once refreshed."""
     if record is None:
         return path
     when = record.verified_at()
@@ -204,6 +247,13 @@ class MainWindow(QMainWindow):
         self._plan_stale = False  # the plan is being (re)checked in the background: Apply says Checking…
         self._count_cache: tuple | None = None
         self._accepted_cache: tuple | None = None
+        self._tooltip_cache: tuple | None = None  # (plan, count key, results) behind the Apply label and tooltip
+        self._notice_action = self._clear_filters  # what the button of the notice does
+        self._applied_search = ""  # search text the lists are filtered with (lags behind the field)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(150)
+        self._search_timer.timeout.connect(self._apply_search)
         self._dropped_cache: tuple[tuple[Path, ...], list[Path]] | None = None
         self._folders_dirty = False  # the folders list is out of date (rebuilt when it is shown)
         self._keep_selection: tuple[list[str], str | None] | None = None
@@ -317,6 +367,9 @@ class MainWindow(QMainWindow):
         self._start_worker()
         self._start_index_worker()
         self._start_volume_monitor()
+        # registered after PySide's own exit cleanup, so it runs first: a window never shut down (a script,
+        # a failed run_gui) must not reach Qt's destruction with live threads, which aborts the process
+        atexit.register(_shutdown_at_exit, weakref.ref(self))
         self._wire()
         self._restore_state()
         self._sync_view_widgets()
@@ -378,8 +431,8 @@ class MainWindow(QMainWindow):
 
     def _build_central(self) -> None:
         self.central = CentralArea(self)
-        self.empty_state = DropZone("Drop files or folders here", "Select a file or add a shortcut in the sidebar",
-                                 link="Select a file")
+        self.empty_state = DropZone("Drop files or folders here", "Choose files or folders, or add a shortcut in the sidebar",
+                                 link="Choose files or folders")
         self.empty_state.select_requested.connect(self.choose_paths_dialog)
         self.tree = ItemTreeView()
         self.tree.setModel(self.proxy)
@@ -411,7 +464,7 @@ class MainWindow(QMainWindow):
         self.central.addWidget(self.actions_view)
         self._pending_actions: list = []
 
-        self.shortcuts = ShortcutsPanel()
+        self.shortcuts = ShortcutsPanel([_VIEW_LABELS[v] for v in VIEWS])
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.addWidget(self.shortcuts)
         self.banner = StartupBanner()
@@ -420,11 +473,11 @@ class MainWindow(QMainWindow):
         self.banner.details_requested.connect(self.show_new_items_details)
         center = QWidget()
         style.ThemeHook(center, lambda t: style.apply_window_background(center, t))
-        center_box = QVBoxLayout(center)
+        center_box = self._column = QVBoxLayout(center)  # header on top, footer at the bottom (added later)
         center_box.setContentsMargins(0, 0, 0, 0)
         center_box.setSpacing(0)
         center_box.addWidget(self.banner)  # above the list/DropZone, which keeps all the room
-        self.change_banners = PendingActionsBanner()  # yellow: "N actions pending", under the blue one
+        self.change_banners = PendingActionsBanner()  # yellow: "N folder moves / merges to review", under the blue one
         self.change_banners.review_requested.connect(lambda: self.set_view(VIEW_ACTIONS))
         center_box.addWidget(self.change_banners)
         self._structural_key: tuple | None = None
@@ -459,9 +512,9 @@ class MainWindow(QMainWindow):
     def _build_actions(self) -> None:
         self.act_add_files = self._action("Add Files…", self.add_files_dialog, "Ctrl+O")
         self.act_add_folder = self._action("Add Folder…", self.add_folder_dialog, "Ctrl+Shift+O")
-        self.act_verify = self._action("Verify All Shortcuts", self.verify, "Ctrl+R")
+        self.act_verify = self._action("Refresh", self.verify, "Ctrl+R")
         self.act_apply = self._action("Apply", self.apply, ["Ctrl+Return", "Ctrl+Enter"])
-        self.act_reanalyze = self._action("Re-analyze", self.reanalyze)
+        self.act_reanalyze = self._action("Re-analyze Names", self.reanalyze)
         self.act_close = self._action("Close", self.close, "Ctrl+W")
         self.act_about = self._action("About CleanName", self._about, role=QAction.MenuRole.AboutRole)
         self.act_settings = self._action("Settings…", self.open_preferences, "Ctrl+,",
@@ -504,7 +557,7 @@ class MainWindow(QMainWindow):
         self.act_copy_source = self._action("Copy Source Path", lambda: self._copy(2), "Ctrl+Alt+C")
         self.act_copy_dest = self._action("Copy Destination Path", lambda: self._copy(3))
         self.act_reveal = self._action("Reveal in Finder", self.reveal_in_finder)
-        self.act_reanalyze_selected = self._action("Re-analyze Selected", self.reanalyze_selected)
+        self.act_reanalyze_selected = self._action("Reset Edits and Re-analyze Selected", self.reanalyze_selected)
         self.act_find = self._action("Find", lambda: (self.search.setFocus(), self.search.selectAll()),
                                      "Ctrl+F")
         self.act_shortcuts = self._action("Show Shortcuts", self.toggle_shortcuts, "Ctrl+Alt+S")
@@ -513,8 +566,8 @@ class MainWindow(QMainWindow):
         self.act_toggle_sidebar = self._action("Hide Shortcuts", self.toggle_shortcuts)
 
     def _build_header(self) -> None:
-        self.header = HeaderBar([_VIEW_LABELS[v] for v in VIEWS], TYPE_FILTERS, STATUS_FILTERS)
-        self.segmented = self.header.segmented
+        self.header = HeaderBar(TYPE_FILTERS, STATUS_FILTERS)
+        self.segmented = self.shortcuts.segmented
         for button, view in zip(self.segmented.buttons, VIEWS, strict=True):
             button.setToolTip(f"{_VIEW_LABELS[view]} ({self.view_actions[view].shortcut().toString()})")
         self.segmented.selected.connect(lambda i: self.view_actions[VIEWS[i]].trigger())
@@ -526,18 +579,11 @@ class MainWindow(QMainWindow):
         self.naming_button = self.header.naming_button
         self.naming_button.clicked.connect(self.act_naming.trigger)
         self.verify_button = self.header.verify_button
-        self.clear_button = self.header.clear_button
-        self.clear_button.clicked.connect(self.clear_drops)
         self.clean_button.clicked.connect(self.act_clean.trigger)
         self.verify_button.clicked.connect(self.act_verify.trigger)
         self.header.set_menu(self._build_header_menu())
-        body = QWidget()
-        box = QVBoxLayout(body)
-        box.setContentsMargins(0, 0, 0, 0)
-        box.setSpacing(0)
-        box.addWidget(self.header)
-        box.addWidget(self.splitter, 1)
-        self.setCentralWidget(body)
+        self._column.insertWidget(0, self.header)
+        self.setCentralWidget(self.splitter)  # the sidebar spans the full height
 
     def _header_menu_entries(self) -> list[QAction | None]:
         """Entries of the ☰ menu (None: separator). Add new ones here."""
@@ -561,6 +607,7 @@ class MainWindow(QMainWindow):
         app_menu = bar.addMenu("CleanName")
         app_menu.addAction(self.act_about)
         app_menu.addAction(self.act_settings)
+        app_menu.addAction(self.act_naming)
         app_menu.addAction(self.act_quit)
         file_menu = bar.addMenu("File")
         file_menu.addAction(self.act_add_files)
@@ -571,6 +618,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.act_apply)
         file_menu.addSeparator()
         file_menu.addAction(self.act_clean)
+        file_menu.addAction(self.act_empty_quarantine)
         file_menu.addSeparator()
         file_menu.addAction(self.act_close)
         edit_menu = bar.addMenu("Edit")
@@ -607,6 +655,9 @@ class MainWindow(QMainWindow):
         self._filter_menu = filter_menu
         self._add_filter_submenu(filter_menu, "Type", TYPE_FILTERS, self.type_combo)
         self._add_filter_submenu(filter_menu, "Status", STATUS_FILTERS, self.status_combo)
+        help_menu = bar.addMenu("Help")
+        help_menu.addAction(self.act_show_logs)
+        help_menu.addAction(self.act_open_error_log)
 
     def _edit_actions(self) -> list[QAction | None]:
         return [self.act_edit, self.act_reset, self.act_ignore, self.act_unignore, self.act_remove, None,
@@ -647,12 +698,21 @@ class MainWindow(QMainWindow):
         self.view_menu.insertAction(self.view_menu.actions()[-2], self.act_details)
 
     def _build_status_bar(self) -> None:
-        bar = FooterBar(self)
-        self.setStatusBar(bar)
+        bar = self.footer = FooterBar()  # bottom of the right column, not QMainWindow's status bar
+        self._column.addWidget(bar)
         bar.setSizeGripEnabled(False)
         bar.setContentsMargins(style.PAGE_MARGIN, 4, style.PAGE_MARGIN, 4)
-        self.counts_label = QLabel()
-        self.counts_label.setEnabled(False)
+        self.counts_label = QLabel()  # the status counters are links that set the Status filter
+        self.counts_label.setTextFormat(Qt.TextFormat.RichText)
+        self.counts_label.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse
+                                                  | Qt.TextInteractionFlag.LinksAccessibleByKeyboard)
+        self.counts_label.linkActivated.connect(self._filter_status)
+        def themed(t) -> None:  # the link colour is part of the text: render it again
+            self.counts_label.setStyleSheet(f"color: {style.css(t.dim)};")
+            if hasattr(self, "model"):
+                self._render_counts()
+
+        style.ThemeHook(self.counts_label, themed)
         self.progress_label = QLabel()
         self.progress_bar = QProgressBar()
         self.progress_bar.setMaximumWidth(180)
@@ -662,6 +722,20 @@ class MainWindow(QMainWindow):
             widget.setVisible(False)
             bar.addPermanentWidget(widget)
         bar.addPermanentWidget(self.counts_label)
+        self.undo_button = ControlButton("Undo")  # shown after a successful Apply
+        self.undo_button.setToolTip("Undo the last Apply (⌘Z)")
+        self.undo_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.undo_button.clicked.connect(self.act_undo.trigger)
+        self.undo_button.setVisible(False)
+        bar.addPermanentWidget(self.undo_button)
+        self.clear_button = ControlButton("Clear List")  # Drops only: empties the list
+        self.clear_button.setToolTip("Empty the Drops list — files on disk are not touched")
+        self.clear_button.clicked.connect(self.clear_drops)
+        bar.addPermanentWidget(self.clear_button)
+        self.clear_button.setVisible(False)
+
+    def statusBar(self) -> FooterBar:  # noqa: N802
+        return self.footer
 
     def _start_worker(self) -> None:
         self._thread = QThread(self)
@@ -889,12 +963,15 @@ class MainWindow(QMainWindow):
         self.reindex_finished.emit(results)
 
     def _wire(self) -> None:
-        self.search.textChanged.connect(self.proxy.set_text_filter)
-        self.search.textChanged.connect(self.folder_proxy.set_text_filter)
+        self.search.textChanged.connect(lambda _t: self._search_timer.start())
         self.type_combo.currentIndexChanged.connect(
             lambda _i: self.proxy.set_type_filter(self.type_combo.currentData()))
         self.status_combo.currentIndexChanged.connect(
             lambda _i: self.proxy.set_status_filter(self.status_combo.currentData()))
+        # after the proxies are filtered: the empty state and the hidden count of Apply read them
+        for combo in (self.type_combo, self.status_combo):
+            combo.currentIndexChanged.connect(lambda _i: self._on_filters_changed())
+        self.notice.button.clicked.connect(lambda: self._notice_action())
         self.cancel_button.clicked.connect(self.worker.cancel)
         self.apply_button.clicked.connect(self.apply)
         for view in (self.tree, self.folder_view):
@@ -1145,6 +1222,8 @@ class MainWindow(QMainWindow):
             widget.setVisible(busy)
         self.shortcuts.set_enabled_actions(not busy)
         self._update_actions()
+        if not busy and hasattr(self, "tree"):
+            self._schedule_header_sync()  # skipped while busy
 
     def _verify_running(self) -> bool:
         """A verification is running: a drop or Apply cancels it and it restarts afterwards."""
@@ -1159,8 +1238,9 @@ class MainWindow(QMainWindow):
         if pending == 0:  # nothing runs now, but operations wait: never say "Nothing to apply"
             held = ("Waiting for refresh" if self._stale_count()
                     else "Waiting for volume" if self._offline_count() else "")
-        self.header.set_pending(pending, held)
-        self.apply_button.setToolTip(self._apply_tooltip(pending))
+        hidden = self._hidden_count(pending)
+        self.header.set_pending(pending, held, hidden)
+        self.apply_button.setToolTip(self._apply_tooltip(pending, hidden))
         # while the plan is being checked the count is unknown (None) but Apply stays available
         can_apply = (not busy or self._verify_running()) and (
             pending > 0 if pending is not None
@@ -1273,16 +1353,35 @@ class MainWindow(QMainWindow):
 
     def _refresh_counts(self) -> None:
         """Title, counters, actions and details (no disk access: safe for a quick repaint of rows)."""
+        self._tooltip_cache = None  # the rows changed
         c = self.model.counts(self._source)
         self.setWindowTitle(f"CleanName — {_plural(c['total'], 'item')}")
-        text = (f"{c['total']} items · {c['ready']} ready · {c['review']} need review "
-                f"· {c['error']} errors · {c['unchanged']} unchanged · {c['excluded']} excluded")
-        kind, path = self._source
-        if kind == SOURCE_SHORTCUT and path:
-            text = f"Showing {Path(path).name or path} · {text}"
-        self.counts_label.setText(text)
+        self._render_counts(c)
         self._update_actions()
         self._refresh_details()
+
+    def _render_counts(self, c: dict[str, int] | None = None) -> None:
+        """Footer summary (also re-rendered on a theme change)."""
+        c = c or self.model.counts(self._source)
+        parts = [f"{c['total']} items"] if c["total"] else []
+        links = [f"{c[name]} {label}" if c[name] else "" for name, label, _key in _COUNTERS]
+        kind, path = self._source
+        if kind == SOURCE_SHORTCUT and path:
+            parts.insert(0, f"Showing {Path(path).name or path}")
+        color = style.current_theme().dim.name()
+        self.counts_label.setText(" · ".join(
+            [html.escape(p) for p in parts]
+            + [f'<a href="{key}" style="color: {color};">{text}</a>'
+               for text, (_name, _label, key) in zip(links, _COUNTERS, strict=True) if text]))
+        self.counts_label.setAccessibleName(" · ".join(parts + [t for t in links if t]))
+
+    def _filter_status(self, key: str) -> None:
+        """A footer counter was activated: show those rows (the Folders list ignores Status)."""
+        if not self.status_combo.isEnabled():
+            return
+        if self._view == VIEW_FOLDERS:
+            self.set_view(VIEW_FILES)
+        self.status_combo.setCurrentIndex(self.status_combo.findData(key))
 
     # -- source on screen --------------------------------------------------------------------
     def _item_filter(self):
@@ -1313,13 +1412,26 @@ class MainWindow(QMainWindow):
         kept = self.session.accepted_ids(self._filter_without(origins))
         return self.session.count_pending(everything - kept)
 
+    def _memo(self, name: object, compute):
+        """``compute()``, kept while the plan and :meth:`_count_key` are unchanged."""
+        if self._plan_stale:
+            return compute()
+        plan, key = self.session.plan, self._count_key()
+        cache = self._tooltip_cache
+        if cache is None or cache[0] is not plan or cache[1] != key:
+            cache = self._tooltip_cache = (plan, key, {})
+        if name not in cache[2]:
+            cache[2][name] = compute()
+        return cache[2][name]
+
     def _offline_count(self) -> int:
         """Operations of the checked items of the source on screen that sit on offline volumes."""
-        return self._held_back_count(self._offline_origins())
+        return self._memo("offline", lambda: self._held_back_count(self._offline_origins()))
 
     def _stale_count(self) -> int:
         """Operations held back because their shortcut still waits for its refresh (stale cache)."""
-        return self._held_back_count(self.session.stale_origins - self._offline_origins())
+        return self._memo("stale", lambda: self._held_back_count(
+            self.session.stale_origins - self._offline_origins()))
 
     def _count_key(self) -> tuple:
         """What the Apply count depends on besides the plan: edits, source, items, stale and offline origins."""
@@ -1352,7 +1464,45 @@ class MainWindow(QMainWindow):
         self._accepted_cache = (plan, key, accepted)
         return accepted
 
-    def _apply_tooltip(self, count: int | None) -> str:
+    def _filters_active(self) -> bool:
+        return bool(self._applied_search.strip()) or "all" != self.type_combo.currentData() \
+            or "all" != self.status_combo.currentData()
+
+    def _hidden_count(self, count: int | None) -> int:
+        """Operations Apply would run whose row the search / Type / Status filters hide (no disk access)."""
+        if not count or not self._filters_active():
+            return 0
+        filters = (self._applied_search, self.type_combo.currentData(), self.status_combo.currentData())
+        return self._memo(("hidden", filters), self._count_hidden)
+
+    def _count_hidden(self) -> int:
+        self._apply_source_filters(("files",))  # the files proxy lags behind while Folders is shown
+        hidden = set()
+        for item_id in self._accepted_ids(self.session.plan, self._count_key()):
+            index = self.model.index_of_id(item_id)
+            if index.isValid() and not self.proxy.mapFromSource(index).isValid():
+                hidden.add(item_id)
+        return self.session.count_pending(hidden)
+
+    def _apply_search(self) -> None:
+        """Filter the lists with the search text now (end of the debounce, or a programmatic clear)."""
+        self._search_timer.stop()
+        self._applied_search = self.search.text()
+        self.proxy.set_text_filter(self._applied_search)
+        self.folder_proxy.set_text_filter(self._applied_search)
+        self._on_filters_changed()
+
+    def _on_filters_changed(self) -> None:
+        self._sync_central()
+        self._update_actions()
+
+    def _clear_filters(self) -> None:
+        self.search.clear()
+        self._apply_search()
+        self.type_combo.setCurrentIndex(0)
+        self.status_combo.setCurrentIndex(0)
+
+    def _apply_tooltip(self, count: int | None, hidden: int = 0) -> str:
         """Tooltip of Apply: what the N operations are, e.g. « 2 files · 1 folder »."""
         if self._streaming:
             return "Analysis in progress"
@@ -1367,8 +1517,10 @@ class MainWindow(QMainWindow):
             return base + "\nChanges are being checked: the count is not known yet"
         if not count:
             return base
-        key = self._count_key()
-        files, folders = self.session.count_breakdown(self._accepted_ids(self.session.plan, key))
+        if hidden:
+            base += f"\n{hidden} of them {'is' if hidden == 1 else 'are'} hidden by the current filters"
+        files, folders = self._memo("breakdown", lambda: self.session.count_breakdown(
+            self._accepted_ids(self.session.plan, self._count_key())))
         parts = [f"{files} file{'s' if files != 1 else ''}"] if files else []
         if folders:
             parts.append(f"{folders} folder{'s' if folders != 1 else ''}")
@@ -1432,24 +1584,43 @@ class MainWindow(QMainWindow):
         if kind == SOURCE_DROPS:
             ids = {i.id for i in self.session.items}
             pinned = any(p in ids for p in self.session.drop_pins)  # a re-listed shortcut item shows here too
-            self.central.setCurrentWidget(self.views if counts.get(None) or pinned else self.empty_state)
+            if counts.get(None) or pinned:
+                self._show_list()
+            else:
+                self.central.setCurrentWidget(self.empty_state)
             if self._focus_list_pending and self.central.currentWidget() is self.views:
                 self._focus_list_pending = False
                 self._focus_active_view()
         elif kind == SOURCE_ALL:
             if any(origin is not None for origin in counts):
-                self.central.setCurrentWidget(self.views)
+                self._show_list()
             elif not self.session.bookmarks:
-                self._show_notice("No shortcuts yet", "Add a folder with + in the sidebar.")
+                self._show_notice("No shortcuts yet", "Add a folder with + in the sidebar.",
+                                  "Add Folder…", self.add_shortcut_dialog)
             else:
                 self._show_notice("No shortcut loaded yet", "Select a shortcut, or load them all.")
         elif counts.get(path):
-            self.central.setCurrentWidget(self.views)
+            self._show_list()
         else:
-            self._show_notice(*self._empty_shortcut_text(path or ""))
+            title, subtitle = self._empty_shortcut_text(path or "")
+            if title == "Not loaded yet":
+                self._show_notice(title, subtitle, "Refresh", lambda: self.verify([path]))
+            else:
+                self._show_notice(title, subtitle)
 
-    def _show_notice(self, title: str, subtitle: str = "") -> None:
-        self.notice.set_text(title, subtitle)
+    def _show_list(self) -> None:
+        """The lists, or « No match » when the search / filters leave the one on screen empty."""
+        folders = self._view == VIEW_FOLDERS
+        # the folders list ignores Type and Status: only the search can empty it
+        filtered = bool(self._applied_search.strip()) if folders else self._filters_active()
+        if filtered and not (self.folder_proxy if folders else self.proxy).rowCount():
+            self._show_notice("No match", button="Clear filters", action=self._clear_filters)
+        else:
+            self.central.setCurrentWidget(self.views)
+
+    def _show_notice(self, title: str, subtitle: str = "", button: str = "", action=None) -> None:
+        self._notice_action = action or self._clear_filters
+        self.notice.set_text(title, subtitle, button)
         self.central.setCurrentWidget(self.notice)
 
     def _empty_shortcut_text(self, path: str) -> tuple[str, str]:
@@ -1460,7 +1631,7 @@ class MainWindow(QMainWindow):
             return "This folder has no media", path
         if path in self._loading or path in self._queued_verify:
             return "Loading…", path
-        return "Not loaded yet", "Verify it with ⌘R or the context menu."
+        return "Not loaded yet", "Refresh it with ⌘R or the context menu."
 
     def _on_files_edited(self) -> None:
         self._reset_folders(coalesce=True)
@@ -1653,6 +1824,8 @@ class MainWindow(QMainWindow):
         self._update_actions()
 
     def _schedule_header_sync(self) -> None:
+        if self._busy:  # walking the proxy while a worker holds the GIL freezes the UI; redone at task end
+            return
         self._coalescer.request(self.tree.check_header, self._sync_header_checks)
 
     def _visible_items(self) -> list[MediaItem]:
@@ -2089,7 +2262,7 @@ class MainWindow(QMainWindow):
         self._goto_all_after_verify = not (auto or background) and self._source[0] == SOURCE_DROPS
         self._pending_message = ""
         self._verify_result = None
-        self._begin_task("Verifying")
+        self._begin_task("Refreshing")
         self._preemptible = ("uverify", (None if bookmarks is None else list(bookmarks), background, auto))
         self._update_actions()  # Apply stays available while it runs
         self.worker.verify(bookmarks)
@@ -2187,7 +2360,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _verify_summary(result: VerifyResult) -> str:
-        text = (f"Verified {_plural(result.folders, 'shortcut')} · "
+        text = (f"Refreshed {_plural(result.folders, 'shortcut')} · "
                 f"{_plural(result.files_scanned, 'file')} scanned · "
                 f"{sum(result.to_rename.values())} to rename · {result.compliant} already compliant")
         skipped = len(result.skipped) + len(result.missing)
@@ -2361,6 +2534,7 @@ class MainWindow(QMainWindow):
         self._drop_task = False
         self._task_phase = phase
         self._set_busy(True)
+        self.undo_button.hide()
         self.progress_bar.setRange(0, 0)
         self.progress_label.setText(f"{phase}…")
         self.statusBar().clearMessage()
@@ -2401,7 +2575,10 @@ class MainWindow(QMainWindow):
         if groups:  # new folder rows open like after a reset
             self._restoring = True
             try:
-                self._expand_groups(QModelIndex())
+                for group in self.model.new_group_ids:  # only the new ones: no walk of the whole proxy
+                    index = self.proxy.mapFromSource(self.model.index_of_id(group))
+                    if index.isValid() and group not in self._collapsed_groups:
+                        self.tree.expand(index)
             finally:
                 self._restoring = False
         self._sync_central()
@@ -2474,10 +2651,13 @@ class MainWindow(QMainWindow):
     def _show_error(self, text: str) -> None:
         QMessageBox.critical(self, "CleanName", text)
 
-    def _show_problems(self, title: str, text: str, details: str) -> None:
+    def _show_problems(self, title: str, text: str, details: str, ids: list[str] | None = None) -> None:
         box = QMessageBox(QMessageBox.Icon.Warning, title, text, QMessageBox.StandardButton.Ok, self)
         box.setDetailedText(details)
+        select = box.addButton("Select", QMessageBox.ButtonRole.ActionRole) if ids else None
         box.exec()
+        if select is not None and box.clickedButton() is select:
+            self._select_items(ids)
 
     @Slot(object)
     def _on_scan_finished(self, result: ScanResult) -> None:
@@ -2509,7 +2689,7 @@ class MainWindow(QMainWindow):
                 if not self._preempted:
                     self._preempted = True
                     self.worker.cancel()
-                    self.statusBar().showMessage("Pausing the verification to rename…", 6000)
+                    self.statusBar().showMessage("Pausing the refresh to rename…", 6000)
             return
         # a pending / running plan check never blocks Apply: _begin_task abandons it and the worker
         # builds the plan of the items to rename itself
@@ -2600,14 +2780,15 @@ class MainWindow(QMainWindow):
         auto, self._auto_cleanup = self._auto_cleanup, None
         if kind == "apply":
             skipped = len(report.preflight_skipped)
-            text = (f"{done} applied, {skipped} skipped (changed on disk / offline) · Undo ⌘Z" if skipped
-                    else f"Renamed {_plural(done, 'item')} · Undo ⌘Z")
+            text = (f"{done} applied, {skipped} skipped (changed on disk / offline)" if skipped
+                    else f"Renamed {_plural(done, 'item')}")
+            self.undo_button.setVisible(done > 0)
             if auto is not None:
                 text = f"{self._auto_cleanup_text(auto[0], self.settings.cleanup.action)} · {text}"
-            if report.cancelled:
-                text = "Cancelled · " + text
         else:
             text = f"Undid {_plural(done, 'operation')}"
+        if report.cancelled:
+            text = "Cancelled · " + text
         self.statusBar().showMessage(text)
         problems = [f"SKIPPED: {src}\n    {msg}" for src, msg in report.preflight_skipped.items()]
         problems += self._problem_lines(report)
@@ -2621,7 +2802,12 @@ class MainWindow(QMainWindow):
                     + (" (changed on disk / offline)." if report.preflight_skipped else "."))
             if auto is not None:
                 head += f" ({self._auto_cleanup_text(auto[0], self.settings.cleanup.action)}.)"
-            self._show_problems(title, head, "\n\n".join(problems))
+            groups = _problem_groups(report)
+            moves = [(r.source, r.target) for r in report.results if r.state is OpState.DONE]
+            sources = current_paths((src for src, _cause in groups), moves)
+            ids = [i.id for i in self.session.items if i.source in sources]
+            summary_lines = _problem_summary(groups)
+            self._show_problems(title, "\n".join([head, "", *summary_lines]), "\n\n".join(problems), ids)
 
     @Slot(bool)
     def _on_finished(self, cancelled: bool) -> None:
@@ -2869,15 +3055,20 @@ class MainWindow(QMainWindow):
         return None
 
     def apply_preferences(self, new: Settings) -> None:
-        """Adopt ``new`` in place (the session shares the object), persist it, re-analyse."""
+        """Adopt ``new`` in place (the session shares the object), persist it, re-analyse if needed."""
         if new == self.settings:
             return
+        reanalysis = _analysis_view(new) != _analysis_view(self.settings)
         for field in dataclasses.fields(Settings):
             setattr(self.settings, field.name, getattr(new, field.name))
         try:
             save_settings(self.settings, self.session.settings_file)
         except OSError as exc:
             self._show_error(f"Could not save the settings: {exc}")
+        if not reanalysis:
+            self.worker.save_cache_later()  # the scan limits are part of the cache fingerprint
+            self._update_actions()
+            return
         self.session.set_mode(self.session.mode)  # drop the cached analysis context
         self.reanalyze()
 
@@ -3049,6 +3240,14 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
+def _shutdown_at_exit(ref: weakref.ref) -> None:
+    """Interpreter exit: stop the threads of a window that is still alive (``shutdown`` is idempotent)."""
+    window = ref()
+    if window is not None:
+        with contextlib.suppress(RuntimeError):  # C++ side already deleted: its threads went with it
+            window.shutdown()
+
+
 def _hard_exit(code: int) -> None:
     """Leave the process now (state is already saved): a blocked NAS call cannot be interrupted, and
     destroying its thread would abort the process. Tests replace this function."""
@@ -3083,6 +3282,7 @@ def run_gui(argv: list[str], *, diagnostics: bool | None = None) -> int:
     log_session_start(__version__, qVersion())
     if diagnostics is None:
         diagnostics = "PYTEST_CURRENT_TEST" not in os.environ
+    sys.setswitchinterval(0.0005)  # worker threads hold the GIL: Qt->Python callbacks must not wait 5 ms each
     app = QApplication.instance() or QApplication(["cleanname", *argv])
     app.setApplicationName("CleanName")
     app.setApplicationDisplayName("CleanName")

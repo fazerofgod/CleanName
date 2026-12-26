@@ -53,21 +53,33 @@ def test_header_is_one_aligned_row(window: MainWindow) -> None:
     window.resize(1180, 720)
     window.show()
     h = window.header
-    row = [h.segmented, h.type_combo, h.status_combo, h.search, h.apply_button, h.clean_button,
-           h.verify_button, h.menu_button]
+    row = [h.menu_button, h.search, h.type_combo, h.status_combo, h.naming_button, h.clean_button,
+           h.verify_button, h.apply_button]
     xs = [w.mapTo(h, w.rect().topLeft()).x() for w in row]
     assert xs == sorted(xs) and len(set(xs)) == len(xs)
     assert len({w.height() for w in row}) == 1 and row[0].height() == 32
     axis = h.apply_button.geometry().center().y()
     assert all(abs(w.geometry().center().y() - axis) <= 1 for w in row)
     assert not hasattr(h, "apply_caption")
-    assert all(b.width() == b.height() == 32 for b in (h.clean_button, h.verify_button, h.menu_button))
-    assert h.clean_button.toolTip().startswith("Clean Directory") and "Verify" in h.verify_button.toolTip()
+    assert all(b.width() == b.height() == 32 for b in (h.naming_button, h.clean_button, h.menu_button))
+    assert h.clean_button.toolTip().startswith("Clean Directory") and h.verify_button.text() == "Refresh" and h.verify_button.toolTip() == "Refresh (⌘R)"
     texts = {b.text() for b in h.findChildren(QPushButton)}
     assert not texts & {"Add Files…", "Add Folder…"}
     assert not hasattr(window, "filter_bar") and not hasattr(h, "add_files_button")
     assert window.act_add_files.shortcut().toString() == "Ctrl+O"
     assert window.act_add_folder.shortcut().toString() == "Ctrl+Shift+O"
+
+
+def test_sidebar_is_full_height_and_clear_lives_in_footer(window: MainWindow) -> None:
+    window.show()
+    assert window.centralWidget() is window.splitter and window.splitter.widget(0) is window.shortcuts
+    column = window.splitter.widget(1)
+    assert window.header.parent() is column and window.footer.parent() is column
+    assert window.statusBar() is window.footer and window.clear_button.parent() is window.footer
+    assert window.shortcuts.segmented is window.segmented and window.segmented.parent() is window.shortcuts
+    assert window.header.y() == 0 and window.shortcuts.y() == 0
+    assert window.shortcuts.mapTo(window, window.shortcuts.rect().bottomLeft()).y() \
+        == window.footer.mapTo(window, window.footer.rect().bottomLeft()).y()
 
 
 def test_hamburger_menu_entries(window: MainWindow) -> None:
@@ -173,7 +185,7 @@ def test_verify_all_gives_each_shortcut_its_badge(window: MainWindow, qtbot, dl:
     assert window.shortcut_state.get(str(lib)).compliant == 1
     assert window.shortcut_state.get(str(gone)).missing
     tip = panel.list.item(1).toolTip()
-    assert "Last verified" in tip and f"{rec.to_rename} to rename · {rec.compliant} compliant" in tip
+    assert "Last refreshed" in tip and f"{rec.to_rename} to rename · {rec.compliant} compliant" in tip
     # a second Verify All still counts the items that are already listed
     _verify(window, qtbot)
     assert panel.badge_of(str(dl)) == rec.to_rename
@@ -182,7 +194,7 @@ def test_verify_all_gives_each_shortcut_its_badge(window: MainWindow, qtbot, dl:
                        state_path=tmp_path / "ui2.json")
     qtbot.addWidget(again)
     assert again.shortcuts.badge_of(str(dl)) == rec.to_rename and again.shortcuts.badge_of(str(lib)) == 0
-    assert "Last verified" in again.shortcuts.list.item(1).toolTip()
+    assert "Last refreshed" in again.shortcuts.list.item(1).toolTip()
 
 
 # -- verification at startup ---------------------------------------------------------------------
@@ -192,7 +204,7 @@ def test_startup_setting_is_persisted_and_edited_in_general_tab(tmp_path: Path) 
     assert settings.verify_shortcuts_on_startup is True
     dialog = PreferencesDialog(settings, neurelease_available=False)
     assert dialog.tabs.tabText(0) == "General"
-    assert dialog.startup_verify_check.text() == "Verify shortcuts contents on startup"
+    assert dialog.startup_verify_check.text() == "Refresh shortcuts contents on startup"
     assert dialog.startup_verify_check.isChecked()
     dialog.startup_verify_check.setChecked(False)
     new = dialog.result_settings()
@@ -248,7 +260,7 @@ def test_verify_with_und_subtitle_ends_with_full_summary_and_no_error(
     _idle(window, qtbot)
     assert not errors
     text = window.statusBar().currentMessage()
-    assert text.startswith("Verified 1 shortcut · ") and "files scanned" in text
+    assert text.startswith("Refreshed 1 shortcut · ") and "files scanned" in text
     assert "to rename" in text and "already compliant" in text and text.rstrip().endswith("skipped")
 
 
@@ -264,4 +276,4 @@ def test_worker_failure_message_is_complete(window: MainWindow, qtbot, dl: Path,
     with wait_worker(qtbot, window.worker.finished):
         window.verify()
     _idle(window, qtbot)
-    assert errors == ["The verification failed (KeyError): 'und'"]
+    assert errors == ["The refresh failed (KeyError): 'und'"]

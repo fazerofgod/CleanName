@@ -37,7 +37,7 @@ def _expected(path: str) -> Entry:
     st = os.lstat(path)
     link, folder = stat.S_ISLNK(st.st_mode), stat.S_ISDIR(st.st_mode)
     return Entry(os.path.basename(path), path, folder, link, None if folder else st.st_size, st.st_mtime_ns,
-                 fastwalk._birthtime_ns(st), st.st_dev, st.st_ino)
+                 fastwalk.added_ns(path) or fastwalk._birthtime_ns(st), st.st_dev, st.st_ino)
 
 
 def _same(got: Entry, want: Entry) -> None:
@@ -227,3 +227,23 @@ def test_walk_workers_are_daemons_and_leave_after_close() -> None:
     while time.monotonic() < deadline and any(t.is_alive() for t in workers):
         time.sleep(0.05)
     assert not any(t.is_alive() for t in workers)
+
+
+@pytest.mark.skipif(not fastwalk.bulk_available(), reason="macOS only")
+def test_added_time_follows_a_move(tmp_path: Path) -> None:
+    """Finder's "Date Added" changes when a file is moved to another folder; the bulk listing agrees."""
+    import time
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    src = tmp_path / "a" / "f.bin"
+    src.write_bytes(b"x")
+    before = fastwalk.added_ns(str(src))
+    assert before is not None
+    time.sleep(0.05)
+    dst = tmp_path / "b" / "f.bin"
+    os.rename(src, dst)
+    after = fastwalk.added_ns(str(dst))
+    assert after is not None and after > before
+    assert after >= fastwalk._birthtime_ns(os.lstat(dst))
+    (entry,) = list_dir(tmp_path / "b", bulk=True)
+    assert entry.birthtime_ns == after

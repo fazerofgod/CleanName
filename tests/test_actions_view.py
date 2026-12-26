@@ -16,6 +16,7 @@ from cleanname.core.structural import (
 )
 from cleanname.ui.actions_view import ActionsView
 from cleanname.ui.main_window import VIEW_ACTIONS, VIEW_FILES, VIEW_SIZES, VIEWS, MainWindow
+from cleanname.ui.structural_banner import pending_text
 from helpers import wait_worker
 from test_source_navigation import HEAT, _select, _window, lib  # noqa: F401
 from test_structural import R, op
@@ -128,7 +129,7 @@ def test_banner_counts_and_hides_on_pages(qtbot, tmp_path: Path, loose: Path) ->
     win.show()
     n = len(win.session.actions_by_origin[str(lib)])
     assert n > 0 and win.change_banners.count == n and win.change_banners.isVisibleTo(win)
-    assert win.change_banners.label.text() == f"You have {n} action{'s' if n != 1 else ''} pending"
+    assert win.change_banners.label.text() == pending_text(n)
     win.set_view(VIEW_SIZES)
     assert not win.change_banners.isVisibleTo(win)
     win.set_view(VIEW_FILES)

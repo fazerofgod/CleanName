@@ -149,3 +149,15 @@ def test_truncated_journal_is_still_loaded_and_undoable(tmp_path: Path) -> None:
     # also tolerate a cut inside the last operation line: that operation is simply unknown
     path.write_text("\n".join(lines[:-2]) + "\n" + lines[-2][:40], encoding="utf-8")
     assert len(store.load_batch(report.batch_id).ops) == len(plan.operations) - 1
+
+
+def test_unchanged_journals_are_not_parsed_again(tmp_path: Path, monkeypatch) -> None:
+    *_, store, report, _ = _applied(tmp_path, Mode.ORGANIZE)
+    first = store.load_batch(report.batch_id)
+    parsed: list[Path] = []
+    read = store._read
+    monkeypatch.setattr(store, "_read", lambda p: parsed.append(p) or read(p))
+    assert store.load_batch(report.batch_id) == first and not parsed
+    with first.summary.path.open("a", encoding="utf-8") as fh:
+        fh.write('{"type": "dirs_removed", "dirs": ["/gone"]}\n')
+    assert store.load_batch(report.batch_id).dirs_removed[-1] == Path("/gone") and len(parsed) == 1

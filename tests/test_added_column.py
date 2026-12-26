@@ -15,7 +15,7 @@ from cleanname.core.analysis_cache import (
     AnalysisCache, CacheRow, _layout, config_fingerprint, item_from_data, item_to_data)
 from cleanname.core.config import Settings, app_support_dir
 from cleanname.core.models import NO_DATE, MediaItem, Mode, valid_added
-from cleanname.core.scanner import birthtime_ns, scan
+from cleanname.core.scanner import added_time_ns, birthtime_ns, scan
 from cleanname.core.session import Session
 from cleanname.ui.main_window import MainWindow
 from cleanname.ui.table_model import (
@@ -73,7 +73,7 @@ def test_backfill_reads_missing_dates_and_resaves_the_cache(tmp_path: Path) -> N
     assert all(i.added is None for i in session.items)
     assert session.backfill_added([origin]) == [origin]
     files = [i for i in session.items if not i.is_dir]
-    assert files and all(i.added == birthtime_ns(os.lstat(i.source)) for i in files)
+    assert files and all(i.added == added_time_ns(i.source, os.lstat(i.source)) for i in files)
     assert origin not in session.added_missing
     again = Session(Settings(bookmarks=[origin]))
     again.load_cached([origin])
@@ -136,7 +136,7 @@ def test_column_is_last_with_header_tooltip_and_sort_value(window: MainWindow) -
     item = model.node_item(files[0])
     assert idx.data(SortRole) == item.added > 0
     assert idx.data(Qt.ItemDataRole.DisplayRole)
-    assert "Creation date on the volume" in idx.data(Qt.ItemDataRole.ToolTipRole)
+    assert "Date added to this folder" in idx.data(Qt.ItemDataRole.ToolTipRole)
     assert not idx.data(Qt.ItemDataRole.CheckStateRole)  # no check box
     item.added = None
     assert idx.data(SortRole) == -1 and idx.data(Qt.ItemDataRole.DisplayRole) is None

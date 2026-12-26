@@ -190,7 +190,7 @@ def test_clear_empties_drops_and_unpins_shortcut_items(qtbot, tmp_path: Path) ->
     win.shortcuts.select_path(str(lib))
     qtbot.waitUntil(lambda: str(lib) in win.session.loaded_origins and not win.is_busy, timeout=30000)
     _idle(win, qtbot)
-    assert not win.header.clear_button.isVisibleTo(win.header)  # a shortcut is on screen
+    assert not win.clear_button.isVisibleTo(win.footer)  # a shortcut is on screen
     pinned_file = next(i.source for i in win.session.items if i.origin == str(lib) and not i.is_dir)
     dropped = _drop_file(tmp_path)
     win.add_paths([dropped, pinned_file])  # a shortcut item dropped again: pinned
@@ -242,7 +242,7 @@ def test_link_subtitle_signal_and_pending_text(qtbot, tmp_path: Path, monkeypatc
     zone = win.empty_state
     assert zone.title_label.text() == "Drop files or folders here"
     text = zone.subtitle_label.text()
-    assert "Select a file" in text and "href" in text and "add a shortcut in the sidebar" in text
+    assert "Choose files or folders" in text and "href" in text and "add a shortcut in the sidebar" in text
     from cleanname.ui import style
     assert style.current_theme().accent.name() in text
     calls: list[Path] = []

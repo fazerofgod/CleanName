@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 
 import pytest
@@ -151,6 +152,11 @@ def test_preferences_unchanged_does_not_reanalyze(window: MainWindow, qtbot, dl:
     assert not calls
     changed = Settings()
     changed.scan.max_depth = 7
+    changed.execution.verify = "size"
+    window.apply_preferences(changed)
+    assert not calls and window.settings.scan.max_depth == 7  # saved, nothing to analyse again
+    changed = copy.deepcopy(changed)
+    changed.clean.title_case = "preserve"
     window.apply_preferences(changed)
     assert calls == [1]
 
@@ -223,10 +229,23 @@ def test_undo_selected_batch_declined_and_conflicts_announced(window: MainWindow
     dialog.undo_requested.connect(emitted.append)
     dialog.batch_table.selectRow(0)
     dialog.undo_button.click()
-    assert asked and "cannot be undone" in asked[0] and victim.name in asked[0]
+    assert asked and "skipped and reported" in asked[0]
     assert not emitted
     assert {k: v for k, v in file_contents(dl).items() if k != str(victim.relative_to(dl))} == {
         k: v for k, v in after.items() if k != str(victim.relative_to(dl))}
+
+
+def test_undo_selected_batch_builds_no_plan_on_the_ui_thread(window: MainWindow, qtbot, dl: Path,
+                                                             monkeypatch) -> None:
+    _apply(window, qtbot, dl)
+    monkeypatch.setattr(window.history, "build_undo_plan", lambda *a: pytest.fail("built by the dialog"))
+    dialog = HistoryDialog(window.history, window.settings, window, confirm=lambda title, text: True)
+    qtbot.addWidget(dialog)
+    emitted: list[str] = []
+    dialog.undo_requested.connect(emitted.append)
+    dialog.batch_table.selectRow(0)
+    dialog.undo_button.click()
+    assert len(emitted) == 1
 
 
 def test_history_reveal_folder_and_status(window: MainWindow, qtbot, dl: Path, monkeypatch) -> None:

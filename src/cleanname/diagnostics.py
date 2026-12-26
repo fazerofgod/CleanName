@@ -46,12 +46,15 @@ class UiWatchdog:
         self._beat = time.monotonic()
         self._timer.start()
         self._thread.start()
+        log.info("ui-watchdog started (from thread %s)", threading.current_thread().name)
 
     def stop(self) -> None:
         self._stop.set()
         self._timer.stop()
         if self._thread.is_alive():
             self._thread.join(timeout=2)
+        log.info("ui-watchdog stopped (from thread %s, alive=%s)", threading.current_thread().name,
+                 self._thread.is_alive())
 
     def _tick(self) -> None:
         self._beat = time.monotonic()

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import time
+from functools import lru_cache
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 
@@ -326,13 +327,14 @@ def relative_label(path: Path, base: Path) -> str:
         return path.as_posix()
 
 
-ADDED_TOOLTIP = "Creation date on the volume (when the file arrived in this folder)"
+ADDED_TOOLTIP = "Date added to this folder, as in the Finder (creation date when the volume does not record it)"
 
 
 def _added_datetime(ns: int) -> QDateTime:
     return QDateTime.fromMSecsSinceEpoch(ns // 1_000_000)
 
 
+@lru_cache(maxsize=4096)  # painting asks for the same few dates again and again (QLocale is slow)
 def added_text(ns: int | None, *, long: bool = False) -> str | None:
     """A creation date (ns) in the system locale's short (or long) format; None when unknown or not a
     real date (an out-of-range value would overflow ``QDateTime``)."""
@@ -435,6 +437,7 @@ class FileTreeModel(QAbstractItemModel):
         self._coalescer = ResetCoalescer(self)
         self._pending_rows: list[RowNode] | None = None
         self._moves: dict[Path, Path] | None = None  # renamed folders (cache, cleared on refresh)
+        self.new_group_ids: list[str] = []
         self._items = _NodeItems(lambda: self._by_id)
         self.reset()
 
@@ -499,6 +502,12 @@ class FileTreeModel(QAbstractItemModel):
         node.children = [self._build(c, node, r) for r, c in enumerate(row_node.children)]
         return node
 
+    def _collect_groups(self, node: _Node) -> None:
+        if node.group is not None:
+            self.new_group_ids.append(node.item.id)
+        for child in node.children:
+            self._collect_groups(child)
+
     @staticmethod
     def _compute_signature(rows: list[RowNode]) -> tuple:
         def sig(n: RowNode) -> tuple:
@@ -557,6 +566,7 @@ class FileTreeModel(QAbstractItemModel):
         """
         touched: list[_Node] = []
         self._moves = None
+        self.new_group_ids = []  # folder rows inserted by this call, parents first (the view opens them)
         added = self._merge_level(None, self._coalesce(rows), touched)
         for node in {id(n): n for n in touched if n.group is not None}.values():  # file counts
             node.group.files, node.group.added = self._aggregate(node)  # type: ignore[union-attr]
@@ -667,6 +677,7 @@ class FileTreeModel(QAbstractItemModel):
             self.beginInsertRows(where, first, first + len(fresh) - 1)
             for offset, row in enumerate(fresh):
                 siblings.append(self._build(row, parent, first + offset))
+                self._collect_groups(siblings[-1])
             self.endInsertRows()
             if parent is not None:
                 touched.append(parent)

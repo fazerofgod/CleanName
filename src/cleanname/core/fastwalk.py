@@ -56,12 +56,12 @@ class Entry:
 _ATTR_BIT_MAP_COUNT = 5
 _CMN_NAME, _CMN_DEVID, _CMN_OBJTYPE = 0x00000001, 0x00000002, 0x00000008
 _CMN_CRTIME, _CMN_MODTIME, _CMN_FILEID = 0x00000200, 0x00000400, 0x02000000
-_CMN_ERROR, _CMN_RETURNED_ATTRS = 0x20000000, 0x80000000
+_CMN_ADDEDTIME, _CMN_ERROR, _CMN_RETURNED_ATTRS = 0x10000000, 0x20000000, 0x80000000  # Finder's "Date Added"
 _FILE_DATALENGTH = 0x00000200
 _VDIR, _VLNK = 2, 5
 _BUFFER_SIZE = 256 * 1024
 _REQUEST = (_CMN_RETURNED_ATTRS | _CMN_NAME | _CMN_DEVID | _CMN_OBJTYPE | _CMN_CRTIME | _CMN_MODTIME
-            | _CMN_FILEID | _CMN_ERROR)
+            | _CMN_FILEID | _CMN_ADDEDTIME | _CMN_ERROR)
 
 _U32, _I32, _U64, _I64 = struct.Struct("<I"), struct.Struct("<i"), struct.Struct("<Q"), struct.Struct("<q")
 _SET, _REF, _TS = struct.Struct("<5I"), struct.Struct("<iI"), struct.Struct("<qq")
@@ -93,6 +93,37 @@ def _load() -> Callable[..., int] | None:
 _getattrlistbulk = _load()
 
 
+def _load_single() -> Callable[..., int] | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        fn = ctypes.CDLL(ctypes.util.find_library("c") or "libc.dylib", use_errno=True).getattrlist
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = [ctypes.c_char_p, ctypes.POINTER(_Attrlist), ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+    fn.restype = ctypes.c_int
+    return fn  # type: ignore[no-any-return]
+
+
+_getattrlist = _load_single()
+
+
+def added_ns(path: str) -> int | None:
+    """Finder's "Date Added" of ``path`` (ATTR_CMN_ADDEDTIME, ns; a link is not followed): None when the
+    platform or the volume does not give it."""
+    if _getattrlist is None:
+        return None
+    alist = _Attrlist(_ATTR_BIT_MAP_COUNT, 0, _CMN_RETURNED_ATTRS | _CMN_ADDEDTIME, 0, 0, 0, 0)
+    buf = ctypes.create_string_buffer(64)
+    if _getattrlist(os.fsencode(path), ctypes.byref(alist), buf, 64, 1) != 0:  # 1 = FSOPT_NOFOLLOW
+        return None
+    common = _SET.unpack_from(buf, 4)[0]
+    if not common & _CMN_ADDEDTIME:
+        return None
+    sec, nsec = _TS.unpack_from(buf, 24)
+    return sec * 1_000_000_000 + nsec
+
+
 def bulk_available() -> bool:
     """Can this platform list a directory with its attributes in one call?"""
     return _getattrlistbulk is not None
@@ -117,8 +148,8 @@ def _entry_from_lstat(name: str, path: str) -> Entry:
     import stat as _stat
 
     link, folder = _stat.S_ISLNK(st.st_mode), _stat.S_ISDIR(st.st_mode)
-    return Entry(name, path, folder, link, None if folder else st.st_size, st.st_mtime_ns, _birthtime_ns(st),
-                 st.st_dev, st.st_ino)
+    return Entry(name, path, folder, link, None if folder else st.st_size, st.st_mtime_ns,
+                 added_ns(path) or _birthtime_ns(st), st.st_dev, st.st_ino)
 
 
 def _parse(buf: Any, count: int, directory: str, out: list[Entry]) -> None:
@@ -156,6 +187,10 @@ def _parse(buf: Any, count: int, directory: str, out: list[Entry]) -> None:
         if common & _CMN_FILEID:
             (ino,) = _U64.unpack_from(buf, pos)
             pos += 8
+        if common & _CMN_ADDEDTIME:  # the volume may not supply it (SMB...): the creation date stays
+            sec, nsec = _TS.unpack_from(buf, pos)
+            birth = sec * 1_000_000_000 + nsec
+            pos += 16
         if fileattr & _FILE_DATALENGTH:
             (size,) = _I64.unpack_from(buf, pos)
             pos += 8
@@ -206,7 +241,7 @@ def _list_scandir(path: str, stat_dirs: bool) -> list[Entry]:
                 try:
                     st = e.stat(follow_symlinks=False)
                     size, mtime, birth, dev, ino = (None if folder else st.st_size, st.st_mtime_ns,
-                                                    _birthtime_ns(st), st.st_dev, st.st_ino)
+                                                    added_ns(e.path) or _birthtime_ns(st), st.st_dev, st.st_ino)
                 except OSError:
                     pass
             out.append(Entry(e.name, e.path, folder, link, size, mtime, birth, dev, ino))

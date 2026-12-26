@@ -71,6 +71,12 @@ def birthtime_ns(st: os.stat_result) -> int | None:
     return valid_added(int(ns)) or NO_DATE
 
 
+def added_time_ns(path: Path | str, st: os.stat_result) -> int | None:
+    """Finder's "Date Added" of a file (it changes when the file is moved into another folder); the
+    creation date when the volume does not give it."""
+    return valid_added(fastwalk.added_ns(str(path))) or birthtime_ns(st)
+
+
 def _real(path: Path | str) -> str:
     return os.path.realpath(path)
 
@@ -159,7 +165,7 @@ class _Scanner:
             return None, None, None
         try:
             st = os.lstat(path)
-            return st.st_size, st.st_mtime_ns, birthtime_ns(st)
+            return st.st_size, st.st_mtime_ns, added_time_ns(path, st)
         except OSError:
             return None, None, None
 

@@ -114,8 +114,9 @@ def test_selection_kept_after_refresh_and_persisted(win: MainWindow, two, qtbot,
     assert again.shortcuts.selected_source() == ("shortcut", str(a))
     again.shortcuts.select_path(str(a))
     again.remove_shortcuts([str(a)])
-    # the only shortcut is gone: "All shortcuts" (empty state), never the drops
-    assert again.shortcuts.selected_source() == ("all", None) and again._source == ("all", None)
+    # the only shortcut is gone: nothing highlighted nor focused, the central area shows the empty state
+    assert again.shortcuts.list.currentRow() == -1 and again.shortcuts.drop_list.currentRow() == -1
+    assert again.central.currentWidget() is again.empty_state
 
 
 def test_double_click_no_longer_verifies(win: MainWindow, two) -> None:
@@ -134,7 +135,7 @@ def test_context_menu_actions(win: MainWindow, two, qtbot, monkeypatch) -> None:
     a, _b = two
     menu = win.shortcuts.context_menu(str(a))
     assert [x.text() for x in menu.actions() if x.text()] == [
-        "Verify This Shortcut", "Reveal in Finder", "Clean This Folder…", "Remove Shortcut"]
+        "Refresh This Shortcut", "Reveal in Finder", "Clean This Folder…", "Remove Shortcut"]
     calls: list[list[str]] = []
     monkeypatch.setattr("cleanname.ui.finder.QProcess.startDetached",
                         staticmethod(lambda prog, args=(), *a: calls.append([prog, *args]) or True))
@@ -190,7 +191,7 @@ def test_drop_on_panel_scans_indexes_and_selects(qtbot, tmp_path: Path, two, mon
     wait_idle(qtbot, window)
     assert indexed == [[str(tmp_path / "a"), str(b)]]
     assert window.shortcuts.selected_path() == str(tmp_path / "a")
-    assert window.statusBar().currentMessage().startswith("Verified 2 shortcuts")
+    assert window.statusBar().currentMessage().startswith("Refreshed 2 shortcuts")
 
 
 def test_verify_is_queued_while_busy(win: MainWindow, two, qtbot, tmp_path: Path) -> None:
@@ -231,11 +232,13 @@ def test_removing_the_first_shortcut_selects_the_next(qtbot) -> None:
     assert panel.selected_source() == ("shortcut", "/x/b")
 
 
-def test_removing_the_only_shortcut_selects_all(qtbot) -> None:
+def test_removing_the_only_shortcut_selects_and_focuses_nothing(qtbot, monkeypatch) -> None:
     panel = _panel(qtbot, ["/x/a"])
     panel.select_path("/x/a")
+    calls: list[bool] = []
+    monkeypatch.setattr(panel.list, "setFocus", lambda *a: calls.append(True))
     panel.set_bookmarks([])
-    assert panel.selected_source() == ("all", None)
+    assert panel.list.currentRow() == -1 and panel.drop_list.currentRow() == -1 and not calls
 
 
 def test_removing_skips_neighbours_that_left_too(qtbot) -> None:

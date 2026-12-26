@@ -261,8 +261,10 @@ def test_streamed_group_rows_join_and_children_replace_pending_rows(qtbot, tmp_p
                                for k in ids], GroupInfo("folder", len(ids)))
 
     assert win.model.apply_partial([group([0, 1])]) is True
+    assert win.model.new_group_ids == ["group:folder:/tmp/fake/Show"]
     assert win.model.node_count == 2 + 1 + 2  # e2, e3 pending, group, e0, e1 inside it
     win.model.apply_partial([group([2, 3])])  # same folder: joins the existing group row
+    assert win.model.new_group_ids == []  # nothing new to open
     assert win.model.rowCount() == 1 and win.model.rowCount(win.model.index(0, 0)) == 4
     assert win.model.node_count == 5
 

@@ -64,7 +64,7 @@ def test_verify_summary_goes_to_the_status_bar(window: MainWindow, qtbot, dl: Pa
         window.verify()
     _idle(window, qtbot)
     text = window.statusBar().currentMessage()
-    assert text.startswith("Verified 1 shortcut · ") and "files scanned" in text
+    assert text.startswith("Refreshed 1 shortcut · ") and "files scanned" in text
     assert "to rename" in text and "already compliant" in text and "1 skipped" in text
 
 

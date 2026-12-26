@@ -27,7 +27,7 @@ log = logging.getLogger(__name__)
 PHASE_SCAN = "Scanning"
 PHASE_ANALYZE = "Analyzing"
 PHASE_PREVIEW = "Previewing"  # the streamed preview of a first listing (a phase of its own, before the main pass)
-PHASE_VERIFY = "Verifying"
+PHASE_VERIFY = "Refreshing"
 PHASE_APPLY = "Renaming"
 PHASE_UNDO = "Undoing"
 PHASE_CLEANUP = "Cleaning"
@@ -329,7 +329,7 @@ class AnalysisWorker(QObject):
         self._flush_activity()
 
     def _on_verify_path(self, path: Path, is_dir: bool) -> None:
-        """Verify scan tracking: the footer reads "Verifying… N folders · M files", refreshed every ~0.1 s."""
+        """Verify scan tracking: the footer reads "Refreshing… N folders · M files", refreshed every ~0.1 s."""
         if self._phase != PHASE_VERIFY:
             self._phase = PHASE_VERIFY
             self._emit_progress(0, 0, PHASE_VERIFY, force=True)
@@ -553,7 +553,7 @@ class AnalysisWorker(QObject):
             if ok:  # settings changed: the next launch must find a cache valid for them
                 self._emit_stage(PHASE_SAVING)
                 self._save_loaded_caches()
-            self._finish(not ok, plan_stale=ok)
+            self._finish(not ok, plan_stale=True)  # cancelled: a mix of old and new proposals
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The analysis", exc)
 
@@ -756,7 +756,7 @@ class AnalysisWorker(QObject):
             self.verify_finished.emit(result)
             self._finish(self._cancel.is_set(), plan_stale=True)  # checked later, in the background
         except Exception as exc:  # noqa: BLE001 - reported to the UI
-            self._fail("The verification", exc)
+            self._fail("The refresh", exc)
 
     @Slot(object, object, object)
     @_user_task
@@ -791,7 +791,8 @@ class AnalysisWorker(QObject):
     def _run_undo(self, history: HistoryStore) -> None:
         try:
             self._emit_progress(0, 0, PHASE_UNDO, force=True)
-            report = self.session.undo_last(history)
+            report = self.session.undo_last(history, cancel=self._cancel,
+                progress=lambda d, t, _op: self._emit_progress(d, t, PHASE_UNDO))
             self.undo_finished.emit(report)
             self.finished.emit(False)
         except Exception as exc:  # noqa: BLE001 - reported to the UI
@@ -802,7 +803,8 @@ class AnalysisWorker(QObject):
     def _run_undo_batch(self, history: HistoryStore, batch_id: str) -> None:
         try:
             self._emit_progress(0, 0, PHASE_UNDO, force=True)
-            report = self.session.undo_batch(history, batch_id)
+            report = self.session.undo_batch(history, batch_id, cancel=self._cancel,
+                progress=lambda d, t, _op: self._emit_progress(d, t, PHASE_UNDO))
             self.undo_finished.emit(report)
             self.finished.emit(False)
         except Exception as exc:  # noqa: BLE001 - reported to the UI
@@ -1362,6 +1364,15 @@ class WorkerThread:
         """Cancel, quit and wait at most ``timeout_ms``; False when the thread is still running."""
         self.request_stop()
         return abandon_if_running(self.thread, timeout_ms)
+
+    def run_when_finished(self, callback: Callable[[], None]) -> bool:
+        """Let the thread end after its current task (never cut short) and call ``callback`` (a slot of a QObject,
+        queued to its thread) once it has. False when the thread has already ended: the caller acts now."""
+        if not self.thread.isRunning():
+            return False
+        self.thread.quit()
+        self.thread.finished.connect(callback)
+        return self.thread.isRunning()  # ended in between: ``callback`` may also run, it must be idempotent
 
 
 def abandon_if_running(thread: QThread, timeout_ms: int) -> bool:

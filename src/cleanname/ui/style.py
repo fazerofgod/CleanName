@@ -437,16 +437,17 @@ def paint_glyph(p: QPainter, kind: str, center: QPointF, color: QColor, box: flo
 
 
 def paint_drop_icon(p: QPainter, rect: QRectF, color: QColor) -> None:
-    """Vector icon of a tray receiving a downward arrow (drop zone)."""
+    """Thin vector icon: a small arrow descending into an open, rounded tray (drop zone)."""
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setPen(_glyph_pen(color, 3.0))
+    p.setPen(_glyph_pen(color, 1.6))
     p.setBrush(Qt.BrushStyle.NoBrush)
     cx = rect.center().x()
     w, h = rect.width(), rect.height()
+    left, right = rect.left() + w * 0.1, rect.right() - w * 0.1
+    top, bottom = rect.top() + h * 0.56, rect.bottom() - h * 0.04
+    r = min(w, h) * 0.2
     tray = QPainterPath()
-    left, right = rect.left() + w * 0.08, rect.right() - w * 0.08
-    top, bottom, r = rect.top() + h * 0.56, rect.bottom() - h * 0.04, 9.0
     tray.moveTo(left, top)
     tray.lineTo(left, bottom - r)
     tray.quadTo(left, bottom, left + r, bottom)
@@ -454,10 +455,9 @@ def paint_drop_icon(p: QPainter, rect: QRectF, color: QColor) -> None:
     tray.quadTo(right, bottom, right, bottom - r)
     tray.lineTo(right, top)
     p.drawPath(tray)
-    p.drawLine(QPointF(cx, rect.top() + h * 0.04), QPointF(cx, rect.top() + h * 0.64))
-    p.drawPolyline([QPointF(cx - w * 0.17, rect.top() + h * 0.47),
-                    QPointF(cx, rect.top() + h * 0.66),
-                    QPointF(cx + w * 0.17, rect.top() + h * 0.47)])
+    tip = rect.top() + h * 0.7
+    p.drawLine(QPointF(cx, rect.top() + h * 0.04), QPointF(cx, tip))
+    p.drawPolyline([QPointF(cx - w * 0.15, tip - h * 0.17), QPointF(cx, tip), QPointF(cx + w * 0.15, tip - h * 0.17)])
     p.restore()
 
 

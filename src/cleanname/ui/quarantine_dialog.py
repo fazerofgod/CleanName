@@ -198,3 +198,12 @@ class EmptyQuarantineDialog(QDialog):
             return
         self._runner.stop()  # also for a dialog that was never shown (the thread must not outlive it)
         super().closeEvent(event)
+
+    def deleteLater(self) -> None:  # noqa: N802 - Qt API
+        # never while the worker thread still runs Python: destroying the widgets then races PySide's garbage
+        # collector in that thread (SIGSEGV in SbkObject_tp_traverse); the deletion waits for the thread's end
+        if not self._runner.run_when_finished(self._delete_now):
+            super().deleteLater()
+
+    def _delete_now(self) -> None:
+        super().deleteLater()  # deleteLater twice is harmless

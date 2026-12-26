@@ -181,21 +181,17 @@ class HistoryDialog(QDialog):
         return answer == QMessageBox.StandardButton.Yes
 
     def undo_selected(self) -> None:
-        """Build the undo plan, announce its blocking conflicts, ask, then request the undo."""
+        """Ask from the batch summary (no disk access here), then request the undo: the worker builds
+        the plan, skips and reports what can no longer be restored."""
         batch = self._selected_batch()
         if batch is None or batch.kind not in _UNDOABLE or batch.undone:
             return
-        plan = self.history.build_undo_plan(batch.id, self.settings)
-        blocked = plan.blocking_ops()
-        total = len(plan.operations)
+        total = batch.counts.get("done", 0)
         what = "Restore this cleanup" if batch.kind == KIND_CLEANUP else "Undo this batch"
-        text = f"{what} ({total} operation{'s' if total != 1 else ''})?"
-        if blocked:
-            lines = [f"{op.source.name}: {'; '.join(c.message for c in op.conflicts) or 'blocked'}"
-                     for op in blocked[:8]]
-            more = f"\n… and {len(blocked) - 8} more" if len(blocked) > 8 else ""
-            text += (f"\n\n{len(blocked)} operation{'s' if len(blocked) != 1 else ''} cannot be undone "
-                     "and will be skipped:\n" + "\n".join(lines) + more)
+        text = (f"{what} ({total} operation{'s' if total != 1 else ''})?\n\n"
+                "Files changed or moved since then are skipped and reported.")
+        if batch.kind == KIND_CLEANUP:
+            text += " Permanently deleted files cannot be restored."
         if self._confirm("Undo Selected Batch", text):
             self.undo_requested.emit(batch.id)
 

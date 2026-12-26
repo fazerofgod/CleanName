@@ -128,7 +128,7 @@ class PreferencesDialog(QDialog):
     def _general_tab(self) -> QWidget:
         page = QWidget()
         form = QFormLayout(page)
-        self.startup_verify_check = QCheckBox("Verify shortcuts contents on startup")
+        self.startup_verify_check = QCheckBox("Refresh shortcuts contents on startup")
         note = QLabel("Checks every shortcut in the background when the app opens and tells you "
                       "about new items to rename.")
         note.setWordWrap(True)

@@ -8,6 +8,7 @@ from PySide6.QtCore import QEvent, QModelIndex, QPersistentModelIndex, QPoint, Q
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -24,7 +25,7 @@ from PySide6.QtWidgets import (
 from cleanname.core import volume_state
 from cleanname.ui import style
 from cleanname.ui.table_model import file_icon
-from cleanname.ui.widgets import ControlButton
+from cleanname.ui.widgets import ControlButton, SegmentedControl
 
 PathRole = Qt.ItemDataRole.UserRole + 1
 BadgeRole = Qt.ItemDataRole.UserRole + 2
@@ -170,6 +171,25 @@ class _ShortcutList(QListWidget):
         return super().viewportEvent(event)
 
 
+class _Box(QFrame):
+    """Group box: 1 px rounded border in the theme separator colour, painted (no stylesheet)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.body = QVBoxLayout(self)
+        self.body.setContentsMargins(8, 8, 8, 8)
+        self.body.setSpacing(6)
+        style.ThemeHook(self, lambda _t: None)  # repaints on a light/dark switch
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(style.current_theme().separator, 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+        p.end()
+
+
 class ShortcutsPanel(QWidget):
     """Source list: Drop Files or Folders, then the bookmarked folders ("Shortcuts", with All) with
     add/remove buttons and Verify All; accepts dropped folders. One source is selected at a time."""
@@ -184,16 +204,22 @@ class ShortcutsPanel(QWidget):
     clean_requested = Signal(str)
     reconnect_requested = Signal(str)  # mount the (offline) network volume again
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, view_labels: list[str] | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._enabled = True
         self._source: Source | None = None
         self._syncing = False
         self.setAcceptDrops(True)
-        self.setMinimumWidth(170)
+        self.setMinimumWidth(210)
         layout = QVBoxLayout(self)
         style.compact(layout, style.PANEL_MARGIN)
         layout.setSpacing(10)
+        self.segmented = SegmentedControl(view_labels or [])  # the views selector, wired by the window
+        layout.addWidget(self.segmented)
+        drop_box, shortcuts_box = _Box(), _Box()
+        drop_box.body.setContentsMargins(4, 4, 4, 4)
+        layout.addWidget(drop_box)
+        layout.addWidget(shortcuts_box, 1)
         self.drop_list = QListWidget()
         self.drop_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.drop_list.setItemDelegate(_ShortcutDelegate(self.drop_list))
@@ -205,7 +231,7 @@ class ShortcutsPanel(QWidget):
         drop_item.setData(DropRole, True)
         drop_item.setToolTip("Files and folders you dropped or added: they are listed here, not in a shortcut")
         self.drop_list.addItem(drop_item)
-        layout.addWidget(self.drop_list)
+        drop_box.body.addWidget(self.drop_list)
         header = QHBoxLayout()
         header.setSpacing(6)
         title = QLabel("Shortcuts")
@@ -220,24 +246,24 @@ class ShortcutsPanel(QWidget):
         self.remove_button.setToolTip("Remove the selected shortcut")
         for button in (self.add_button, self.remove_button):
             header.addWidget(button)
-        layout.addLayout(header)
+        shortcuts_box.body.addLayout(header)
         self.list = _ShortcutList()
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.list.setItemDelegate(_ShortcutDelegate(self.list))
         self.list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.list.setFrameShape(QListWidget.Shape.NoFrame)
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        layout.addWidget(self.list, 1)
-        self.verify_button = ControlButton("Verify All")
+        shortcuts_box.body.addWidget(self.list, 1)
+        self.verify_button = ControlButton("Refresh")
         self.verify_button.setToolTip("Scan every shortcut (⌘R)")
-        layout.addWidget(self.verify_button)
+        shortcuts_box.body.addWidget(self.verify_button)
 
         self.add_button.clicked.connect(self.add_requested)
         self.remove_button.clicked.connect(lambda: self.remove_requested.emit(self.selected_paths()))
         self.verify_button.clicked.connect(lambda: self.verify_requested.emit([]))
         self.list.refresh_clicked.connect(self.refresh_requested)
         self.list.currentItemChanged.connect(self._on_current_changed)
-        self.drop_list.currentItemChanged.connect(self._on_drop_current_changed)
+        self.drop_list.itemSelectionChanged.connect(self._on_drop_selection_changed)
         self.list.itemSelectionChanged.connect(self._update_buttons)
         self.list.customContextMenuRequested.connect(self._show_context_menu)
         for widget in (self.list, self.drop_list):
@@ -284,9 +310,19 @@ class ShortcutsPanel(QWidget):
         removed = previous is not None and previous[0] == SOURCE_SHORTCUT and previous[1] not in paths
         wanted = self._neighbour_after_removal(previous[1], old_order, paths) if removed else (
             previous if previous is not None else (SOURCE_DROPS, None))
-        self._select(wanted, emit=False)
+        if removed and not paths:  # the last shortcut left: nothing selected nor focused, the empty state shows
+            self._syncing = True
+            try:
+                for widget in (self.list, self.drop_list):
+                    widget.setCurrentRow(-1)
+                    widget.clearSelection()
+            finally:
+                self._syncing = False
+            self._source = wanted
+        else:
+            self._select(wanted, emit=False)
         self._update_buttons()
-        if removed:  # the keyboard stays in the list, on the shortcut that took the place of the removed one
+        if removed and paths:  # the keyboard stays in the list, on the shortcut that took the place of the removed one
             self.list.setFocus()
         if self._source != previous:
             self.shortcut_selected.emit(self._source)
@@ -294,14 +330,15 @@ class ShortcutsPanel(QWidget):
     @staticmethod
     def _neighbour_after_removal(gone: str | None, old_order: list[str], paths: list[str]) -> Source:
         """The shortcut to select once ``gone`` has left: the nearest remaining one above it in the old
-        order, else the nearest below, else All shortcuts (never the drops)."""
+        order, else the nearest below; with none left, (SOURCE_DROPS, None) = nothing selected (the empty
+        state shows; the caller never highlights nor focuses the drops entry)."""
         remaining = set(paths)
         if gone in old_order:
             at = old_order.index(gone)
             for candidate in (*reversed(old_order[:at]), *old_order[at + 1:]):
                 if candidate in remaining:
                     return (SOURCE_SHORTCUT, candidate)
-        return (SOURCE_SHORTCUT, paths[0]) if paths else (SOURCE_ALL, None)
+        return (SOURCE_SHORTCUT, paths[0]) if paths else (SOURCE_DROPS, None)
 
     def paths(self) -> list[str]:
         return [self.list.item(r).data(PathRole) for r in range(self.list.count())
@@ -366,15 +403,16 @@ class ShortcutsPanel(QWidget):
         path = current.data(PathRole)
         self._select((SOURCE_SHORTCUT, path) if path else (SOURCE_ALL, None), emit=True)
 
-    def _on_drop_current_changed(self, current: QListWidgetItem | None, _previous) -> None:
-        if not self._syncing and current is not None:
+    def _on_drop_selection_changed(self) -> None:
+        # selection, not "current": a focus-in gives the list a current row without selecting it
+        if not self._syncing and self.drop_list.selectedItems():
             self._select((SOURCE_DROPS, None), emit=True)
 
     def context_menu(self, path: str) -> QMenu:
         """The menu of a shortcut (actions are disabled while a task runs)."""
         menu = QMenu(self)
         entries = [("Reconnect", lambda: self.reconnect_requested.emit(path))] if self.is_missing(path) else []
-        entries += [("Verify This Shortcut", lambda: self.verify_requested.emit([path])),
+        entries += [("Refresh This Shortcut", lambda: self.verify_requested.emit([path])),
                    ("Reveal in Finder", lambda: self.reveal_requested.emit(path)),
                    ("Clean This Folder…", lambda: self.clean_requested.emit(path)),
                    None,

@@ -10,7 +10,7 @@ import json
 import logging
 import os
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TextIO
@@ -160,6 +160,7 @@ class HistoryStore:
 
     def __init__(self, root: Path | None = None) -> None:
         self.root = Path(root) if root is not None else history_dir()
+        self._cache: dict[Path, tuple[tuple[int, int], BatchRecord]] = {}
 
     # -- writing ---------------------------------------------------------------------------
 
@@ -241,8 +242,29 @@ class HistoryStore:
             undone=False, path=path)
         return BatchRecord(summary, header, ops, created, removed, footer)
 
+    def _read_cached(self) -> list[BatchRecord]:
+        """Every readable journal; a file whose mtime and size are unchanged is not parsed again."""
+        fresh: dict[Path, tuple[tuple[int, int], BatchRecord]] = {}
+        records: list[BatchRecord] = []
+        for path in self._files():
+            try:
+                st = path.stat()
+                key = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                key = None  # _read logs the problem
+            hit = self._cache.get(path)
+            record = hit[1] if hit is not None and hit[0] == key else self._read(path)
+            if record is None:
+                continue
+            if key is not None:
+                fresh[path] = (key, record)
+            # own summary: ``undone`` is set per call and must not change one already handed out
+            records.append(replace(record, summary=replace(record.summary)))
+        self._cache = fresh
+        return records
+
     def _records(self) -> list[BatchRecord]:
-        records = [r for r in (self._read(p) for p in self._files()) if r is not None]
+        records = self._read_cached()
         undone: set[str] = set()
         for rec in records:
             s = rec.summary
@@ -299,6 +321,10 @@ class HistoryStore:
         record = self.load_batch(batch_id)
         all_done = [o for o in record.ops if o.state == OpState.DONE.value]
         done = [o for o in all_done if o.op_type != OpType.DELETE.value]
+        # what an earlier, cancelled or partial, undo of this batch already put back
+        restored = {(o.source, o.target) for r in self._records()
+                    if r.summary.kind == KIND_UNDO and r.summary.undo_of == batch_id
+                    for o in r.ops if o.state == OpState.DONE.value}
         try:
             mode = Mode(record.summary.mode)
         except ValueError:
@@ -318,6 +344,8 @@ class HistoryStore:
             renames = later_renames(index)
             current = _remap(rec.target, renames)
             origin = _remap(rec.source, renames)
+            if (current, origin) in restored:
+                continue
             op = Operation(
                 source=current, target=origin,
                 op_type=OpType.RENAME if current.parent == origin.parent else OpType.MOVE,

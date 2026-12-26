@@ -1,4 +1,4 @@
-"""Yellow banner above the list: « You have N actions pending » with a link to the Actions view.
+"""Yellow banner above the list: « N folder moves / merges to review » with a link to the Actions view.
 
 Same look as the blue startup banner, amber variant with a warning icon (presentation only).
 """
@@ -15,7 +15,7 @@ OUTER_MARGIN = 20
 
 
 def pending_text(count: int) -> str:
-    return f"You have {count} action{'' if count == 1 else 's'} pending"
+    return f"{count} folder {'move / merge' if count == 1 else 'moves / merges'} to review"
 
 
 class PendingActionsBanner(QWidget):

@@ -295,7 +295,8 @@ def execute(
             report.results.append(OpResult(op.id, state, message, op.source, op.target, method))
             if progress is not None:
                 progress(pos, total, op)
-        report.cancelled = stop or _cancelled(cancel)
+        # an undo stopped after its last operation is complete: the batch must count as undone
+        report.cancelled = stop or (kind != KIND_UNDO and _cancelled(cancel))
 
         # e) source folders emptied by moves (apply only)
         removed: list[Path] = []

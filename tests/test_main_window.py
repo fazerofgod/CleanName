@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -139,8 +140,10 @@ def test_filters_and_search(window: MainWindow, qtbot, dl: Path) -> None:
     _load(window, qtbot, dl)
     total = window.proxy.rowCount()
     window.search.setText("dune")
+    window._apply_search()
     assert window.proxy.rowCount() == 1
     window.search.setText("")
+    window._apply_search()
     window.type_combo.setCurrentIndex(2)  # Episodes
     assert 0 < window.proxy.rowCount() < total
     window.type_combo.setCurrentIndex(0)
@@ -281,7 +284,7 @@ def test_verify_keeps_the_whole_content_of_the_shortcuts(window: MainWindow, qtb
     assert compliant and all(i.origin == str(lib) and i.status is ItemStatus.UNCHANGED for i in compliant)
     assert any(MATRIX in str(i.source) for i in window.session.items)
     message = window.statusBar().currentMessage()
-    assert message.startswith("Verified 2 shortcuts · ") and "1 already compliant" in message
+    assert message.startswith("Refreshed 2 shortcuts · ") and "1 already compliant" in message
     assert window.shortcuts.badge_of(str(dl)) > 0 and window.shortcuts.badge_of(str(lib)) == 0  # verified, nothing to rename: green check
     assert window.shortcuts.selected_source() == ("all", None)  # Verify All from the drops opens All
     qtbot.waitUntil(lambda: window.apply_button.text() == f"Apply {window.session.pending_count} changes")
@@ -297,18 +300,18 @@ def test_verify_all_and_context_menu_single(window: MainWindow, qtbot, tmp_path:
         window.shortcuts.select_path(str(other))  # first selection loads that shortcut by itself
     _idle(window, qtbot)
     assert window.session.loaded_origins == {str(other)}
-    assert window.shortcuts.verify_button.text() == "Verify All"
+    assert window.shortcuts.verify_button.text() == "Refresh"
     with wait_worker(qtbot, window.worker.verify_finished):
         window.verify()
     _idle(window, qtbot)
-    assert window.statusBar().currentMessage().startswith("Verified 2 shortcuts · ")
+    assert window.statusBar().currentMessage().startswith("Refreshed 2 shortcuts · ")
     assert any(MATRIX in str(i.source) for i in window.session.items)
     assert any(other in i.source.parents for i in window.session.items)
     window.session.clear()
     with wait_worker(qtbot, window.worker.verify_finished):
-        _menu_action(window, dl, "Verify This Shortcut").trigger()
+        _menu_action(window, dl, "Refresh This Shortcut").trigger()
     _idle(window, qtbot)
-    assert window.statusBar().currentMessage().startswith("Verified 1 shortcut · ")
+    assert window.statusBar().currentMessage().startswith("Refreshed 1 shortcut · ")
     assert any(MATRIX in str(i.source) for i in window.session.items)
     assert all(other not in i.source.parents for i in window.session.items)
 
@@ -345,7 +348,7 @@ def test_apply_end_to_end_then_undo(window: MainWindow, qtbot, tmp_path: Path, d
     assert (dl / "Breaking Bad" / "Breaking Bad - Saison 2" / "Breaking Bad - S02E03.fr.srt").is_file()
     assert sorted(file_contents(dl).values()) == sorted(before_files.values())  # contents intact
     message = window.statusBar().currentMessage()
-    assert message.startswith("Renamed ") and message.endswith(" items · Undo ⌘Z")
+    assert message.startswith("Renamed ") and message.endswith(" items") and window.undo_button.isVisibleTo(window)
     assert window.apply_button.text() == "Nothing to apply" and not window.apply_button.isEnabled()
 
     monkeypatch.setattr(window, "_ask", lambda title, text, confirm="": asked.append(text) or True)
@@ -528,3 +531,113 @@ def test_yellow_banner_counts_pending_actions(window: MainWindow, qtbot, dl: Pat
     action = next(a for a in window._pending_actions if a.item_ids)
     window._select_items(action.item_ids)
     assert window.tree.selectionModel().selectedRows()
+
+def test_apply_says_how_many_items_the_filters_hide(window: MainWindow, qtbot, dl: Path) -> None:
+    _load(window, qtbot, dl)
+    total = window._apply_count()
+    window.search.setText("Matrix")
+    window._apply_search()
+    hidden = window._hidden_count(total)
+    assert 0 < hidden < total
+    assert window.apply_button.text() == f"Apply ({total}) · {hidden} hidden"
+    assert f"{hidden} of them are hidden by the current filters" in window.apply_button.toolTip()
+    window.search.setText("")
+    window._apply_search()
+    assert window.apply_button.text() == f"Apply {total} changes"
+
+
+def test_no_match_notice_and_clear_filters(window: MainWindow, qtbot, dl: Path) -> None:
+    _load(window, qtbot, dl)
+    window.search.setText("zzz-nothing")
+    window._apply_search()
+    window.status_combo.setCurrentIndex(1)
+    assert window.central.currentWidget() is window.notice
+    assert window.notice.title_label.text() == "No match"
+    window.notice.button.click()
+    assert window.central.currentWidget() is window.views
+    assert not window.search.text() and window.status_combo.currentIndex() == 0
+
+
+def test_cancelled_undo_stops_and_can_be_resumed(window: MainWindow, qtbot, dl: Path) -> None:
+    before = file_contents(dl)
+    _load(window, qtbot, dl)
+    with wait_worker(qtbot, window.worker.apply_finished):
+        window.apply()
+    _idle(window, qtbot)
+    history, cancel = window.history, threading.Event()
+    batch = window.session.last_apply_batch(history)
+    report = window.session.undo_batch(history, batch.id, cancel=cancel, progress=lambda *_: cancel.set())
+    assert report.cancelled and report.summary()["done"] == 1
+    assert window.session.last_apply_batch(history).id == batch.id  # not marked undone
+    resumed = window.session.undo_batch(history, batch.id)
+    assert not resumed.cancelled and resumed.summary()["skipped"] == 0
+    assert file_contents(dl) == before
+    assert window.session.last_apply_batch(history) is None
+
+
+def test_search_is_debounced(window: MainWindow, qtbot, dl: Path) -> None:
+    _load(window, qtbot, dl)
+    total = window.proxy.rowCount()
+    window.search.setText("dune")
+    assert window.proxy.rowCount() == total
+    qtbot.waitUntil(lambda: window.proxy.rowCount() == 1, timeout=3000)
+
+
+def test_footer_undo_button(window: MainWindow, qtbot, dl: Path, monkeypatch) -> None:
+    _load(window, qtbot, dl)
+    assert not window.undo_button.isVisibleTo(window)
+    with wait_worker(qtbot, window.worker.apply_finished):
+        window.apply()
+    _idle(window, qtbot)
+    assert window.undo_button.isVisibleTo(window)
+    monkeypatch.setattr(window, "_ask", lambda title, text, confirm="": True)
+    with wait_worker(qtbot, window.worker.undo_finished):
+        window.undo_button.click()
+    _idle(window, qtbot)
+    assert not window.undo_button.isVisibleTo(window)
+
+
+def test_footer_counters_filter_by_status(window: MainWindow, qtbot, dl: Path) -> None:
+    _load(window, qtbot, dl)
+    assert "· 0 " not in window.counts_label.accessibleName()
+    window.counts_label.linkActivated.emit("review")
+    assert window.status_combo.currentData() == "review"
+
+
+def test_problems_are_grouped_by_cause(window: MainWindow, qtbot, dl: Path, monkeypatch) -> None:
+    _load(window, qtbot, dl)
+    (dl / MATRIX / "The Matrix (1999).mkv").write_bytes(b"in the way")
+    dialogs: list[tuple] = []
+    monkeypatch.setattr(window, "_show_problems", lambda *a: dialogs.append(a))
+    with wait_worker(qtbot, window.worker.apply_finished):
+        window.apply()
+    _idle(window, qtbot)
+    _title, text, details, ids = dialogs[0]
+    assert "skipped: " in text and str(dl) not in text and str(dl) in details
+    window._select_items(ids)
+    assert ids and window.tree.selectionModel().selectedRows()
+
+
+def test_cancelled_reanalysis_keeps_the_manual_name(window: MainWindow, qtbot, dl: Path) -> None:
+    _load(window, qtbot, dl)
+    session = window.session
+    item = next(i for i in session.items if i.source.name == f"{MATRIX}.mkv")
+    session.set_user_name(item.id, "Mine.mkv")
+    cancel = threading.Event()
+    assert not session.analyze(cancel=cancel, on_item=lambda done: cancel.set() if done is item else None)
+    assert item.proposed_name == "Mine.mkv"
+
+
+def test_apply_tooltip_counts_are_memoised(window: MainWindow, qtbot, dl: Path, monkeypatch) -> None:
+    _load(window, qtbot, dl)
+    calls: list[int] = []
+    real = window.session.count_breakdown
+    monkeypatch.setattr(window.session, "count_breakdown", lambda ids: calls.append(1) or real(ids))
+    window._tooltip_cache = None
+    window._update_actions()
+    window._update_actions()
+    assert len(calls) == 1
+    window.act_uncheck_all.trigger()
+    window.act_check_all.trigger()
+    _idle(window, qtbot)
+    assert len(calls) > 1

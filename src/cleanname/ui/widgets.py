@@ -205,7 +205,10 @@ class _SegmentButton(_NamedButton):
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
 
     def sizeHint(self) -> QSize:  # noqa: N802
-        return QSize(self.fontMetrics().horizontalAdvance(self.text()) + 34, 27)
+        return QSize(self.fontMetrics().horizontalAdvance(self.text()) + 22, 27)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(24, 27)  # the sidebar is narrow: segments shrink instead of widening it
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         t = style.current_theme()
@@ -337,13 +340,13 @@ class _DropIcon(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFixedSize(88, 76)
+        self.setFixedSize(64, 56)
         self.active = False
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         t = style.current_theme()
         p = QPainter(self)
-        style.paint_drop_icon(p, QRectF(self.rect()).adjusted(8, 4, -8, -4), t.accent if self.active else t.dim)
+        style.paint_drop_icon(p, QRectF(self.rect()).adjusted(4, 4, -4, -4), t.accent if self.active else t.dim)
         p.end()
 
 
@@ -495,12 +498,17 @@ class NoticePane(QWidget):
             widget.setAlignment(Qt.AlignmentFlag.AlignCenter)
             widget.setWordWrap(True)
             box.addWidget(widget)
+        self.button = ControlButton("")
+        self.button.hide()
+        box.addWidget(self.button, 0, Qt.AlignmentFlag.AlignHCenter)
         box.addStretch(2)
         style.ThemeHook(self, lambda t: self.subtitle_label.setStyleSheet(f"color: {style.css(t.dim)};"))
 
-    def set_text(self, title: str, subtitle: str = "") -> None:
+    def set_text(self, title: str, subtitle: str = "", button: str = "") -> None:
         self.title_label.setText(title)
         self.subtitle_label.setText(subtitle)
+        self.button.setText(button)
+        self.button.setVisible(bool(button))
 
 
 class LoadBar(QWidget):

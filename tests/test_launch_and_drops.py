@@ -189,7 +189,7 @@ def test_add_paths_and_verify_use_the_footer_not_a_modal_sheet(qtbot, tmp_path: 
         win.verify()
     _idle(win, qtbot)
     assert shown and all(cancel and not modal for cancel, modal in shown)
-    assert win.statusBar().currentMessage().startswith("Verified 1 shortcut")
+    assert win.statusBar().currentMessage().startswith("Refreshed 1 shortcut")
 
 
 def test_first_verify_progress_has_a_preview_phase_and_never_goes_back(

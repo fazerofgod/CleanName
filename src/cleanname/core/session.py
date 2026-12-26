@@ -66,12 +66,12 @@ from cleanname.core.structural import (
 from cleanname.core.rename_rules import Rule
 from cleanname.core.shortcut_state import ShortcutRecord, now_iso
 from cleanname.core.progressive import PROGRESSIVE_MIN_ITEMS, pending_items, plan_chunks
-from cleanname.core.scanner import ScanResult, birthtime_ns, is_filtered_name, scan
+from cleanname.core.scanner import ScanResult, added_time_ns, is_filtered_name, scan
 
 log = logging.getLogger(__name__)
 
-MSG_CHANGED = "Changed on disk since last scan — verify this shortcut"
-MSG_MISSING = "Missing on disk — verify this shortcut"
+MSG_CHANGED = "Changed on disk since last scan — refresh this shortcut"
+MSG_MISSING = "Missing on disk — refresh this shortcut"
 MSG_OFFLINE = "Volume offline"
 #: stages reported by :meth:`Session.verify` through ``on_stage`` (the UI shows them in its footer)
 STAGE_UPDATING = "Updating list"
@@ -189,6 +189,12 @@ class FolderRow:
     item: MediaItem | None = None
     virtual: bool = False
     origin: str | None = None  # source of the folder (None: dropped or added)
+
+
+def current_paths(paths: Iterable[Path], moves: list[tuple[Path, Path]]) -> set[Path]:
+    """Where ``paths`` are once ``moves`` ran (a renamed folder carries what did not move itself)."""
+    by_source = _index_moves(moves)
+    return {_follow_moves(p, by_source) for p in paths}
 
 
 def _index_moves(moves: Iterable[tuple[Path, Path]]) -> dict[Path, list[tuple[int, Path]]]:
@@ -460,7 +466,7 @@ class Session:
             if cancel is not None and cancel.is_set():
                 return None
             try:
-                return birthtime_ns(os.lstat(item.source))
+                return added_time_ns(item.source, os.lstat(item.source))
             except OSError:
                 return None
 
@@ -724,23 +730,21 @@ class Session:
         progress: Callable[[int, int], None] | None = None,
         on_item: Callable[[MediaItem], None] | None = None,
     ) -> bool:
-        """Analyse every item; keep user names and inclusion overrides. False if cancelled."""
+        """Analyse every item; keep user names and inclusion overrides (also when cancelled: False)."""
         self._ctx = None
         self.invalidate_caches()
         self._previous_status.clear()
         self._conflicts.clear()
         if self.mode is Mode.PLEX:
-            if not analyze_plex(self.items, self.settings, self._context().parser,
-                                cancel=cancel, progress=progress, on_item=on_item):
-                return False
+            done = analyze_plex(self.items, self.settings, self._context().parser,
+                                cancel=cancel, progress=progress, on_item=on_item)
             self._apply_manual_names(self.items)
             self._apply_ignores(self.items)
-            return True
-        if not analyze_items(self.items, self._context(), cancel=cancel, progress=progress,
-                             on_item=on_item):
-            return False
+            return done
+        done = analyze_items(self.items, self._context(), cancel=cancel, progress=progress,
+                             on_item=on_item)
         self._reapply_overrides(self.items)
-        return True
+        return done
 
     def analyze_subset(
         self, items: list[MediaItem], *,
@@ -1924,18 +1928,21 @@ class Session:
         """Most recent apply batch that is not undone yet."""
         return next((b for b in history.list_batches() if b.kind == KIND_APPLY and not b.undone), None)
 
-    def undo_last(self, history: HistoryStore) -> ExecutionReport | None:
+    def undo_last(self, history: HistoryStore, *, cancel: threading.Event | None = None,
+                  progress: Callable[[int, int, Operation], None] | None = None) -> ExecutionReport | None:
         """Undo the most recent apply batch that is not undone yet; None when there is none."""
         batch = self.last_apply_batch(history)
         if batch is None:
             return None
-        return self.undo_batch(history, batch.id)
+        return self.undo_batch(history, batch.id, cancel=cancel, progress=progress)
 
-    def undo_batch(self, history: HistoryStore, batch_id: str) -> ExecutionReport:
+    def undo_batch(self, history: HistoryStore, batch_id: str, *, cancel: threading.Event | None = None,
+                   progress: Callable[[int, int, Operation], None] | None = None) -> ExecutionReport:
         """Undo one given apply batch (blocked operations are skipped and reported)."""
         plan = history.build_undo_plan(batch_id, self.settings)
         self.invalidate_caches()
-        report = execute(plan, self.settings, history=history, kind=KIND_UNDO, undo_of=batch_id)
+        report = execute(plan, self.settings, history=history, kind=KIND_UNDO, undo_of=batch_id,
+                         cancel=cancel, progress=progress)
         self.apply_report(report)
         return report
 

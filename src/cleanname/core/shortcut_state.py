@@ -144,8 +144,8 @@ class ShortcutState:
 
 
 def tooltip_text(record: ShortcutRecord, formatted_date: str) -> str:
-    """``Last verified <date> — N to rename · M compliant`` (the caller formats the local date)."""
-    return (f"Last verified {formatted_date} — {record.to_rename} to rename · "
+    """``Last refreshed <date> — N to rename · M compliant`` (the caller formats the local date)."""
+    return (f"Last refreshed {formatted_date} — {record.to_rename} to rename · "
             f"{record.compliant} compliant")
 
 
