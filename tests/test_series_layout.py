@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 
 from cleanname.core.config import Settings
 from cleanname.core.history import HistoryStore
@@ -128,7 +127,7 @@ def test_release_folder_per_episode(tmp_path: Path, qapp) -> None:
 
 def test_season_pack_folder(tmp_path: Path, qapp) -> None:
     files = [f"Marsupilami.S01.1080p-GRP/Marsupilami.{e}.1080p-GRP.mkv" for e in EPS[:2]]
-    files += [f"Marsupilami.S02.1080p-GRP/Marsupilami.S02E01.1080p-GRP.mkv"]
+    files += ["Marsupilami.S02.1080p-GRP/Marsupilami.S02E01.1080p-GRP.mkv"]
     _run(tmp_path, files, 3)
 
 

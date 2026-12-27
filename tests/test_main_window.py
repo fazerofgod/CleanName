@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import QEvent, QMimeData, QPointF, Qt, QUrl
 from PySide6.QtGui import QDropEvent, QMouseEvent, QPainter, QPixmap
-from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QFileDialog, QStyleOptionViewItem
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QStyleOptionViewItem
 
 from cleanname.app import main
 from cleanname.core.config import Settings, app_support_dir, load_settings

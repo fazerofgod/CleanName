@@ -22,7 +22,7 @@ from cleanname.core.session import Session
 from cleanname.diagnostics import UiWatchdog
 from cleanname.ui.main_window import MainWindow
 from cleanname.ui.table_model import COL_CONTENT
-from helpers import BB, MATRIX, build_plex_tree, wait_worker
+from helpers import build_plex_tree, wait_worker
 
 GOLDEN = Path(__file__).parent / "data" / "planner_golden.json"
 MIXED = "Mixed.Movie.2012.1080p.BluRay.x264-GRP"

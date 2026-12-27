@@ -13,7 +13,6 @@ from cleanname.core.history import HistoryStore
 from cleanname.core.models import Mode
 from cleanname.core.session import Session, file_rows, walk_rows
 from cleanname.ui.table_model import (
-    COL_ORIGINAL,
     COL_TRANSFORMED,
     FileTreeModel,
     ItemFilterProxy,

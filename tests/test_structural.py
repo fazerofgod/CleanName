@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from cleanname.core.models import MediaType, Operation, OperationPlan, OpType, Mode
-from cleanname.core.structural import StructuralChange, structural_changes
+from cleanname.core.structural import structural_changes
 from test_series_grouping import plan_of
 
 R = Path("/lib")

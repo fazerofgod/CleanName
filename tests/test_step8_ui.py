@@ -14,7 +14,7 @@ from cleanname.core.models import ItemStatus
 from cleanname.ui import style
 from cleanname.ui.main_window import MainWindow
 from cleanname.ui.table_model import COL_STATUS, DEFAULT_VISIBLE_COLUMNS, state_kind
-from helpers import wait_worker, MATRIX, build_plex_tree
+from helpers import wait_worker, build_plex_tree
 
 
 def _dark_palette():
@@ -163,7 +163,7 @@ def test_state_kind_rules() -> None:
 
 
 def test_shortcut_badge_is_a_count_and_dark_detection(window: MainWindow) -> None:
-    from PySide6.QtGui import QColor, QPalette
+    from PySide6.QtGui import QPalette
 
     from cleanname.ui.shortcuts_panel import badge_text
 

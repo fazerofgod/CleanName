@@ -16,7 +16,6 @@ from cleanname.core.cleanup import (
     DELETED,
     DETECTED,
     ERROR,
-    IGNORED,
     PROTECTED,
     QUARANTINE,
     QUARANTINED,

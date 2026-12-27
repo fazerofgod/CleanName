@@ -43,7 +43,6 @@ from PySide6.QtGui import QAction, QActionGroup, QGuiApplication
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
-    QDialog,
     QDockWidget,
     QFileDialog,
     QHeaderView,
@@ -66,7 +65,7 @@ from cleanname.core.config import Settings, load_settings, save_settings
 from cleanname.core.executor import ExecutionReport
 from cleanname.core.history import HistoryStore
 from cleanname.core.library_index import IndexResult
-from cleanname.core.models import ItemStatus, MediaItem, MediaType, OpState
+from cleanname.core.models import MediaItem, MediaType, OpState
 from cleanname.core.scanner import ScanResult
 from cleanname.core.session import RowNode, Session, VerifyResult, count_files, current_paths, is_pending_batch
 from cleanname.ui.finder import reveal_in_finder
@@ -124,7 +123,7 @@ from cleanname.ui.update_ui import Updater
 from cleanname.ui.sizes_view import SizesView
 from cleanname.ui.widgets import CentralArea, ControlButton, DropZone, FooterBar, ItemTreeView, LoadBar, NoticePane
 from cleanname.ui import style
-from cleanname.ui.workers import PHASE_ANALYZE, PHASE_SAVING, PHASE_UPDATING, PHASE_VERIFY, AnalysisWorker, abandon_if_running, EditResult, IndexWorker, ScanActivity, VolumeMonitor, WorkerThread
+from cleanname.ui.workers import PHASE_VERIFY, AnalysisWorker, abandon_if_running, EditResult, IndexWorker, ScanActivity, VolumeMonitor, WorkerThread
 
 log = logging.getLogger(__name__)
 

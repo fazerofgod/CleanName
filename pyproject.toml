@@ -20,6 +20,7 @@ dev = [
     "pytest>=8",
     "pytest-qt>=4.4",
     "pyinstaller>=6.10",
+    "ruff",
 ]
 
 [project.scripts]

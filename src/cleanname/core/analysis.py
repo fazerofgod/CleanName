@@ -5,7 +5,6 @@ Nothing here writes to disk; the only I/O is the read-only library index load.
 
 from __future__ import annotations
 
-import re
 import threading
 import unicodedata
 from collections.abc import Callable

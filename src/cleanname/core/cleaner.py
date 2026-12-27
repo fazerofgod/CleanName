@@ -29,7 +29,6 @@ from cleanname.core.models import (
 from cleanname.core.normalize import (
     apply_title_case,
     collapse_spaces,
-    normalize_separators,
     sanitize_component,
     split_extension,
     to_nfc,

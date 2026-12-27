@@ -10,7 +10,6 @@ from PySide6.QtCore import QProcess
 from cleanname.core.config import Settings
 from cleanname.core.models import Mode
 from cleanname.core.session import Session
-from cleanname.ui import finder
 from cleanname.ui.finder import resolve_reveal_path, reveal_in_finder
 
 

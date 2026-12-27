@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from cleanname.core.models import ItemStatus, MediaItem, MediaType, Mode, OperationPlan, OpType
+from cleanname.core.models import ItemStatus, MediaItem, MediaType, Mode, OperationPlan
 from cleanname.core.structural import (
     ALL_SHORTCUTS,
     ActionCategory,
@@ -17,7 +17,6 @@ from cleanname.core.structural import (
 from cleanname.ui.actions_view import ActionsView
 from cleanname.ui.main_window import VIEW_ACTIONS, VIEW_FILES, VIEW_SIZES, VIEWS, MainWindow
 from cleanname.ui.structural_banner import pending_text
-from helpers import wait_worker
 from test_source_navigation import HEAT, _select, _window, lib  # noqa: F401
 from test_structural import R, op
 

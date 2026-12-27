@@ -9,11 +9,10 @@ from pathlib import Path
 
 from cleanname.core import fastwalk
 from cleanname.core.config import Settings
-from cleanname.core.models import NO_DATE, MediaItem, Mode
+from cleanname.core.models import MediaItem, Mode
 from cleanname.core.scanner import ScanResult, SkippedEntry, _Scanner, _sort_key, birthtime_ns, scan
 from cleanname.core.session import Session
 from cleanname.ui.main_window import MainWindow
-from helpers import wait_worker
 
 DUNE = "Dune.2021.2160p.BluRay-GRP"
 HEAT = "Heat.1995.1080p.BluRay-GRP"

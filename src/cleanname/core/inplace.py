@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from cleanname.core.analysis import is_generic_folder, sidecar_name_for
+from cleanname.core.analysis import is_generic_folder
 from cleanname.core.associations import SUBS_FOLDERS, associate, language_from_name, link_sidecar
 from cleanname.core.classify import (
     WARN_PLEXIGNORE, classify_item, detect_extra, known_extensions, parser_inputs)

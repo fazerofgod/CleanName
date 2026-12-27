@@ -8,8 +8,8 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 
 from cleanname.ui import folder_picker
-from cleanname.ui.main_window import SOURCE_DROPS, VIEW_FILES, MainWindow
-from test_launch_and_drops import DUNE, _drop_file, _idle, _lib, _window
+from cleanname.ui.main_window import SOURCE_DROPS, MainWindow
+from test_launch_and_drops import _drop_file, _idle, _lib, _window
 
 CTRL = Qt.KeyboardModifier.ControlModifier
 
@@ -52,7 +52,6 @@ def test_successive_drops_are_appended(qtbot, tmp_path: Path) -> None:
     assert win._source == (SOURCE_DROPS, None) and win.central.currentWidget() is win.views
     sources = {i.source for i in win.session.items if i.origin is None}
     assert {first, second} <= sources
-    shown = {win.proxy.mapToSource(win.proxy.index(r, 0)).internalPointer() for r in range(win.proxy.rowCount())}
     files = {n.item.source for n in _all_nodes(win) if n.item is not None}
     assert {first, second} <= files
 

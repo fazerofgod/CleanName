@@ -11,7 +11,7 @@ from cleanname.core.formatting import apply_word_separator
 from cleanname.core.history import HistoryStore
 from cleanname.core.library import LibraryIndex
 from cleanname.core.models import (
-    ExtraCategory, ExtraInfo, ExtraScope, MediaType, Mode, ReleaseInfo, SidecarInfo,
+    ExtraCategory, ExtraInfo, ExtraScope, MediaType, Mode, ReleaseInfo,
 )
 from cleanname.core.plex import build_episode_target, build_extra_target, build_movie_target
 from cleanname.core.session import Session

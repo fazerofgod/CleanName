@@ -37,7 +37,6 @@ from cleanname.core.library_index import FolderIndex
 from cleanname.core.user_edits import SavedEdit, UserEditsStore
 from cleanname.core.models import (
     ExtraCategory,
-    FileRole,
     ItemStatus,
     MediaItem,
     MediaType,
@@ -78,7 +77,6 @@ STAGE_UPDATING = "Updating list"
 STAGE_SAVING = "Saving cache"
 
 _TOGGLEABLE = (ItemStatus.READY, ItemStatus.REVIEW)
-_SIDECAR_ROLES = (FileRole.SUBTITLE, FileRole.METADATA, FileRole.IMAGE)
 
 
 def _nfc(text: str) -> str:
