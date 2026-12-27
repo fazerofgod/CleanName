@@ -136,6 +136,13 @@ Prérequis : Python 3.12 « universal2 » (installeur python.org) et Rosetta (po
 - Sans identité Developer ID, les `.dmg` sont signés « ad hoc » et non notarisés (un `Lisez-moi.txt` dans l'image explique l'ouverture). Avec elle, ils sont notarisés automatiquement.
 - `publish_release.sh` vérifie `gh`, le dépôt (`REPO` dans `app.conf`), le `CHANGELOG.md` (section `## [X.Y.Z] - AAAA-MM-JJ`, reprise comme notes de version), lance les tests, construit les deux images, écrit `SHA256SUMS.txt`, puis crée le tag `v<version>` et la release (`CleanName-v<version>-arm64.dmg`, `-x86_64.dmg`). Il refuse de continuer si le dépôt contient des modifications non commitées étrangères à la release : il ne commite jamais ces fichiers.
 
+## Mises à jour
+
+Au lancement (au plus une fois par jour), CleanName demande à GitHub si une version plus récente est publiée ; rien d'autre n'est envoyé. Se désactive dans Settings > General (« Check for updates at launch »). Help > « Check for Updates… » vérifie à la demande. Rien n'est installé sans votre accord (« Install and Restart », « Release Notes » ou « Later »).
+
+- **Application (.app)** : le `.dmg` de votre architecture est téléchargé, vérifié avec `SHA256SUMS.txt`, puis l'application est remplacée après sa fermeture et rouverte (l'ancienne est restaurée en cas d'échec, journal `update.log`). Si son dossier n'est pas modifiable, le `.dmg` est simplement ouvert dans le Finder.
+- **Depuis les sources** : `git pull --ff-only`, seulement si le dépôt est propre et la branche suivie ; sinon, un message demande de le faire à la main.
+
 ## Tests
 
 ```

@@ -134,6 +134,8 @@ class PreferencesDialog(QDialog):
         note.setWordWrap(True)
         form.addRow(self.startup_verify_check)
         form.addRow(note)
+        self.update_check = QCheckBox("Check for updates at launch")
+        form.addRow(self.update_check)
         return page
 
     def _naming_tab(self) -> QWidget:
@@ -289,6 +291,7 @@ class PreferencesDialog(QDialog):
     # -- model <-> widgets -------------------------------------------------------------------
     def _load(self, s: Settings) -> None:
         self.startup_verify_check.setChecked(s.verify_shortcuts_on_startup)
+        self.update_check.setChecked(s.check_for_updates)
         self.case_combo.setCurrentIndex(max(0, self.case_combo.findData(s.clean.title_case)))
         self.separator_combo.setCurrentIndex(
             max(0, self.separator_combo.findData(s.clean.word_separator)))
@@ -327,6 +330,7 @@ class PreferencesDialog(QDialog):
         """Copy of the settings with the dialog's values (valid only when there is no error)."""
         s = copy.deepcopy(self._original)
         s.verify_shortcuts_on_startup = self.startup_verify_check.isChecked()
+        s.check_for_updates = self.update_check.isChecked()
         s.clean.title_case = self.case_combo.currentData()
         s.clean.word_separator = self.separator_combo.currentData()
         s.clean.portable_names = self.portable_check.isChecked()

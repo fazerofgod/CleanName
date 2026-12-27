@@ -37,7 +37,7 @@ def window(dl: Path, qtbot) -> MainWindow:
 
 def _idle(window: MainWindow, qtbot) -> None:
     qtbot.waitUntil(lambda: not window.is_busy, timeout=30000)
-    qtbot.waitUntil(lambda: not window._plan_stale, timeout=30000)  # the plan is checked after the rows
+    qtbot.waitUntil(lambda: not window._plan_stale and not window._queued_drops, timeout=30000)  # plan and drops follow the rows
 
 
 def _load(window: MainWindow, qtbot, dl: Path) -> None:
@@ -399,7 +399,7 @@ def test_apply_disabled_while_analyzing(window: MainWindow, qtbot, dl: Path) -> 
         window.reanalyze()
         assert window.is_busy
         assert not window.apply_button.isEnabled() and not window.act_apply.isEnabled()
-        window.apply()  # ignored while busy
+        window.apply()  # queued while busy
         assert not window._executing
     _idle(window, qtbot)
     assert window.apply_button.isEnabled()
@@ -424,7 +424,7 @@ def test_actions_disabled_while_analyzing(window: MainWindow, qtbot, dl: Path, t
         assert not window.model.flags(window.model.index(0, 0)) & Qt.ItemFlag.ItemIsEditable \
             if window.model.rowCount() else True
         before = len(window.session.items)
-        window.add_paths([tmp_path])  # ignored while busy
+        window.add_paths([tmp_path])  # queued while busy
         _drop(window, [tmp_path])
     _idle(window, qtbot)
     assert window.act_add_files.isEnabled() and len(window.session.items) >= before

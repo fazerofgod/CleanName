@@ -213,6 +213,7 @@ class Settings:
     rename_presets: dict[str, list[dict]] = field(default_factory=dict)
     bookmarks: list[str] = field(default_factory=list)  # folders re-scanned by "Verify"
     verify_shortcuts_on_startup: bool = True  # quietly look for new items in the shortcuts at launch
+    check_for_updates: bool = True  # quietly ask GitHub for a newer release at launch, once a day
 
 
 def _type_ok(value: Any, tp: Any) -> bool:

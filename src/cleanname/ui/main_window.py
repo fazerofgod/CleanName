@@ -9,6 +9,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import dataclasses
+import functools
 import html
 import logging
 import os
@@ -69,6 +70,7 @@ from cleanname.core.models import ItemStatus, MediaItem, MediaType, OpState
 from cleanname.core.scanner import ScanResult
 from cleanname.core.session import RowNode, Session, VerifyResult, count_files, current_paths, is_pending_batch
 from cleanname.ui.finder import reveal_in_finder
+from cleanname.ui.gc_guard import install_gui_thread_gc
 from cleanname.core.shortcut_state import (
     ShortcutRecord,
     load_shortcut_state,
@@ -118,6 +120,7 @@ from cleanname.ui.table_model import (
 )
 from cleanname.ui import folder_picker
 from cleanname.ui.ui_state import load_ui_state, save_ui_state, ui_state_path
+from cleanname.ui.update_ui import Updater
 from cleanname.ui.sizes_view import SizesView
 from cleanname.ui.widgets import CentralArea, ControlButton, DropZone, FooterBar, ItemTreeView, LoadBar, NoticePane
 from cleanname.ui import style
@@ -155,7 +158,7 @@ _HISTORICAL_COLUMNS = [COL_ORIGINAL, COL_TRANSFORMED, COL_CONTENT, COL_STATUS, C
 _DEFAULT_SORT = (COL_ADDED, "desc")  # files view: newest first
 # settings that change neither a name nor the analysis of listed items (launch, Apply, cleanup, next scan)
 _NO_REANALYSIS = frozenset({
-    "verify_shortcuts_on_startup", "default_mode", "execution", "cleanup", "scan.max_depth",
+    "verify_shortcuts_on_startup", "check_for_updates", "default_mode", "execution", "cleanup", "scan.max_depth",
     "scan.max_items", "scan.follow_symlinks", "scan.include_hidden", "scan.exclude_patterns",
 })
 
@@ -364,6 +367,7 @@ class MainWindow(QMainWindow):
         self._build_menus()
         self._build_dock()
         self._build_status_bar()
+        install_gui_thread_gc()  # before any thread: no collection off the GUI thread
         self._start_worker()
         self._start_index_worker()
         self._start_volume_monitor()
@@ -523,6 +527,7 @@ class MainWindow(QMainWindow):
         self.act_history = self._action("History…", self.show_history, "Ctrl+Shift+H")
         self.act_open_error_log = self._action("Open Error Log", self.open_error_log)
         self.act_show_logs = self._action("Show Logs in Finder", self.show_logs_in_finder)
+        self.act_check_updates = self._action("Check for Updates…", lambda: self.updater.check())
         self.act_quit = self._action("Quit CleanName", self._quit, "Ctrl+Q", role=QAction.MenuRole.QuitRole)
 
         self.view_group = QActionGroup(self)
@@ -656,6 +661,8 @@ class MainWindow(QMainWindow):
         self._add_filter_submenu(filter_menu, "Type", TYPE_FILTERS, self.type_combo)
         self._add_filter_submenu(filter_menu, "Status", STATUS_FILTERS, self.status_combo)
         help_menu = bar.addMenu("Help")
+        help_menu.addAction(self.act_check_updates)
+        help_menu.addSeparator()
         help_menu.addAction(self.act_show_logs)
         help_menu.addAction(self.act_open_error_log)
 
@@ -2267,6 +2274,14 @@ class MainWindow(QMainWindow):
         self._update_actions()  # Apply stays available while it runs
         self.worker.verify(bookmarks)
 
+    @functools.cached_property
+    def updater(self) -> Updater:
+        return Updater(self)
+
+    def run_startup_update_check(self) -> None:
+        if not self._closed:
+            self.updater.check_at_startup(self._state)
+
     def run_startup_verify(self) -> bool:
         """Quietly look for new items in the shortcuts (index walk, UI stays free) if the setting is on."""
         if (self._closed or self._startup_check or not self.settings.verify_shortcuts_on_startup
@@ -3232,6 +3247,8 @@ class MainWindow(QMainWindow):
             return
         if not self._closed:
             self._closed = True
+            if "updater" in self.__dict__:
+                self.updater.cancel.set()
             self._check_queue.clear()
             self._check_overlay.clear()
             self._clear_waiting_drop()
@@ -3295,6 +3312,7 @@ def run_gui(argv: list[str], *, diagnostics: bool | None = None) -> int:
     QTimer.singleShot(300, window.run_startup_verify)  # once the window is up
     if diagnostics:  # real launch only (tests keep their imports lazy)
         QTimer.singleShot(600, _warm_up_parser)
+        QTimer.singleShot(2000, window.run_startup_update_check)
     watchdog = None
     if diagnostics:
         install_excepthook()
