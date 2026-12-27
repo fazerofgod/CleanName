@@ -7,6 +7,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Non publié]
 
 ### Fixed
+- Garbage collection runs on the GUI thread only (`ui/gc_guard.py`): a collection on a worker thread walked
+  widget wrappers and could crash or leave the window busy forever.
+- A cancelled re-analysis keeps manual names, ignores and overrides; the plan is re-checked.
+- Cancel works during Undo; a later Undo resumes without redoing what was already restored.
+- Undo Selected Batch builds its plan off the UI thread (no freeze on network volumes).
 - Cross-volume move (`fsops.copy_verify_move`): a source modified during the copy (size or mtime changed) is
   refused and left intact; when the source cannot be removed after the copy, the copy is removed so no duplicate
   is left behind.
@@ -21,6 +26,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   ZWJ/ZWNJ are kept.
 
 ### Added
+- Update check against the GitHub releases (daily at launch, Settings > Check for updates at launch;
+  Help > Check for Updates…): the packaged app downloads and verifies (SHA256) the .dmg, swaps itself after quit
+  and restores the previous version on failure; from source, `git pull --ff-only` on a clean checkout.
+- Apply shows how many pending changes are hidden by the filters; "No match" state with Clear filters.
+- Footer: Undo button after an Apply, clickable status counters (zeros hidden); Apply problems grouped by cause
+  with Select; empty states with Refresh / Add Folder; Naming Format, Empty Quarantine and logs in the menu bar.
 - Accessibility: painted buttons and segments expose their text (or tooltip) to VoiceOver; status cells, shortcut
   items (offline, "N to rename") and the sizes view (chart and list rows) have accessible text; explicit tab
   order shortcuts → table → details.
@@ -29,6 +40,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Dead `core/availability.py`, the old `scripts/build_app.sh` and the empty `src/cleanname/.py`.
 
 ### Changed
+- "Refresh" wording everywhere (was Verify / Re-analyze); "Clear List" (was "Clear selection"); banner reads
+  "N folder moves / merges to review".
+- Settings that do not affect names no longer re-analyse; Apply counts cached; search debounced (150 ms);
+  history files cached by mtime and size.
+- `ruff` added to the dev dependencies.
 - `core/library_index.LibraryIndex` renamed `FolderIndex` (`core/library.LibraryIndex` is the in-memory matcher).
 - Root launchers renamed: `_Run_CleanName.command` (was `CleanName.command`), `_Build_CleanName.command`,
   `_AppleSign_CleanName.command`; `publish_CleanName.command` replaced by `_PushGit_CleanName.command`
