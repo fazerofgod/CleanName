@@ -188,3 +188,27 @@ def test_review_is_held_with_its_group_and_folders(tmp_path: Path) -> None:
 def test_cli_import_does_not_load_qt() -> None:
     code = "import sys, cleanname.cli; sys.exit(any(m.startswith('PySide6') for m in sys.modules))"
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
+
+
+def test_interrupted_undo_can_be_finished(tmp_path: Path, monkeypatch) -> None:
+    make_tree(tmp_path / "d", ["a.mkv", "b.mkv", "c.mkv"])
+    before = _names(tmp_path / "d")
+    store, settings = HistoryStore(), Settings()
+    d = tmp_path / "d"
+    batch = execute(_plan(*((d / f"{n}.mkv", d / f"{n}2.mkv") for n in "abc")), settings, history=store).batch_id
+    real, calls = BatchJournal.record_op, []
+
+    def crash(self, op, **kwargs):
+        calls.append(op)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return real(self, op, **kwargs)
+
+    monkeypatch.setattr(BatchJournal, "record_op", crash)
+    with pytest.raises(KeyboardInterrupt):
+        execute(store.build_undo_plan(batch, settings), settings, history=store, kind="undo", undo_of=batch)
+    monkeypatch.setattr(BatchJournal, "record_op", real)
+    report = execute(store.build_undo_plan(batch, settings), settings, history=store, kind="undo", undo_of=batch)
+    assert report.summary()["done"] == 1 and report.summary()["skipped"] == 0
+    assert _names(tmp_path / "d") == before
+    assert store.is_undone(batch)

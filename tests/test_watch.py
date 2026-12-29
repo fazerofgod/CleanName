@@ -105,7 +105,7 @@ def test_needs_the_grace_delay_and_two_looks(bench: Bench) -> None:
 
 
 @pytest.mark.parametrize("extra", [f"{MOVIE}/x.mkv.part", f"{MOVIE}/sub/x.!qB", f"{MOVIE}.part",
-                                   f"{MOVIE}/x.crdownload"])
+                                   f"{MOVIE}/x.crdownload", f"{MOVIE}/x.mkv.!ut", f"{MOVIE}/x.mkv.bc!"])
 def test_partial_names_block_the_entry(bench: Bench, extra: str) -> None:
     bench.make(f"{MOVIE}/{MOVIE}.mkv", extra)
     before = snapshot_tree(bench.folder)

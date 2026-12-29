@@ -18,7 +18,7 @@ _DROPPED_PUNCT = re.compile(r"['’‘`.,:;!?\"“”\-–—]")
 
 
 _COLLECTION = re.compile(r"^.+[ .]collection$", re.IGNORECASE)
-DATE_PREFIX = re.compile(r"^(\d{4}(?:-\d{2}-\d{2})?) - (?=.)")
+_DATE_PREFIX = re.compile(r"^((\d{4})(?:-\d{2}-\d{2})?) - (?=.)")
 
 
 def is_collection_name(name: str) -> bool:
@@ -26,9 +26,21 @@ def is_collection_name(name: str) -> bool:
     return bool(_COLLECTION.match(name))
 
 
+def split_date_prefix(name: str) -> tuple[str | None, str]:
+    """``1981 - Title (1981)`` -> ``("1981", "Title (1981)")``. ``2001 - A Space Odyssey (1968)`` has no
+    prefix: the release year of the folder tells them apart (one year of tolerance)."""
+    m = _DATE_PREFIX.match(name)
+    if m is None:
+        return None, name
+    year = parse_library_folder_name(name[m.end():]).year
+    if year is not None and abs(year - int(m[2])) > 1:
+        return None, name
+    return m[1], name[m.end():]
+
+
 def folder_title_name(path: Path) -> str:
     """Name of a film folder as it must be parsed: inside a collection, without its date prefix."""
-    return DATE_PREFIX.sub("", path.name) if is_collection_name(path.parent.name) else path.name
+    return split_date_prefix(path.name)[1] if is_collection_name(path.parent.name) else path.name
 
 
 @dataclass(slots=True)
@@ -145,7 +157,7 @@ class LibraryIndex:
         index = cls.from_folder_names([n for n in movies if n not in found], shows)
         for coll in found:
             for name in _scan_root(str(Path(roots.movies) / coll), "movies", warnings):
-                entry = parse_library_folder_name(DATE_PREFIX.sub("", name))
+                entry = parse_library_folder_name(split_date_prefix(name)[1])
                 entry.folder_name, entry.parent = name, coll
                 index.movies.append(entry)
         index.collections = found

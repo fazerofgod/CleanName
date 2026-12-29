@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import pairwise
 
 from cleanname.core.config import Settings
 from cleanname.core.film_info import FilmInfo
@@ -41,6 +42,8 @@ _NUMBERED = re.compile(
     rf"|{_NUMBER})(?:\s*[:\-–]\s.*)?$")
 _SUBTITLE = re.compile(
     r"\s+(?:and\s+the|and|et\s+les|et\s+le|et\s+la|et\s+l['’]|à)(?:\s+|(?<=['’]))|\s*:\s*|\s+[-–]\s+", re.IGNORECASE)
+#: longest gap between two films grouped only because their titles start alike ("X and the ...")
+MAX_YEAR_GAP = 20
 _MINOR = frozenset({"the", "a", "an", "le", "la", "les", "un", "une", "of", "de", "du", "des", "l", "d",
                     "and", "et", "mr", "mrs"})
 
@@ -135,12 +138,15 @@ def assign(films: list[Film], existing: Iterable[str], settings: Settings) -> di
     # who claims which name base (sequels): distinct films, at least one with a marker
     members: dict[str, set] = {}
     marked: set[str] = set()
+    loose: dict[str, list[int | None]] = {}  # base -> years, when only "X and ..." titles claim it
     for f in films:
         for base, mark in _bases(f.title):
             if (key := lookup(base)) is not None:
                 members.setdefault(key, set()).add(title_key(f.title))
                 if mark:
                     marked.add(key)
+                loose.setdefault(key, []).append(
+                    f.year if re.match(r"\s*(?:and|et)\b", f.title[len(base):], re.IGNORECASE) else None)
 
     # folders named by an override or by metadata: a title that fits one joins it
     named: set[str] = set()
@@ -181,6 +187,12 @@ def assign(films: list[Film], existing: Iterable[str], settings: Settings) -> di
                 out[f.key].review = unsure
                 continue
             base = max(options, key=lambda o: (len(members[lookup(o[0])]), -len(o[0])))[0]
+            dates = loose[lookup(base)]
+            if not known and None not in dates:
+                dates = sorted(dates)
+                if any(b - a > MAX_YEAR_GAP for a, b in pairwise(dates)):
+                    out[f.key].review = "similar titles, but years far apart"
+                    continue
         name = folder_name(base, settings)
         if name is None:
             out[f.key].review = "unusable collection name"

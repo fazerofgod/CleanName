@@ -30,7 +30,7 @@ Settings > General > Collections, ou en ligne de commande :
 
 La saga ou le studio vient, dans l'ordre, de vos corrections, du `.nfo` (`<set>`, `<studio>`, `<premiered>`), du cache TMDB, puis des noms de fichiers (suites numérotées, « Harry Potter and… »).
 
-Restent à vérifier, sans déplacement vers une collection : une saga dont un seul film est présent, deux films de même titre et d'années différentes, un studio inconnu, une date absente en tri par date.
+Restent à vérifier, sans déplacement vers une collection : une saga dont un seul film est présent, deux films de même titre et d'années différentes, un studio inconnu, une date absente en tri par date, des titres au même début mais séparés de plus de 20 ans (« Snow White and… » 1937 et 2012).
 
 Un film déjà rangé dans un dossier `… Collection` n'en est pas sorti par le mode sur place.
 

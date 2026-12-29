@@ -12,7 +12,14 @@ from cleanname.core import tmdb
 from cleanname.core.analysis import analyze_items, make_context
 from cleanname.core.config import Settings, tmdb_token
 from cleanname.core.inplace import analyze_plex
-from cleanname.core.models import ItemStatus, MediaItem, Mode, OperationPlan
+from cleanname.core.models import (
+    FileRole,
+    ItemStatus,
+    MediaItem,
+    MediaType,
+    Mode,
+    OperationPlan,
+)
 from cleanname.core.parsing import get_parser
 from cleanname.core.planner import PlanCancelled, build_plan, protected_dirs_for
 from cleanname.core.rename_rules import Rule
@@ -89,6 +96,9 @@ def hold_review(result: PlanResult) -> list[MediaItem]:
             related.setdefault(key, []).append(item)
     held: set[str] = set()
     todo = [i for i in items if i.status is ItemStatus.REVIEW]
+    # ORGANIZE has no groups: the extras found in or under the folder of a held movie wait with it
+    folders = {i.source.parent for i in todo if i.role is FileRole.VIDEO and not i.is_dir}
+    todo += [i for i in items if i.media_type is MediaType.EXTRA and folders & set(i.source.parents)]
     while todo:
         item = todo.pop()
         if item.id in held:

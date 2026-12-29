@@ -190,3 +190,28 @@ def test_override_no_info_and_missing_year(tmp_path: Path) -> None:
     files = {"dl/Shrek.mkv": "", "dl/Shrek 2.mkv": ""}
     # held for review: exactly what happens without collections
     run(tmp_path / "noyear", files, cfg(sort="date"), {"dl/Shrek/Shrek.mkv", "dl/Shrek 2/Shrek 2.mkv"})
+
+
+def test_organize_extras_wait_with_their_held_film(tmp_path: Path) -> None:
+    from cleanname.core.pipeline import hold_review
+
+    source, library = tmp_path / "dl", tmp_path / "lib"
+    library.mkdir()
+    write(source, {"Heat.1995.1080p/Heat.1995.1080p.mkv": "film", "Heat.1995.1080p/Heat.1995.1080p.en.srt": "s",
+                   "Heat.1995.1080p/Extras/Making.of.mkv": "bonus", "Alien.1979.1080p/Alien.1979.1080p.mkv": "a",
+                   "Alien.1979.1080p/Alien.1979.1080p.nfo": nfo(studio="A24")})
+    settings = cfg("distributor")
+    settings.roots.movies = str(library)
+    result = make_plan([source], settings, Mode.ORGANIZE)
+    hold_review(result)
+    moved = {o.source.name for o in result.plan.selected_ops()}
+    assert "Alien.1979.1080p.mkv" in moved
+    assert not moved & {"Heat.1995.1080p.mkv", "Heat.1995.1080p.en.srt", "Making.of.mkv"}
+
+
+@pytest.mark.parametrize("mode", ["off", "sequels"])
+def test_title_starting_with_a_year_is_not_a_date_prefix(tmp_path: Path, mode: str) -> None:
+    name = "2001 - A Space Odyssey (1968)"
+    write(tmp_path / "dl", {f"Kubrick Collection/{name}/{name}.mkv": "x"})
+    plan = make_plan([tmp_path / "dl"], cfg(mode), Mode.PLEX).plan
+    assert not any(o.target.name.startswith("2001 - 2001") for o in plan.operations)

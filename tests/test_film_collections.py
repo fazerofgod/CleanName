@@ -153,3 +153,13 @@ def test_unsure_online_match_keeps_the_name_rules() -> None:
     assert out["a"].folder == out["b"].folder == "Toy Story Collection"
     assert out["a"].review is None
     assert out["c"].folder is None and out["c"].review == "several online matches"
+
+
+def test_same_start_but_years_far_apart_is_reviewed() -> None:
+    settings = cfg()
+    out = assign([Film("a", "Snow White and the Seven Dwarfs", 1937),
+                  Film("b", "Snow White and the Huntsman", 2012)], [], settings)
+    assert all(d.folder is None and "far apart" in d.review for d in out.values())
+    out = assign([Film("a", "Indiana Jones and the Last Crusade", 1989),
+                  Film("b", "Indiana Jones and the Kingdom of the Crystal Skull", 2008)], [], settings)
+    assert {d.folder for d in out.values()} == {"Indiana Jones Collection"}

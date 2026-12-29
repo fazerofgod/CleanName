@@ -382,7 +382,7 @@ class HistoryStore:
         # what an earlier, cancelled or partial, undo of this batch already put back
         restored = {(o.source, o.target) for r in self._records()
                     if r.summary.kind == KIND_UNDO and r.summary.undo_of == batch_id
-                    for o in r.ops if o.state == OpState.DONE.value}
+                    for o in (*r.ops, _interrupted_op(r, [])) if o and o.state == OpState.DONE.value}
         try:
             mode = Mode(record.summary.mode)
         except ValueError:

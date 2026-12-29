@@ -66,6 +66,8 @@ FAILED_DIR_NAME = ".cleanname-failed"
 MIN_INTERVAL, MIN_GRACE = 1.0, 5.0  # floors of the settings (tests lower them)
 LSOF_MAX_FILES, LSOF_TIMEOUT = 500, 10.0
 MAX_EVENTS, MAX_SEEN = 3000, 20000
+#: added to ``cleanup.partial_markers`` (whose value may be an older one, saved in the settings)
+PARTIAL_SUFFIXES = (".download", ".!ut", ".bc!", ".aria2", ".filepart", ".opdownload", ".td")
 _TV_TYPES = (MediaType.EPISODE, MediaType.SEASON_PACK)
 
 
@@ -191,7 +193,7 @@ def _excluded(name: str, settings: Settings) -> bool:
 
 def _is_partial(name: str, settings: Settings) -> bool:
     low = name.casefold()
-    markers = [*settings.cleanup.partial_markers, ".download"]
+    markers = [*settings.cleanup.partial_markers, *PARTIAL_SUFFIXES]
     return name.startswith(fsops.PARTIAL_PREFIX) or any(low.endswith(m.casefold()) for m in markers if m)
 
 

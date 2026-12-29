@@ -33,8 +33,8 @@ from cleanname.core.formatting import (
 )
 from cleanname.core import naming_format
 from cleanname.core.library import (
-    DATE_PREFIX, LibraryEntry, LibraryIndex, folder_title_name, is_collection_name,
-    parse_library_folder_name, title_key)
+    LibraryEntry, LibraryIndex, folder_title_name, is_collection_name, parse_library_folder_name,
+    split_date_prefix, title_key)
 from cleanname.core.models import (
     ExtraCategory,
     ExtraInfo,
@@ -716,10 +716,10 @@ def _film(run: _Run, g: _Group) -> None:
         home = place / decision.folder
     # date prefix of the film folder: the decided one; mode off (or year unknown) keeps the current one
     own = g.root or parent
-    old = DATE_PREFIX.match(own.name) if is_collection_name(own.parent.name) else None
+    old = split_date_prefix(own.name)[0] if is_collection_name(own.parent.name) else None
     prefix = decision.prefix if not decision.review else None
     if old is not None and (decision.review or not settings.collections.active):
-        prefix = old[1]
+        prefix = old
     built0 = build_movie_target(rel0, mains[0].source.suffix, roots=roots, library=library,
                                 settings=settings)
     if built0.error is not None or not built0.folders:
