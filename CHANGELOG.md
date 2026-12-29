@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Non publié]
 
+## [0.4.0] - 2026-12-29
+
 ### Fixed
 - Garbage collection runs on the GUI thread only (`ui/gc_guard.py`): a collection on a worker thread walked
   widget wrappers and could crash or leave the window busy forever.
