@@ -8,23 +8,36 @@ per operation, and every executed operation is journaled.
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import shutil
 import stat
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - not on macOS
+    fcntl = None  # type: ignore[assignment]
+
 from cleanname.core import fsops
-from cleanname.core.config import Settings
+from cleanname.core.config import Settings, app_support_dir
 from cleanname.core.history import KIND_APPLY, KIND_UNDO, PERMANENT_DELETE_NOTE, HistoryStore
 from cleanname.core.models import ConflictKind, Operation, OperationPlan, OpState, OpType
 from cleanname.core.planner import _nearest_existing, _Probe, revalidate
 
 CANCELLED = "cancelled"
 PARENT_FAILED = "parent operation did not complete"
+#: longest wait for another process (or thread) to finish moving files
+LOCK_TIMEOUT = 10.0
+LOCK_BUSY = "another CleanName is moving files; try again in a moment"
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -202,6 +215,33 @@ def _rmdir_if_empty(path: Path, report: ExecutionReport, plan: OperationPlan,
         return False
 
 
+@contextmanager
+def _apply_lock(cancel: threading.Event | None) -> Iterator[None]:
+    """Exclusive inter-process lock held while files move; OSError when it stays taken."""
+    if fcntl is None:
+        log.warning("File locking unavailable; running without the apply lock")
+        yield
+        return
+    path = app_support_dir() / "apply.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as fh:  # closing the file releases the lock
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if _cancelled(cancel) or time.monotonic() >= deadline:
+                    raise OSError(LOCK_BUSY) from None
+                time.sleep(0.1)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                    raise
+                log.warning("Cannot lock %s (%s); running without the apply lock", path, exc)
+                break
+        yield
+
+
 def execute(
     plan: OperationPlan, settings: Settings, *, history: HistoryStore,
     kind: str = KIND_APPLY, undo_of: str | None = None,
@@ -213,7 +253,20 @@ def execute(
 
     ``validated``: ``plan`` was just built with ``probe`` (shared with the caller's checks): it is
     not revalidated.
+
+    One execution at a time across processes: raises OSError, before touching anything, when
+    another one does not finish within :data:`LOCK_TIMEOUT`.
     """
+    with _apply_lock(cancel):
+        return _execute(plan, settings, history=history, kind=kind, undo_of=undo_of,
+                        progress=progress, cancel=cancel, probe=probe, validated=validated)
+
+
+def _execute(
+    plan: OperationPlan, settings: Settings, *, history: HistoryStore, kind: str,
+    undo_of: str | None, progress: Callable[[int, int, Operation], None] | None,
+    cancel: threading.Event | None, probe: _Probe | None, validated: bool,
+) -> ExecutionReport:
     pre = preflight(plan, settings, kind=kind, probe=probe, validated=validated)
     protect_memo: dict = {}
     made_dirs: set[Path] = set()
@@ -239,6 +292,10 @@ def execute(
                 mkdir_errors[op.id] = f"cannot create target folder: {exc}"
         journal.record_dirs_created(created)
         report.created_dirs = list(created)
+        journal.record_planned([
+            {"op_id": op.id, "op_type": op.op_type, "source": op.source, "target": op.target,
+             "is_dir": _is_dir(op.source), **({"meta": op.meta} if op.meta else {})}
+            for op in selected if op.id not in blocked])
 
         # d) main loop, in plan order
         stop = False

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import unicodedata
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -77,6 +78,8 @@ class BatchRecord:
     dirs_created: list[Path] = field(default_factory=list)
     dirs_removed: list[Path] = field(default_factory=list)
     footer: dict[str, Any] | None = None
+    #: intent written before the main loop (absent from older journals)
+    planned: list[OpRecord] = field(default_factory=list)
 
     @property
     def id(self) -> str:
@@ -106,6 +109,11 @@ class BatchJournal:
     def record_dirs_created(self, dirs: list[Path]) -> None:
         if dirs:
             self._write({"type": "dirs_created", "dirs": dirs})
+
+    def record_planned(self, ops: list[dict[str, Any]]) -> None:
+        """The operations about to run, in order, as ONE durable line."""
+        if ops:
+            self._write({"type": "planned", "ops": ops})
 
     def record_op(self, op: Operation, *, state: OpState, method: str = "", message: str = "",
                   signature: dict[str, int] | None = None, is_dir: bool = False) -> None:
@@ -138,6 +146,55 @@ def _parse_dt(text: str) -> datetime:
         return datetime.fromisoformat(text)
     except (TypeError, ValueError):
         return datetime.fromtimestamp(0, timezone.utc)
+
+
+def _op_record(row: dict[str, Any], state: str = "") -> OpRecord:
+    return OpRecord(
+        op_id=row.get("op_id", ""), op_type=row.get("op_type", ""),
+        source=Path(row["source"]), target=Path(row["target"]),
+        method=row.get("method", ""), state=row.get("state", state),
+        message=row.get("message", ""), signature=row.get("signature"),
+        is_dir=bool(row.get("is_dir", False)),
+        meta=row.get("meta") if isinstance(row.get("meta"), dict) else {})
+
+
+def _interrupted_op(record: BatchRecord, warnings: list[str]) -> OpRecord | None:
+    """The one operation a crashed batch may have done without journaling it, when it was done.
+
+    Every operation gets its ``op`` line before the next one starts, so only the first planned
+    one without a line can be in that window.
+    """
+    if record.footer is not None:
+        return None
+    logged = {o.op_id for o in record.ops}
+    op = next((p for p in record.planned if p.op_id not in logged), None)
+    if op is None:
+        return None
+    source_there = os.path.lexists(op.source)
+    if op.op_type == OpType.DELETE.value:
+        if not source_there:
+            warnings.append(f"{PERMANENT_DELETE_NOTE}: {op.source} (found after an interruption)")
+        return None
+    target_there = os.path.lexists(op.target)
+    if source_there and target_there and is_case_only(op.source, op.target):
+        # both spellings "exist" on a case-insensitive volume: the listing tells which one is real
+        try:
+            names = os.listdir(op.source.parent)
+        except OSError as exc:
+            warnings.append(f"cannot check the interrupted operation on {op.source}: {exc}")
+            return None
+        nfc = unicodedata.normalize
+        source_there = op.source.name in names
+        target_there = not source_there and nfc("NFC", op.target.name) in {nfc("NFC", n) for n in names}
+    if not source_there and target_there:
+        warnings.append(f"operation recovered after an interruption: {op.source} -> {op.target}")
+        return replace(op, state=OpState.DONE.value)
+    if source_there and target_there and not is_case_only(op.source, op.target):
+        warnings.append(f"interrupted operation left both paths, nothing undone for it: "
+                        f"{op.source} and {op.target}")
+    elif not source_there:
+        warnings.append(f"interrupted operation: neither {op.source} nor {op.target} exists")
+    return None
 
 
 def _remap(path: Path, dir_renames: list[tuple[Path, Path]]) -> Path:
@@ -199,6 +256,7 @@ class HistoryStore:
     def _read(self, path: Path) -> BatchRecord | None:
         header: dict[str, Any] | None = None
         ops: list[OpRecord] = []
+        planned: list[OpRecord] = []
         created: list[Path] = []
         removed: list[Path] = []
         footer: dict[str, Any] | None = None
@@ -218,13 +276,9 @@ class HistoryStore:
             if kind == "header":
                 header = row
             elif kind == "op":
-                ops.append(OpRecord(
-                    op_id=row.get("op_id", ""), op_type=row.get("op_type", ""),
-                    source=Path(row["source"]), target=Path(row["target"]),
-                    method=row.get("method", ""), state=row.get("state", ""),
-                    message=row.get("message", ""), signature=row.get("signature"),
-                    is_dir=bool(row.get("is_dir", False)),
-                    meta=row.get("meta") if isinstance(row.get("meta"), dict) else {}))
+                ops.append(_op_record(row))
+            elif kind == "planned":
+                planned.extend(_op_record(r, "planned") for r in row.get("ops", []))
             elif kind == "dirs_created":
                 created.extend(Path(d) for d in row.get("dirs", []))
             elif kind == "dirs_removed":
@@ -240,7 +294,7 @@ class HistoryStore:
             kind=header.get("kind", KIND_APPLY), mode=header.get("mode", ""),
             undo_of=header.get("undo_of"), counts=dict(counts), complete=footer is not None,
             undone=False, path=path)
-        return BatchRecord(summary, header, ops, created, removed, footer)
+        return BatchRecord(summary, header, ops, created, removed, footer, planned)
 
     def _read_cached(self) -> list[BatchRecord]:
         """Every readable journal; a file whose mtime and size are unchanged is not parsed again."""
@@ -320,6 +374,10 @@ class HistoryStore:
         """
         record = self.load_batch(batch_id)
         all_done = [o for o in record.ops if o.state == OpState.DONE.value]
+        notes: list[str] = []
+        recovered = _interrupted_op(record, notes)
+        if recovered is not None:
+            all_done.append(recovered)
         done = [o for o in all_done if o.op_type != OpType.DELETE.value]
         # what an earlier, cancelled or partial, undo of this batch already put back
         restored = {(o.source, o.target) for r in self._records()
@@ -330,6 +388,7 @@ class HistoryStore:
         except ValueError:
             mode = Mode.CLEAN
         plan = OperationPlan(mode)
+        plan.warnings.extend(notes)
         for gone in all_done:
             if gone.op_type == OpType.DELETE.value:
                 plan.warnings.append(f"{PERMANENT_DELETE_NOTE}: {gone.source}")

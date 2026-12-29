@@ -1,5 +1,6 @@
-"""Command line: ``plan`` (read-only), ``clean`` (junk-file cleanup, dry run by default),
-``restore`` (undo a cleanup batch) and ``history``."""
+"""Command line: ``plan`` (read-only), ``apply`` (plan, confirm, execute), ``undo`` (any apply or
+cleanup batch), ``clean`` (junk-file cleanup, dry run by default), ``restore`` (undo a cleanup batch)
+and ``history``."""
 
 from __future__ import annotations
 
@@ -9,8 +10,6 @@ import logging
 import sys
 from pathlib import Path
 
-from cleanname.core.analysis import analyze_items, make_context
-from cleanname.core.inplace import analyze_plex
 from cleanname.core.cleanup import (
     CleanupCandidate,
     CleanupError,
@@ -21,29 +20,39 @@ from cleanname.core.cleanup import (
     select_candidates,
 )
 from cleanname.core.config import Settings, load_settings, settings_path
-from cleanname.core.executor import execute
-from cleanname.core.history import KIND_CLEANUP, KIND_UNDO, BatchIdError, HistoryStore
+from cleanname.core.executor import ExecutionReport, execute
+from cleanname.core.history import (
+    KIND_CLEANUP,
+    KIND_EMPTY_QUARANTINE,
+    KIND_UNDO,
+    BatchIdError,
+    HistoryStore,
+)
 from cleanname.core.models import Mode, Operation, OperationPlan, to_jsonable
-from cleanname.core.parsing import get_parser
-from cleanname.core.planner import build_plan, protected_dirs_for
+from cleanname.core.pipeline import hold_review, make_plan
 from cleanname.core.rename_rules import Rule, rules_from_dicts
-from cleanname.core.scanner import ScanResult, scan
 
 log = logging.getLogger("cleanname.cli")
 _MODES = {"clean": Mode.CLEAN, "rename": Mode.RENAME, "organize": Mode.ORGANIZE, "plex": Mode.PLEX}
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="cleanname-cli", description="CleanName (read-only).")
+    parser = argparse.ArgumentParser(prog="cleanname-cli", description="CleanName: rename and organize media files.")
     sub = parser.add_subparsers(dest="command", required=True)
-    plan = sub.add_parser("plan", help="show the operations that would be performed")
-    plan.add_argument("paths", nargs="+", type=Path)
-    plan.add_argument("--mode", choices=sorted(_MODES), default=None)
-    plan.add_argument("--json", action="store_true", dest="as_json")
-    plan.add_argument("--movies-root", type=Path)
-    plan.add_argument("--tv-root", type=Path)
-    plan.add_argument("--depth", type=int)
-    plan.add_argument("--rules", type=Path, help="JSON file with rename rules")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("paths", nargs="+", type=Path)
+    common.add_argument("--mode", choices=sorted(_MODES), default=None)
+    common.add_argument("--json", action="store_true", dest="as_json")
+    common.add_argument("--movies-root", type=Path)
+    common.add_argument("--tv-root", type=Path)
+    common.add_argument("--depth", type=int)
+    common.add_argument("--rules", type=Path, help="JSON file with rename rules")
+    sub.add_parser("plan", parents=[common], help="show the operations that would be performed")
+    apply = sub.add_parser("apply", parents=[common], help="show the plan, ask, then perform it")
+    apply.add_argument("--dry-run", action="store_true", help="show the plan only, write nothing")
+    apply.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    apply.add_argument("--include-review", action="store_true",
+                       help="also apply the items that need review (and their group)")
     clean = sub.add_parser("clean", help="detect (and optionally remove) junk files; dry run by default")
     clean.add_argument("paths", nargs="+", type=Path)
     how = clean.add_mutually_exclusive_group()
@@ -59,6 +68,8 @@ def _build_parser() -> argparse.ArgumentParser:
     clean.add_argument("--report", type=Path, help="also write the JSON report to this file")
     restore = sub.add_parser("restore", help="restore a cleanup batch from the quarantine")
     restore.add_argument("batch_id")
+    undo = sub.add_parser("undo", help="undo an apply or cleanup batch")
+    undo.add_argument("batch_id")
     hist = sub.add_parser("history", help="list the history batches")
     hist.add_argument("--json", action="store_true", dest="as_json")
     return parser
@@ -222,30 +233,41 @@ def _cmd_clean(args: argparse.Namespace, settings: Settings) -> int:
     return 1 if done["errors"] else 0
 
 
+def _print_results(result: ExecutionReport, stream=None) -> None:
+    for r in result.results:
+        print(f"{r.state.value}: {r.source} -> {r.target}" + (f" ({r.message})" if r.message else ""),
+              file=stream)
+
+
 def _cmd_restore(args: argparse.Namespace, settings: Settings) -> int:
+    """``restore`` (cleanup batches only) and ``undo`` (apply and cleanup batches)."""
+    restore = args.command == "restore"
     store = HistoryStore()
     try:
         batch = store.resolve_batch(args.batch_id)
     except BatchIdError as exc:
         print(f"{exc}. Use `cleanname-cli history` to list the batch ids.", file=sys.stderr)
         return 2
-    if batch.kind != KIND_CLEANUP:
+    if restore and batch.kind != KIND_CLEANUP:
         print(f"batch {batch.id} is not a cleanup batch (kind: {batch.kind})", file=sys.stderr)
         return 2
+    if batch.kind in (KIND_UNDO, KIND_EMPTY_QUARANTINE):
+        print(f"batch {batch.id} cannot be undone (kind: {batch.kind})", file=sys.stderr)
+        return 2
     if batch.undone:
-        print(f"batch {batch.id} is already restored", file=sys.stderr)
+        print(f"batch {batch.id} is already {'restored' if restore else 'undone'}", file=sys.stderr)
         return 2
     plan = store.build_undo_plan(batch.id, settings)
     for note in plan.warnings:
         print(f"note: {note}")
     if not plan.operations:
-        print("nothing to restore")
+        print(f"nothing to {args.command}")
         return 1
     result = execute(plan, settings, history=store, kind=KIND_UNDO, undo_of=batch.id)
-    for r in result.results:
-        print(f"{r.state.value}: {r.source} -> {r.target}" + (f" ({r.message})" if r.message else ""))
+    _print_results(result)
     sm = result.summary()
-    print(f"Restored {sm['done']} file(s); skipped={sm['skipped']} failed={sm['failed']}")
+    print(f"{'Restored' if restore else 'Undone'} {sm['done']} file(s); "
+          f"skipped={sm['skipped']} failed={sm['failed']}")
     return 0 if sm["skipped"] == 0 and sm["failed"] == 0 else 1
 
 
@@ -269,12 +291,21 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="%(levelname)s: %(message)s")
     args = _build_parser().parse_args(argv)
     settings = _load_settings_readonly()
-    if args.command == "clean":
-        return _cmd_clean(args, settings)
-    if args.command == "restore":
-        return _cmd_restore(args, settings)
     if args.command == "history":
         return _cmd_history(args)
+    handler = {"clean": _cmd_clean, "restore": _cmd_restore, "undo": _cmd_restore,
+               "apply": _cmd_plan, "plan": _cmd_plan}[args.command]
+    if args.command == "plan":
+        return handler(args, settings)
+    try:
+        return handler(args, settings)
+    except OSError as exc:  # e.g. another CleanName holds the apply lock
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_plan(args: argparse.Namespace, settings: Settings) -> int:
+    """``plan`` and ``apply``."""
     if args.movies_root is not None:
         settings.roots.movies = str(args.movies_root)
     if args.tv_root is not None:
@@ -287,31 +318,10 @@ def main(argv: list[str] | None = None) -> int:
         log.warning("rename mode without --rules: nothing will change")
 
     paths = [Path(p).expanduser().absolute() for p in args.paths]
-    if mode is Mode.PLEX:  # in place: every dropped path is analysed within its parent folder
-        result = ScanResult()
-        for path in paths:
-            part = scan([path], settings, mode, existing={i.source for i in result.items})
-            for item in part.items:
-                item.scope_root = path.parent
-            result.items.extend(part.items)
-            result.skipped.extend(part.skipped)
-            result.duplicates.extend(part.duplicates)
-            result.warnings.extend(part.warnings)
-            result.limit_exceeded = result.limit_exceeded or part.limit_exceeded
-    else:
-        result = scan(paths, settings, mode)
-    for warning in result.warnings:
-        log.warning("%s", warning)
-    if result.limit_exceeded:
-        log.warning("item limit (%d) reached: scan truncated", settings.scan.max_items)
-    if mode is Mode.PLEX:
-        analyze_plex(result.items, settings, get_parser(settings.parsing.second_opinion))
-    else:
-        analyze_items(result.items, make_context(settings, mode, rules))
-    plan = build_plan(result.items, mode, settings)
-    plan.protected_dirs = protected_dirs_for(
-        sorted({i.scope_root for i in result.items if i.scope_root}, key=str) if mode is Mode.PLEX
-        else paths, settings)
+    planned = make_plan(paths, settings, mode, rules)
+    applying = args.command == "apply"
+    held = hold_review(planned) if applying and not args.include_review else []
+    result, plan = planned.scan, planned.plan
     skipped = [f"{s.path} ({s.reason})" for s in result.skipped]
 
     if args.as_json:
@@ -335,7 +345,27 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
         print(_format_text(plan, skipped))
-    return 0
+    if not applying:
+        return 0
+
+    out = sys.stderr if args.as_json else sys.stdout  # --json: stdout holds the plan only
+    for item in held:
+        print(f"held for review: {item.source}", file=out)
+    if args.dry_run:
+        return 0
+    if not plan.selected_ops():
+        print("Nothing to apply.", file=out)
+        return 0
+    if not args.yes and _ask("Proceed? [y/N] ", out).lower() not in ("y", "yes"):
+        print("Aborted. Nothing was changed.", file=out)
+        return 0
+    report = execute(plan, settings, history=HistoryStore())
+    _print_results(report, out)
+    sm = report.summary()
+    print(f"Applied {sm['done']} operation(s); skipped={sm['skipped']} failed={sm['failed']} "
+          f"(batch {report.batch_id})", file=out)
+    print(f"Undo with: cleanname-cli undo {report.batch_id}", file=out)
+    return 0 if sm["skipped"] == 0 and sm["failed"] == 0 else 1
 
 
 if __name__ == "__main__":  # pragma: no cover
