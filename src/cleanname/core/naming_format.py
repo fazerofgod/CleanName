@@ -25,7 +25,7 @@ from functools import lru_cache
 from typing import Any
 
 from cleanname.core import formatting
-from cleanname.core.config import CleanSettings, NamingSettings
+from cleanname.core.config import CleanSettings, NamingSettings, Settings
 from cleanname.core.formatting import apply_word_separator, format_edition_tag
 from cleanname.core.normalize import sanitize_component
 
@@ -99,7 +99,23 @@ PRESETS: dict[str, dict[str, Any]] = {
                       "episode_file": "{Series Title}.S{season:00}E{episode:00}"},
         "word_separator": None,
     },
+    "Season folders (Saison 01/01 - 01 - Title)": {
+        "templates": {**DEFAULTS, "season_folder": "Saison {season:00}",
+                      "episode_file": "{season:00} - {episode:00}{ - Episode Title}"},
+        "word_separator": "space",
+    },
 }
+#: short names accepted on the command line
+PRESET_ALIASES = {"seasons": "Season folders (Saison 01/01 - 01 - Title)"}
+
+
+def apply_preset(settings: Settings, name: str) -> None:
+    """Set the formats (and word separator) of the preset ``name`` (or alias) in ``settings``."""
+    data = PRESETS[PRESET_ALIASES.get(name, name)]
+    for kind, template in data["templates"].items():
+        setattr(settings.naming, kind, template)
+    if data["word_separator"] is not None:
+        settings.clean.word_separator = data["word_separator"]
 
 _NAMES = sorted(_FIXED, key=len, reverse=True)
 _NAME_RE = re.compile(
@@ -237,7 +253,8 @@ def plex_warnings(templates: Mapping[str, str]) -> list[str]:
                    "\"Show - Saison 1\").")
     ep = templates.get("episode_file", "")
     if not re.search(r"S\{season:0+\}E\{episode:0+\}", ep):
-        out.append("Plex may not recognise this episode file (expected S01E01).")
+        out.append("Plex may not recognise this episode file: Plex documents S01E01 names in "
+                   "\"Season 01\" folders.")
     return out
 
 

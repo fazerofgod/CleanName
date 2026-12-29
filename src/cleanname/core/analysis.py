@@ -44,6 +44,7 @@ from cleanname.core.plex import (
     refine_extra_scope,
 )
 from cleanname.core.rename_rules import Rule, RuleError, apply_rules
+from cleanname.core.tmdb import with_episode_titles
 
 _SIDECAR_ROLES = (FileRole.SUBTITLE, FileRole.METADATA, FileRole.IMAGE)
 _SEASON_FOLDER = SEASON_DIR_RE
@@ -159,6 +160,21 @@ def _folder_context(item: MediaItem, st: _State) -> tuple[ReleaseInfo | None, bo
             if g.season is not None:
                 base = merge_context(base, g)
     return base, parent_generic
+
+
+def _folder_year(item: MediaItem, release: ReleaseInfo, st: _State) -> int | None:
+    """Year of ``Show (1994)/Show.S01E01``: it is only on the folder of the show."""
+    base, _ = _folder_context(item, st)
+    same = base is not None and title_key(base.title or "") == title_key(release.title or "")
+    return base.year if same else None
+
+
+def show_years(items: list[MediaItem], settings: Settings) -> set[tuple[str, int | None, int]]:
+    """``(title, year, season)`` of the analysed episodes, as ORGANIZE would look them up."""
+    st = _State(make_context(settings, Mode.PLEX))
+    return {(r.title, r.year or _folder_year(i, r, st), r.season) for i in items
+            if (r := i.release) is not None and i.role is FileRole.VIDEO
+            and i.media_type is MediaType.EPISODE and r.title and r.season is not None and r.episodes}
 
 
 def _episode_key(release: ReleaseInfo, season: int | None = None,
@@ -398,7 +414,9 @@ def _propose_organize(item: MediaItem, st: _State) -> None:
             target.warnings.append(REVIEW_PREFIX + decision.review)
         _apply_target(item, target, st, bool(decision.review))
     elif item.media_type is MediaType.EPISODE:
-        target = build_episode_target(release, ext, roots=settings.roots, library=library,
+        year = None if release.year else _folder_year(item, release, st)
+        target = build_episode_target(with_episode_titles(release, settings, year), ext,
+                                      roots=settings.roots, library=library,
                                       settings=settings)
         _apply_target(item, target, st, False)
     else:

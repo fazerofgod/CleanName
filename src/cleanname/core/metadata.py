@@ -1,7 +1,7 @@
 """Metadata provider contract.
 
-No implementation exists yet (TMDB is planned for later) and nothing in this module
-performs network access. It only defines the shapes exchanged with a future provider.
+``core/tmdb.py`` implements it (opt-in). Nothing in this module performs network access; it only
+defines the shapes exchanged with a provider.
 """
 
 from __future__ import annotations

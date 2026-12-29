@@ -8,8 +8,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from cleanname.core import tmdb
 from cleanname.core.analysis import analyze_items, make_context
-from cleanname.core.config import Settings
+from cleanname.core.config import Settings, tmdb_token
 from cleanname.core.inplace import analyze_plex
 from cleanname.core.models import ItemStatus, MediaItem, Mode, OperationPlan
 from cleanname.core.parsing import get_parser
@@ -28,8 +29,11 @@ class PlanResult:
 
 
 def make_plan(paths: list[Path], settings: Settings, mode: Mode, rules: Sequence[Rule] = (), *,
-              cancel: threading.Event | None = None) -> PlanResult:
-    """Read-only plan for ``paths`` (absolute); raises PlanCancelled when ``cancel`` gets set."""
+              cancel: threading.Event | None = None, online: bool = True) -> PlanResult:
+    """Read-only plan for ``paths`` (absolute); raises PlanCancelled when ``cancel`` gets set.
+
+    ``online``: with online metadata enabled and a token, look up what the first analysis found
+    and analyse again."""
     def check() -> None:
         if cancel is not None and cancel.is_set():
             raise PlanCancelled()
@@ -52,11 +56,20 @@ def make_plan(paths: list[Path], settings: Settings, mode: Mode, rules: Sequence
         log.warning("%s", warning)
     if result.limit_exceeded:
         log.warning("item limit (%d) reached: scan truncated", settings.scan.max_items)
-    if mode is Mode.PLEX:
-        analyze_plex(result.items, settings, get_parser(settings.parsing.second_opinion), cancel=cancel)
-    else:
-        analyze_items(result.items, make_context(settings, mode, list(rules)), cancel=cancel)
-    check()
+    def analyse() -> None:
+        if mode is Mode.PLEX:
+            analyze_plex(result.items, settings, get_parser(settings.parsing.second_opinion), cancel=cancel)
+        else:
+            analyze_items(result.items, make_context(settings, mode, list(rules)), cancel=cancel)
+        check()
+
+    analyse()
+    if online and mode is not Mode.RENAME and settings.metadata.online_enabled and tmdb_token():
+        report = tmdb.lookup(result.items, settings, cancel=cancel)
+        check()
+        if report.message:
+            log.warning("%s", report.message)
+        analyse()
     plan = build_plan(result.items, mode, settings)
     plan.protected_dirs = protected_dirs_for(
         sorted({i.scope_root for i in result.items if i.scope_root}, key=str) if mode is Mode.PLEX

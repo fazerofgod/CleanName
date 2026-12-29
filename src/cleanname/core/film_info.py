@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
+from cleanname.core import tmdb
 from cleanname.core.config import Settings
 from cleanname.core.models import MediaItem
 
@@ -27,6 +28,7 @@ class FilmInfo:
     collection: str | None = None
     studios: list[str] = field(default_factory=list)
     source: str = "nfo"
+    ambiguous: bool = False  # several online matches: nothing is certain
 
 
 def film_info(video: MediaItem, linked_nfo: list[Path], settings: Settings, *,
@@ -46,13 +48,29 @@ def film_info(video: MediaItem, linked_nfo: list[Path], settings: Settings, *,
     for path in dict.fromkeys(candidates):
         info = read_nfo(path)
         if info is not None:
-            return info
+            return _completed(info, video, settings)
     return cached_info(video, settings)
 
 
+def _completed(info: FilmInfo, video: MediaItem, settings: Settings) -> FilmInfo:
+    """Fill what a partial ``.nfo`` lacks from the online cache."""
+    if info.collection and info.release_date:
+        return info
+    online = cached_info(video, settings)
+    if online is None or online.ambiguous:
+        return info
+    if (not info.collection and online.collection) or (not info.studios and online.studios):
+        info.source = online.source
+    info.collection = info.collection or online.collection
+    info.release_date = info.release_date or online.release_date
+    info.year = info.year or online.year
+    info.studios = info.studios or online.studios
+    return info
+
+
 def cached_info(video: MediaItem, settings: Settings) -> FilmInfo | None:
-    """Fallback source (an online metadata cache may plug in here)."""
-    return None
+    """Fallback source: the local cache of the online lookup (never the network)."""
+    return tmdb.cached_film(video.release, settings)
 
 
 def read_nfo(path: Path) -> FilmInfo | None:

@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from cleanname.core import cleanup_rules as _rules
-from cleanname.core.config import Settings
+from cleanname.core.config import Settings, save_tmdb_token, tmdb_token
 from cleanname.core.cleanup_view import CATEGORY_TITLES
 from cleanname.core.parsing import NeureleaseParser
 from cleanname.ui import style
@@ -146,7 +146,30 @@ class PreferencesDialog(QDialog):
         rows.addRow("Group movies", self.collection_mode_combo)
         rows.addRow("Order", self.collection_sort_combo)
         form.addRow(group)
+        form.addRow(self._online_group())
         return page
+
+    def _online_group(self) -> QGroupBox:
+        group = QGroupBox("Online metadata (TMDB)")
+        rows = QFormLayout(group)
+        self.online_check = QCheckBox("Allow online lookups")
+        self.token_edit = QLineEdit()
+        self.token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.token_edit.setPlaceholderText(
+            "A token is saved (type to replace it)" if tmdb_token() else "API read access token (v4)")
+        self.forget_token_check = QCheckBox("Forget the saved token")
+        self.language_edit = QLineEdit()
+        self.language_edit.setMaximumWidth(120)
+        self.titles_check = QCheckBox("Replace episode titles")
+        rows.addRow(self.online_check)
+        rows.addRow("Token", self.token_edit)
+        rows.addRow("", self.forget_token_check)
+        rows.addRow("Language", self.language_edit)
+        rows.addRow(self.titles_check)
+        notice = QLabel("This product uses the TMDB API but is not endorsed or certified by TMDB.")
+        notice.setWordWrap(True)
+        rows.addRow(notice)
+        return group
 
     def _naming_tab(self) -> QWidget:
         page = QWidget()
@@ -305,6 +328,9 @@ class PreferencesDialog(QDialog):
         for combo, value in ((self.collection_mode_combo, s.collections.mode),
                              (self.collection_sort_combo, s.collections.sort)):
             combo.setCurrentIndex(max(0, combo.findData(value)))
+        self.online_check.setChecked(s.metadata.online_enabled)
+        self.language_edit.setText(s.metadata.language)
+        self.titles_check.setChecked(s.metadata.replace_episode_titles)
         self.case_combo.setCurrentIndex(max(0, self.case_combo.findData(s.clean.title_case)))
         self.separator_combo.setCurrentIndex(
             max(0, self.separator_combo.findData(s.clean.word_separator)))
@@ -346,6 +372,9 @@ class PreferencesDialog(QDialog):
         s.check_for_updates = self.update_check.isChecked()
         s.collections.mode = self.collection_mode_combo.currentData()
         s.collections.sort = self.collection_sort_combo.currentData()
+        s.metadata.online_enabled = self.online_check.isChecked()
+        s.metadata.language = self.language_edit.text().strip() or s.metadata.language
+        s.metadata.replace_episode_titles = self.titles_check.isChecked()
         s.clean.title_case = self.case_combo.currentData()
         s.clean.word_separator = self.separator_combo.currentData()
         s.clean.portable_names = self.portable_check.isChecked()
@@ -372,5 +401,13 @@ class PreferencesDialog(QDialog):
         return s
 
     def accept(self) -> None:
-        if not self.validation_error():
-            super().accept()
+        if self.validation_error():
+            return
+        text = self.token_edit.text().strip()
+        if text or self.forget_token_check.isChecked():
+            try:
+                save_tmdb_token(text)  # its own file, never the settings
+            except OSError as exc:
+                self.error_label.setText(f"Could not save the token: {exc.strerror}")
+                return
+        super().accept()

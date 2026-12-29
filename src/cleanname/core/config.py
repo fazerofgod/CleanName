@@ -110,6 +110,45 @@ class ExecutionSettings:
 @dataclass(slots=True)
 class MetadataSettings:
     online_enabled: bool = False
+    language: str = "fr-FR"
+    replace_episode_titles: bool = False
+
+
+ENV_TMDB_TOKEN = "CLEANNAME_TMDB_TOKEN"
+
+
+def _tmdb_token_path() -> Path:
+    return app_support_dir() / "tmdb_token"
+
+
+def tmdb_token() -> str:
+    """The TMDB v4 token: environment variable, else its own file; "" when there is none.
+    Never part of the settings, never logged."""
+    text = os.environ.get(ENV_TMDB_TOKEN, "").strip()
+    if not text:
+        try:
+            text = _tmdb_token_path().read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return ""
+    return text
+
+
+def save_tmdb_token(text: str) -> None:
+    """Atomically store the token readable by the user only; empty removes the file."""
+    path = _tmdb_token_path()
+    text = text.strip()
+    if not text:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".tmdb_token.")  # created 0600
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 @dataclass(slots=True)

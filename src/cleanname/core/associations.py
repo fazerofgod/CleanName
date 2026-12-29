@@ -158,6 +158,9 @@ def associate(items: list[MediaItem]) -> None:
         # b) <F>/Subs/*.srt with exactly one video in F
         if parent.name.casefold() in SUBS_FOLDERS:
             candidates = by_dir.get(parent.parent, [])
+            # several videos (episodes): only the one the subtitle is named after
+            named = [v for v in candidates if _key(v.source.stem) in (_key(stem), _key(base))]
+            candidates = named or candidates
             if len(candidates) == 1:
                 lang = info.lang or language_from_name(stem)
                 _link(item, candidates[0], SidecarInfo(lang=lang, flags=info.flags), "b", CONF_SUBS_FOLDER)

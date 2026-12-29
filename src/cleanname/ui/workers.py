@@ -14,6 +14,7 @@ from pathlib import Path
 from PySide6.QtCore import QFileSystemWatcher, QObject, Qt, QThread, QTimer, Signal, Slot
 
 from cleanname.core import volume_state, volumes
+from cleanname.core import tmdb
 from cleanname.core.cleanup import CleanupReport, quarantine_roots, list_quarantine
 from cleanname.core.history import HistoryStore
 from cleanname.core.library_index import IndexResult, FolderIndex
@@ -112,6 +113,8 @@ class AnalysisWorker(QObject):
 
     _request_add = Signal(object, bool, object)
     _request_reanalyze = Signal()
+    _request_lookup = Signal()
+    lookup_finished = Signal(object)  # tmdb.LookupReport
     _request_verify = Signal(object)
     _request_apply = Signal(object, object, object)
     _request_undo = Signal(object)
@@ -150,6 +153,7 @@ class AnalysisWorker(QObject):
         self._latest_gen = 0  # newest plan generation wanted (written by the UI thread, read here)
         self._request_add.connect(self._run_add)
         self._request_reanalyze.connect(self._run_reanalyze)
+        self._request_lookup.connect(self._run_lookup)
         self._request_verify.connect(self._run_verify)
         self._request_apply.connect(self._run_apply)
         self._request_undo.connect(self._run_undo)
@@ -192,6 +196,11 @@ class AnalysisWorker(QObject):
     def reanalyze(self) -> None:
         self._cancel.clear()
         self._post(self._request_reanalyze, )
+
+    def look_up_online(self) -> None:
+        """Fill the online metadata cache for the list, then analyse it again."""
+        self._cancel.clear()
+        self._post(self._request_lookup)
 
     def verify(self, bookmarks: list[str] | None = None) -> None:
         """Verify ``bookmarks`` (None: all of them)."""
@@ -556,6 +565,24 @@ class AnalysisWorker(QObject):
             self._finish(not ok, plan_stale=True)  # cancelled: a mix of old and new proposals
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The analysis", exc)
+
+    @Slot()
+    @_user_task
+    def _run_lookup(self) -> None:
+        try:
+            phase = "Looking up online"
+            self._emit_progress(0, 0, phase, force=True)
+            report = tmdb.lookup(self.session.items, self.session.settings, cancel=self._cancel,
+                                 progress=lambda d, t: self._emit_progress(d, t, phase))
+            self.lookup_finished.emit(report)
+            ok = not self._cancel.is_set() and self.session.analyze(
+                cancel=self._cancel, progress=lambda d, t: self._emit_progress(d, t, PHASE_ANALYZE))
+            if ok:
+                self._emit_stage(PHASE_SAVING)
+                self._save_loaded_caches()
+            self._finish(not ok, plan_stale=True)
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            self._fail("The online lookup", exc)
 
     BACKFILL_CHUNK = 200  # files probed between two looks at the queue
 

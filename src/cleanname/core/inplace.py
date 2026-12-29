@@ -25,6 +25,7 @@ from cleanname.core.cleaner import looks_like_release
 from cleanname.core.config import LibraryRoots, Settings
 from cleanname.core.film_collections import REVIEW_PREFIX, Decision, Film, assign
 from cleanname.core.film_info import film_info
+from cleanname.core.tmdb import with_episode_titles
 from cleanname.core.formatting import (
     SEASON_DIR_RE,
     apply_word_separator,
@@ -905,6 +906,7 @@ def _series(run: _Run, g: _Group) -> None:
             rel.season = 0  # detected special: Season 00
         if rel.year is None and rel.title and not g.fixed:
             rel.year = run.year_hints.get((parent, title_key(rel.title)))
+        rel = with_episode_titles(rel, settings)
         built = build_episode_target(rel, v.source.suffix, roots=roots, library=library,
                                      settings=settings)
         if built.error is not None or built.filename is None:
@@ -953,7 +955,8 @@ def _series(run: _Run, g: _Group) -> None:
             # the release folder becomes the season folder only when no other group (another
             # episode folder, loose episodes) feeds the same season: else they would all collide
             # on one rename and each episode would get its own folder
-            if (season_final != g.root and not os.path.lexists(season_final)
+            # a folder cannot be renamed into itself (show folder holding loose episodes)
+            if (not season_final.is_relative_to(g.root) and not os.path.lexists(season_final)
                     and not _season_shared(run, g, ok)):
                 dirmap.add(g.root, season_final)
 

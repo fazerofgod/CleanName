@@ -66,6 +66,10 @@ def config_fingerprint(settings: Settings) -> str:
     parts["scan"] = [scan.max_depth, scan.follow_symlinks, scan.include_hidden, list(scan.exclude_patterns)]
     if settings.collections.active:  # off: fingerprints stay what they were before collections
         parts["collections"] = to_jsonable(settings.collections)
+    if settings.metadata.online_enabled:  # same: only then does the online cache change names
+        from cleanname.core import tmdb  # here: tmdb -> parsing memo -> this module
+
+        parts["metadata"] = [to_jsonable(settings.metadata), tmdb.cache_revision()]
     raw = json.dumps([CACHE_VERSION, _layout(), parts], sort_keys=True)
     return hashlib.sha1(raw.encode()).hexdigest()
 

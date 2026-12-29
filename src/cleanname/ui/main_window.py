@@ -61,7 +61,12 @@ from PySide6.QtWidgets import (
 from cleanname import __version__
 from cleanname.core import naming_format, volume_state, volumes
 from cleanname.core.cleanup import CleanupReport
-from cleanname.core.config import Settings, load_settings, save_settings
+from cleanname.core.config import (
+    Settings,
+    load_settings,
+    save_settings,
+    tmdb_token,
+)
 from cleanname.core.executor import ExecutionReport
 from cleanname.core.history import HistoryStore
 from cleanname.core.library_index import IndexResult
@@ -518,6 +523,7 @@ class MainWindow(QMainWindow):
         self.act_verify = self._action("Refresh", self.verify, "Ctrl+R")
         self.act_apply = self._action("Apply", self.apply, ["Ctrl+Return", "Ctrl+Enter"])
         self.act_reanalyze = self._action("Re-analyze Names", self.reanalyze)
+        self.act_lookup = self._action("Look Up Online", self.look_up_online)
         self.act_close = self._action("Close", self.close, "Ctrl+W")
         self.act_about = self._action("About CleanName", self._about, role=QAction.MenuRole.AboutRole)
         self.act_settings = self._action("Settings…", self.open_preferences, "Ctrl+,",
@@ -619,6 +625,7 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         file_menu.addAction(self.act_verify)
         file_menu.addAction(self.act_reanalyze)
+        file_menu.addAction(self.act_lookup)
         file_menu.addAction(self.act_apply)
         file_menu.addSeparator()
         file_menu.addAction(self.act_clean)
@@ -757,6 +764,7 @@ class MainWindow(QMainWindow):
         self.worker.delta_applied.connect(self._on_delta_applied)
         self.worker.added_filled.connect(self._on_added_filled)
         self.worker.apply_finished.connect(self._on_apply_finished)
+        self.worker.lookup_finished.connect(self._on_lookup_finished)
         self.worker.auto_cleanup_finished.connect(self._on_auto_cleanup_finished)
         self.worker.undo_finished.connect(self._on_undo_finished)
         self.worker.edit_finished.connect(self._on_edit_finished)
@@ -1264,6 +1272,8 @@ class MainWindow(QMainWindow):
         self._update_clear_button()
         self.load_bar.button.setEnabled(not busy)
         self.act_reanalyze.setEnabled(not busy and bool(self.session.items))
+        self.act_lookup.setEnabled(not busy and bool(self.session.items)
+                                   and self.settings.metadata.online_enabled and bool(tmdb_token()))
         for action in (self.act_edit, self.act_reset, self.act_reanalyze_selected):
             action.setEnabled(not busy and selected)
         checks_ok = not busy and view is not None and bool(self.session.items)
@@ -2530,6 +2540,17 @@ class MainWindow(QMainWindow):
             return
         self._begin_task("Analyzing")
         self.worker.reanalyze()
+
+    def look_up_online(self) -> None:
+        if self._busy or not self.session.items:
+            return
+        self._begin_task("Looking up online")
+        self.worker.look_up_online()
+
+    def _on_lookup_finished(self, report: object) -> None:
+        self._pending_message = report.summary()
+        if report.message:
+            self._show_error(report.message)
 
     def reanalyze_selected(self) -> None:
         """Drop manual edits of the selected items, then re-run the analysis."""

@@ -157,11 +157,13 @@ def assign(films: list[Film], existing: Iterable[str], settings: Settings) -> di
             claims[f.key] = (f.inside, "folder")
             continue
         base, source = _override(f, settings), "override"
+        unsure = "several online matches" if f.info is not None and f.info.ambiguous else None
         if base is None and conf.mode == "distributor":
             studios = f.info.studios if f.info else []
             base, source = _studio(studios, settings), f.info.source if f.info else ""
             if base is None:
-                out[f.key].review = "several unknown studios" if studios else "studio unknown"
+                out[f.key].review = unsure or (
+                    "several unknown studios" if studios else "studio unknown")
                 continue
         elif base is None and f.info is not None and f.info.collection:
             base, source = f.info.collection, f.info.source
@@ -176,6 +178,7 @@ def assign(films: list[Film], existing: Iterable[str], settings: Settings) -> di
                 out[f.key].review = "remake or same title"
                 continue
             if not options:
+                out[f.key].review = unsure
                 continue
             base = max(options, key=lambda o: (len(members[lookup(o[0])]), -len(o[0])))[0]
         name = folder_name(base, settings)

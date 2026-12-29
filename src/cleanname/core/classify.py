@@ -5,10 +5,12 @@ from __future__ import annotations
 import copy
 import re
 import unicodedata
+from dataclasses import replace
 from pathlib import Path
 
 from cleanname.core.associations import split_sidecar_suffix
 from cleanname.core.config import Settings
+from cleanname.core.formatting import season_dir_number
 from cleanname.core.models import (
     ExtraCategory,
     ExtraInfo,
@@ -18,11 +20,15 @@ from cleanname.core.models import (
     MediaItem,
     MediaType,
     ReleaseInfo,
+    RuleTrace,
     SidecarInfo,
 )
 from cleanname.core.normalize import EXTRA_KNOWN_EXTENSIONS, split_extension
 from cleanname.core.parsing import ReleaseParser, get_parser
 
+#: ``01 - 02[-E03][ - pt1][ - Title]`` (or dot separated) inside the folder of season 1
+_SEASON_STEM_RE = re.compile(
+    r"(\d{1,3})( - |\.)(\d{1,3}(?:-E\d{1,3})*)(?:\2(pt\d{1,2})(?![^ .]))?(?:\2(.+))?", re.IGNORECASE)
 INLINE_EXTRA_RE = re.compile(
     r"-(behindthescenes|deleted|featurette|interview|scene|short|trailer|other)(\d+)?$", re.I
 )
@@ -194,6 +200,24 @@ def parser_inputs(item: MediaItem, settings: Settings,
     return [] if found is None else [(found[1], found[0])]
 
 
+def _season_stem_release(path: Path, stem: str, release: ReleaseInfo) -> ReleaseInfo | None:
+    """Episode release of a ``N - N[ - Title]`` name whose first number is its season folder's."""
+    season = season_dir_number(path.parent.name)
+    m = _SEASON_STEM_RE.fullmatch(stem)
+    if season is None or m is None or int(m[1]) != season:
+        return None
+    numbers = [int(n) for n in re.findall(r"\d+", m[3])]
+    first, last = numbers[0], numbers[-1]
+    title = m[5].replace(".", " ") if m[5] and m[2] == "." else m[5]
+    return replace(  # a new object: the parsed one may be shared
+        release, title=None, alternative_title=None, year=None, season=season,
+        episodes=list(range(first, last + 1)) if last > first else [first], episode_title=title,
+        part=m[4], air_date=None, is_special=False, is_complete=False,
+        media_type=MediaType.EPISODE, confidence=0.95, warnings=[],
+        traces=[RuleTrace("season-folder", stem, f"S{season:02d}E{first:02d}",
+                          f"numbered inside '{path.parent.name}'")])
+
+
 def classify_item(item: MediaItem, settings: Settings, parser: ReleaseParser | None = None, *,
                   reuse_release: bool = False) -> None:
     """Fill role, sidecar, release, media type, extra, confidence, warnings and status.
@@ -222,6 +246,10 @@ def classify_item(item: MediaItem, settings: Settings, parser: ReleaseParser | N
             release = parse(text)
         else:
             release = parse(text, is_dir=is_dir)
+    numbered = None
+    if release is not None and not item.is_dir:
+        numbered = _season_stem_release(path, parsed[0], release)
+        release = numbered or release
     item.release = release
 
     if release is None:  # metadata, images, unknown files: nothing to parse
@@ -246,7 +274,9 @@ def classify_item(item: MediaItem, settings: Settings, parser: ReleaseParser | N
         item.status = ItemStatus.EXCLUDED
         return
     if item.role is FileRole.VIDEO:
-        extra = detect_extra(path, release, settings)
+        # a numbered episode: words of its title ("The Interview") do not make it an extra
+        extra = (detect_extra(path, release, settings)
+                 if numbered is None or INLINE_EXTRA_RE.search(path.stem) else None)
         if extra is not None:
             item.extra = extra
             item.media_type = MediaType.EXTRA

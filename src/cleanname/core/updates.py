@@ -59,12 +59,16 @@ class UpdateError(Exception):
     """An installation that stopped; the message is shown to the user."""
 
 
-def _open(url: str, timeout: float):  # noqa: ANN202
+def _open(url: str, timeout: float, headers: dict[str, str] | None = None,
+          *handlers: urllib.request.BaseHandler):  # noqa: ANN202
     context = ssl.create_default_context()
     if os.path.exists("/etc/ssl/cert.pem"):  # a frozen or python.org interpreter may have no CA store
         context.load_verify_locations("/etc/ssl/cert.pem")
-    return urllib.request.urlopen(urllib.request.Request(url, headers=_HEADERS), timeout=timeout,
-                                  context=context)
+    request = urllib.request.Request(url, headers=headers or _HEADERS)
+    if handlers:
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), *handlers)
+        return opener.open(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout, context=context)
 
 
 def latest_release(timeout: float = 5) -> Release | None:

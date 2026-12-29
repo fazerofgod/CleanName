@@ -29,6 +29,7 @@ from cleanname.core.history import (
     HistoryStore,
 )
 from cleanname.core.models import Mode, Operation, OperationPlan, to_jsonable
+from cleanname.core.naming_format import PRESET_ALIASES, PRESETS, apply_preset
 from cleanname.core.pipeline import hold_review, make_plan
 from cleanname.core.rename_rules import Rule, rules_from_dicts
 
@@ -51,6 +52,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="group movies in '… Collection' folders (this run only)")
     common.add_argument("--collection-sort", choices=("name", "date"),
                         help="order of the films inside a collection (this run only)")
+    common.add_argument("--preset", choices=[*PRESETS, *PRESET_ALIASES],
+                        help="naming preset (this run only)")
+    common.add_argument("--offline", action="store_true",
+                        help="no online metadata lookup (the local cache is still read)")
     sub.add_parser("plan", parents=[common], help="show the operations that would be performed")
     apply = sub.add_parser("apply", parents=[common], help="show the plan, ask, then perform it")
     apply.add_argument("--dry-run", action="store_true", help="show the plan only, write nothing")
@@ -320,13 +325,15 @@ def _cmd_plan(args: argparse.Namespace, settings: Settings) -> int:
         settings.collections.mode = args.collections
     if args.collection_sort is not None:
         settings.collections.sort = args.collection_sort
+    if args.preset is not None:
+        apply_preset(settings, args.preset)
     mode = _MODES.get(args.mode or settings.default_mode, Mode.CLEAN)
     rules = _load_rules(args.rules)
     if mode is Mode.RENAME and not rules:
         log.warning("rename mode without --rules: nothing will change")
 
     paths = [Path(p).expanduser().absolute() for p in args.paths]
-    planned = make_plan(paths, settings, mode, rules)
+    planned = make_plan(paths, settings, mode, rules, online=not args.offline)
     applying = args.command == "apply"
     held = hold_review(planned) if applying and not args.include_review else []
     result, plan = planned.scan, planned.plan

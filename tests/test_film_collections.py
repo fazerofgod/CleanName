@@ -140,3 +140,16 @@ def test_read_nfo(tmp_path: Path) -> None:
     link = tmp_path / "link.nfo"
     link.symlink_to(path)
     assert read_nfo(link) is None and read_nfo(tmp_path / "none.nfo") is None
+
+
+def test_unsure_online_match_keeps_the_name_rules() -> None:
+    from cleanname.core.film_info import FilmInfo
+
+    unsure = FilmInfo(source="tmdb", ambiguous=True)
+    settings = Settings()
+    settings.collections.mode = "sequels"
+    out = assign([Film("a", "Toy Story", 1995, unsure), Film("b", "Toy Story 2", 1999, unsure),
+                  Film("c", "Alone", 2001, unsure)], [], settings)
+    assert out["a"].folder == out["b"].folder == "Toy Story Collection"
+    assert out["a"].review is None
+    assert out["c"].folder is None and out["c"].review == "several online matches"
