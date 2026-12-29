@@ -244,6 +244,18 @@ class CollectionSettings:
         return self.mode in ("sequels", "distributor")
 
 
+@dataclass(slots=True)
+class WatchSettings:
+    """Watched folders (see ``core/watch``). A folder is a mapping: ``path``, ``type``,
+    ``destination``, ``collections``, ``preset``, ``enabled``; validated by ``watch.parse_folders``."""
+
+    folders: list[dict] = field(default_factory=list)
+    interval_seconds: int = 10
+    grace_seconds: int = 60
+    max_queue: int = 100
+    max_attempts: int = 3
+
+
 SETTINGS_VERSION = 4  # 2: verify_shortcuts_on_startup on by default; 3: ``naming`` section; 4: new default season folder
 
 
@@ -264,6 +276,7 @@ class Settings:
     cleanup: CleanupSettings = field(default_factory=CleanupSettings)
     naming: NamingSettings = field(default_factory=NamingSettings)
     collections: CollectionSettings = field(default_factory=CollectionSettings)
+    watch: WatchSettings = field(default_factory=WatchSettings)
     rename_presets: dict[str, list[dict]] = field(default_factory=dict)
     bookmarks: list[str] = field(default_factory=list)  # folders re-scanned by "Verify"
     verify_shortcuts_on_startup: bool = True  # quietly look for new items in the shortcuts at launch

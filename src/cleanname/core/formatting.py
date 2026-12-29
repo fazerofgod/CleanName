@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+import threading
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import date
 
 from cleanname.core.models import SidecarInfo
@@ -24,11 +26,29 @@ class _SeasonDirMatcher:
 
     extra: tuple[re.Pattern[str], ...] = ()
 
+    def __init__(self) -> None:
+        self._local = threading.local()
+
+    @contextmanager
+    def private(self) -> Iterator[None]:
+        """``activate`` calls of this thread stay in this thread (used by the folder watcher)."""
+        self._local.extra = self.extra
+        try:
+            yield
+        finally:
+            del self._local.extra
+
+    def activate(self, extra: tuple[re.Pattern[str], ...]) -> None:
+        if hasattr(self._local, "extra"):
+            self._local.extra = extra
+        else:
+            self.extra = extra
+
     def match(self, name: str) -> re.Match[str] | None:
         m = _BASE_SEASON_DIR_RE.match(name)
         if m is not None:
             return m
-        for pattern in self.extra:
+        for pattern in getattr(self._local, "extra", self.extra):
             m = pattern.match(name)
             if m is not None:
                 return m

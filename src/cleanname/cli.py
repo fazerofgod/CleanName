@@ -1,15 +1,18 @@
 """Command line: ``plan`` (read-only), ``apply`` (plan, confirm, execute), ``undo`` (any apply or
 cleanup batch), ``clean`` (junk-file cleanup, dry run by default), ``restore`` (undo a cleanup batch)
-and ``history``."""
+``history`` and ``watch`` (watched folders)."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import signal
 import sys
+import time
 from pathlib import Path
 
+from cleanname.core import watch
 from cleanname.core.cleanup import (
     CleanupCandidate,
     CleanupError,
@@ -81,7 +84,112 @@ def _build_parser() -> argparse.ArgumentParser:
     undo.add_argument("batch_id")
     hist = sub.add_parser("history", help="list the history batches")
     hist.add_argument("--json", action="store_true", dest="as_json")
+    watched = sub.add_parser("watch", help="organise the watched folders").add_subparsers(
+        dest="action", required=True)
+    run = watched.add_parser("run", help="watch until interrupted")
+    run.add_argument("--once", action="store_true", help="stop when nothing else can progress")
+    run.add_argument("--dry-run", action="store_true", help="show what would move, write nothing")
+    status = watched.add_parser("status", help="entries and their state")
+    status.add_argument("--json", action="store_true", dest="as_json")
+    events = watched.add_parser("log", help="recent events")
+    events.add_argument("--limit", type=int, default=50)
+    events.add_argument("--json", action="store_true", dest="as_json")
+    watched.add_parser("pause", help="stop processing until resume")
+    watched.add_parser("resume", help="process again")
+    for name, text in (("retry", "process an entry again"), ("accept", "process a held entry, accepting reviews")):
+        watched.add_parser(name, help=text).add_argument("entry_id")
     return parser
+
+
+class _Stop:
+    """A stop flag a signal handler can set safely (``threading.Event.set`` can deadlock there)."""
+
+    def __init__(self) -> None:
+        self.flag = False
+
+    def is_set(self) -> bool:
+        return self.flag
+
+    def set(self, *_: object) -> None:
+        self.flag = True
+
+    def wait(self, seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while not self.flag and time.monotonic() < end:
+            time.sleep(min(0.1, max(0.0, end - time.monotonic())))
+
+
+def _watch_run(args: argparse.Namespace, settings: Settings) -> int:
+    folders, errors = watch.parse_folders(settings)
+    for error in errors:
+        print(f"error: {error}", file=sys.stderr)
+    if not any(f.enabled and f.supported for f in folders):
+        print("No valid watched folder (add one in the app: Watched Folders…).", file=sys.stderr)
+        return 2
+    def show(level: str, path: str, message: str) -> None:
+        if level == "info":  # warnings and errors already reach stderr through logging
+            print(f"info: {path}: {message}", file=sys.stderr)
+
+    watcher = watch.Watcher(settings, HistoryStore(), dry_run=args.dry_run, on_event=show)
+    stop = _Stop()
+    previous = {s: signal.signal(s, stop.set) for s in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        watcher.open()
+        print("watching " + ", ".join(str(f.path) for f in folders if f.enabled and f.supported),
+              file=sys.stderr, flush=True)
+        if not args.once:
+            watcher.run(stop)
+            return 0
+        if not args.dry_run and watch.is_paused():
+            print("The watcher is paused.", file=sys.stderr)
+            return 0
+        started = watcher.clock()
+        deadline = time.monotonic() + watcher.grace + 4 * watcher.interval
+        while not stop.is_set():
+            watcher.tick(stop)
+            if not watcher.pending() or time.monotonic() >= deadline:
+                break
+            stop.wait(watcher.interval)
+        return 1 if watcher.troubled(started) else 0
+    except watch.WatcherBusy as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        watcher.close()
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def _cmd_watch(args: argparse.Namespace, settings: Settings) -> int:
+    if args.action == "run":
+        return _watch_run(args, settings)
+    if args.action in ("pause", "resume"):
+        watch.set_paused(args.action == "pause")
+        print("paused" if args.action == "pause" else "resumed")
+    elif args.action in ("retry", "accept"):
+        try:
+            (watch.retry if args.action == "retry" else watch.accept)(args.entry_id)
+        except watch.WatchError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        print("the watcher will look at it on its next pass")
+    elif args.action == "status":
+        rows, paused = watch.entries(), watch.is_paused()
+        if args.as_json:
+            print(json.dumps({"paused": paused, "entries": rows}, indent=2))
+            return 0
+        print("paused" if paused else "active")
+        for r in rows:
+            print(f"{r['id']}  {r['state']:<11} {r['path']}" + (f"  ({r['message']})" if r["message"] else ""))
+    else:
+        rows = watch.events(args.limit)
+        if args.as_json:
+            print(json.dumps(rows, indent=2))
+            return 0
+        for r in rows:
+            when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["at"]))
+            print(f"{when}  {r['level']:<7} {r['path']}  {r['message']}")
+    return 0
 
 
 def _load_settings_readonly() -> Settings:
@@ -302,7 +410,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = _load_settings_readonly()
     if args.command == "history":
         return _cmd_history(args)
-    handler = {"clean": _cmd_clean, "restore": _cmd_restore, "undo": _cmd_restore,
+    handler = {"watch": _cmd_watch, "clean": _cmd_clean, "restore": _cmd_restore, "undo": _cmd_restore,
                "apply": _cmd_plan, "plan": _cmd_plan}[args.command]
     if args.command == "plan":
         return handler(args, settings)

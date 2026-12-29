@@ -100,6 +100,7 @@ from cleanname.ui.structural_banner import PendingActionsBanner
 from cleanname.ui.naming_dialog import NamingDialog
 from cleanname.ui.preferences_dialog import PreferencesDialog
 from cleanname.ui.quarantine_dialog import EmptyQuarantineDialog
+from cleanname.ui.watch_dialog import WatchDialog, WatchService
 from cleanname.ui.shortcuts_panel import SOURCE_ALL, SOURCE_DROPS, SOURCE_SHORTCUT, ShortcutsPanel, Source
 from cleanname.ui.table_model import (
     COL_ADDED,
@@ -162,7 +163,7 @@ _HISTORICAL_COLUMNS = [COL_ORIGINAL, COL_TRANSFORMED, COL_CONTENT, COL_STATUS, C
 _DEFAULT_SORT = (COL_ADDED, "desc")  # files view: newest first
 # settings that change neither a name nor the analysis of listed items (launch, Apply, cleanup, next scan)
 _NO_REANALYSIS = frozenset({
-    "verify_shortcuts_on_startup", "check_for_updates", "default_mode", "execution", "cleanup", "scan.max_depth",
+    "verify_shortcuts_on_startup", "check_for_updates", "default_mode", "watch", "execution", "cleanup", "scan.max_depth",
     "scan.max_items", "scan.follow_symlinks", "scan.include_hidden", "scan.exclude_patterns",
 })
 
@@ -238,6 +239,8 @@ class MainWindow(QMainWindow):
         self._state = load_ui_state(self._state_path)
         self.session = Session(settings, settings_file=settings_file)
         self.history = history or HistoryStore()
+        self.watch = WatchService(self.history, self)  # idle until start_watching()
+        self._watch_dialog: WatchDialog | None = None
         self._busy = False
         # checks toggled while a task runs: shown through the overlay (source path -> value), given to the
         # session in order when the task ends (the worker owns the session until then)
@@ -529,6 +532,7 @@ class MainWindow(QMainWindow):
         self.act_settings = self._action("Settings…", self.open_preferences, "Ctrl+,",
                                          role=QAction.MenuRole.PreferencesRole)
         self.act_naming = self._action("Naming Format…", self.open_naming_dialog)
+        self.act_watch = self._action("Watched Folders…", self.show_watched_folders)
         self.act_history = self._action("History…", self.show_history, "Ctrl+Shift+H")
         self.act_open_error_log = self._action("Open Error Log", self.open_error_log)
         self.act_show_logs = self._action("Show Logs in Finder", self.show_logs_in_finder)
@@ -597,7 +601,7 @@ class MainWindow(QMainWindow):
 
     def _header_menu_entries(self) -> list[QAction | None]:
         """Entries of the ☰ menu (None: separator). Add new ones here."""
-        return [self.act_settings, self.act_naming, self.act_history, self.act_undo, None,
+        return [self.act_settings, self.act_naming, self.act_watch, self.act_history, self.act_undo, None,
                 self.act_clean, self.act_empty_quarantine, None,
                 self.act_open_error_log, self.act_show_logs, None,
                 self.act_toggle_sidebar, self.act_about]
@@ -630,6 +634,7 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         file_menu.addAction(self.act_clean)
         file_menu.addAction(self.act_empty_quarantine)
+        file_menu.addAction(self.act_watch)
         file_menu.addSeparator()
         file_menu.addAction(self.act_close)
         edit_menu = bar.addMenu("Edit")
@@ -3067,6 +3072,7 @@ class MainWindow(QMainWindow):
                 save_settings(self.settings, self.session.settings_file)
             except OSError as exc:
                 self._show_error(f"Could not save the naming format: {exc}")
+            self.watch.restart(self.settings)
         if dialog.last_emitted != (naming, separator):
             self._preview_naming(naming, separator)
         if accepted:  # the fingerprint changed: re-save the caches so the next launch finds them valid
@@ -3100,6 +3106,7 @@ class MainWindow(QMainWindow):
             save_settings(self.settings, self.session.settings_file)
         except OSError as exc:
             self._show_error(f"Could not save the settings: {exc}")
+        self.watch.restart(self.settings)
         if not reanalysis:
             self.worker.save_cache_later()  # the scan limits are part of the cache fingerprint
             self._update_actions()
@@ -3115,6 +3122,29 @@ class MainWindow(QMainWindow):
             self._history_dialog.refresh()
         self._history_dialog.show()
         self._history_dialog.raise_()
+
+    # -- watched folders -----------------------------------------------------------------------
+    def start_watching(self) -> None:
+        if not self._closed:
+            self.watch.start(self.settings)
+
+    def show_watched_folders(self) -> None:
+        if self._watch_dialog is None:
+            self._watch_dialog = WatchDialog(self.settings, self.watch, self)
+            self._watch_dialog.folders_changed.connect(self._set_watched_folders)
+            self._watch_dialog.undo_requested.connect(self.undo_batch)
+        else:
+            self._watch_dialog.refresh()
+        self._watch_dialog.show()
+        self._watch_dialog.raise_()
+
+    def _set_watched_folders(self, folders: list) -> None:
+        self.settings.watch.folders = folders
+        try:
+            save_settings(self.settings, self.session.settings_file)
+        except OSError as exc:
+            self._show_error(f"Could not save the settings: {exc}")
+        self.watch.start(self.settings)
 
     def undo_batch(self, batch_id: str) -> None:
         """Undo a confirmed batch in the worker (the confirmation is asked by the dialog)."""
@@ -3249,6 +3279,7 @@ class MainWindow(QMainWindow):
             return max(0, int((deadline - time.monotonic()) * 1000))
 
         self.worker.abort()
+        self.watch.stop(0)  # no new entry is started from now on
         parse_memo.shutdown_pool()  # parse pool processes: never waited for
         self._thread.quit()
         self._index_runner.request_stop()
@@ -3256,12 +3287,14 @@ class MainWindow(QMainWindow):
         stuck = not self._index_runner.stop(left()) or stuck
         stuck = not self.volumes.stop(left()) or stuck
         stuck = not self.sizes.shutdown(left()) or stuck
+        # an idle worker blocked on a volume is a daemon thread; one that is moving files is like a stuck Apply
+        stuck = (not self.watch.stop(left() / 1000) and self.watch.busy.is_set()) or stuck
         if stuck:
             log.warning("a thread is blocked in a disk call: leaving the process directly")
             _hard_exit(0)
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self._executing or self._dialog_busy:
+        if self._executing or self._dialog_busy or self.watch.busy.is_set():
             self.statusBar().showMessage("Renaming in progress: please wait.", 4000)
             event.ignore()
             return
@@ -3329,6 +3362,7 @@ def run_gui(argv: list[str], *, diagnostics: bool | None = None) -> int:
     settings = load_settings()
     window = MainWindow(settings)
     window.show()
+    QTimer.singleShot(1000, window.start_watching)
     QTimer.singleShot(300, window.run_startup_verify)  # once the window is up
     if diagnostics:  # real launch only (tests keep their imports lazy)
         QTimer.singleShot(600, _warm_up_parser)

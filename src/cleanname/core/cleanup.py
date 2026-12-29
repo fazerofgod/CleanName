@@ -514,7 +514,7 @@ class _Detector:
         self._add(self._entry(path, size=None, is_dir=is_dir, status=ERROR, rule=rule, message=message))
 
     def _excluded(self, name: str) -> bool:
-        if name == self.cfg.quarantine_dir_name or name.startswith(PARTIAL_PREFIX):
+        if name in (self.cfg.quarantine_dir_name, ".cleanname-failed") or name.startswith(PARTIAL_PREFIX):
             return True
         if name.casefold() in self.sys_names:  # level-1 system names bypass the scan exclusions
             return False

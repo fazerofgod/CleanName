@@ -454,7 +454,7 @@ def _season_pattern(template: str) -> re.Pattern[str] | None:
 def activate(naming: NamingSettings | None) -> None:
     """Make season folders named by ``naming.season_folder`` recognisable as season folders."""
     pattern = _season_pattern(template_for(naming, "season_folder")) if naming else None
-    formatting.SEASON_DIR_RE.extra = (pattern,) if pattern is not None else ()
+    formatting.SEASON_DIR_RE.activate((pattern,) if pattern is not None else ())
 
 
 def fields_for(title: str | None, year: int | None, *, ids: Mapping[str, str] | None = None,
