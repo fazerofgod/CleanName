@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Non publié]
 
+### Added
+- Movie collections (Settings > General, off by default): films grouped in "… Collection" folders by saga or by
+  studio, by name or by release date; from your overrides, `.nfo` files, the TMDB cache, then names. Unclear cases
+  are flagged for review and not moved to a collection.
+- "Season folders" naming preset (`Saison 01/01 - 01 - Title.mkv`); names it made are read back correctly.
+- Optional TMDB lookup (off by default, your own token): sagas, studios, release dates and episode titles, cached
+  locally. File > Look Up Online.
+- Watched Folders…: new films and series are organised once complete; unclear entries wait, failures are rolled
+  back then quarantined, everything can be undone. `cleanname-cli watch`.
+- `cleanname-cli apply` and `undo`; `--preset`, `--collections`, `--collection-sort`, `--offline`.
+- `docs/WATCH.md`.
+
+### Changed
+- The journal lists the planned operations before the first one: a batch cut by a crash can be fully undone.
+- Only one CleanName process moves files at a time.
+
+### Fixed
+- `Subs/<video name>.<lang>.srt` is linked to its episode when the folder holds several videos.
+- A show folder holding the loose episodes of a single season no longer fails to rename into itself.
+
 ## [0.4.0] - 2026-12-29
 
 ### Fixed

@@ -69,7 +69,8 @@ The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv  →  The Matrix (1999)/The Matrix (
 ## Garanties de sécurité
 
 - Rien n'est écrasé : un renommage ne remplace jamais une cible existante (conflit signalé, opération ignorée).
-- Tout reste dans le dossier analysé : aucun déplacement vers une autre bibliothèque.
+- Tout reste dans le dossier analysé. Seuls un dossier surveillé avec une destination et la commande `apply --mode organize` déplacent vers une autre bibliothèque.
+- Une seule exécution déplace des fichiers à la fois, application et ligne de commande confondues.
 - Entre deux volumes, la copie est vérifiée (hash ou taille, au choix) avant la suppression de la source.
 - Les opérations sont revalidées juste avant exécution ; une modification du disque depuis l'analyse est détectée.
 - Chaque opération est écrite dans un journal (`history/`, un fichier JSONL par lot, synchronisé sur disque) : un lot interrompu reste annulable.
@@ -87,13 +88,24 @@ The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv  →  The Matrix (1999)/The Matrix (
 
 La variable d'environnement `CLEANNAME_HOME` redirige les réglages et l'historique vers `$CLEANNAME_HOME` et les journaux vers `$CLEANNAME_HOME/logs` (utilisée par les tests).
 
-## Ligne de commande (lecture seule)
+## Collections, séries par saison et dossiers surveillés
+
+- **Collections** (Settings > General) : regroupe les films par saga ou par studio dans des dossiers `… Collection`, triés par nom ou par date de sortie. Désactivé par défaut.
+- **Séries par saison** : préréglage « Season folders » de Naming Format…, qui donne `Friends/Saison 01/01 - 01 - Titre.mkv`.
+- **Look Up Online** (menu File) : sagas, studios et titres d'épisodes depuis TMDB, avec votre jeton. Désactivé par défaut.
+- **Watched Folders…** (menu ☰) : range tout seul les nouveaux films et séries une fois complets ; les cas ambigus attendent.
+
+Réglages, états, limites et déploiement : [docs/WATCH.md](docs/WATCH.md).
+
+## Ligne de commande
 
 ```
-.venv/bin/cleanname-cli plan <chemin> [<chemin> …] --mode plex --json
+.venv/bin/cleanname-cli plan <chemin> [<chemin> …] --mode plex --json   # n'écrit rien
+.venv/bin/cleanname-cli apply <chemin> --mode plex --dry-run            # idem ; sans --dry-run : demande puis applique
+.venv/bin/cleanname-cli undo LOT
 ```
 
-Affiche le plan d'opérations sans rien modifier. Options : `--mode {clean,organize,plex,rename}`, `--json`, `--depth`, `--movies-root`, `--tv-root`, `--rules`. L'interface graphique n'utilise que le mode `plex`. `python -m cleanname --self-test` vérifie le moteur sur des exemples, `--version` affiche la version.
+Options de `plan` et `apply` : `--mode {clean,organize,plex,rename}`, `--json`, `--depth`, `--movies-root`, `--tv-root`, `--rules`, `--preset`, `--collections`, `--collection-sort`, `--offline`. `apply` laisse de côté les éléments à vérifier, sauf avec `--include-review` ; `--yes` ne demande pas de confirmation. L'interface graphique n'utilise que le mode `plex`. `python -m cleanname --self-test` vérifie le moteur sur des exemples, `--version` affiche la version.
 
 ## Nettoyage des fichiers parasites
 
@@ -164,4 +176,5 @@ Les tests d'interface tournent en mode `offscreen` (aucune fenêtre affichée) e
 - `docs/ARCHITECTURE.md` : modules, flux, invariants, extension future.
 - `docs/PLEX_CONVENTIONS.md` : conventions Plex appliquées.
 - `docs/PARSER_EVALUATION.md` : évaluation des parseurs de noms.
+- `docs/WATCH.md` : collections, séries par saison, TMDB, dossiers surveillés.
 - `docs/CLEANUP.md` : nettoyage des fichiers parasites (règles, quarantaine, CLI).

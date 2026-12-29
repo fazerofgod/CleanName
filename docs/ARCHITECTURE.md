@@ -7,7 +7,11 @@ Python ≥ 3.12, PySide6 pour l'interface, `guessit` pour l'analyse des noms. Le
 | Module | Rôle |
 |---|---|
 | `app.py`, `__main__.py` | Point d'entrée : `--version`, `--self-test`, sinon lance l'interface. |
-| `cli.py` | `cleanname-cli plan` : plan en lecture seule (texte ou JSON). |
+| `cli.py` | `cleanname-cli` : `plan` (lecture seule), `apply`, `undo`, `clean`, `restore`, `history`, `watch`. |
+| `core/pipeline.py` | Scan, analyse et plan sans interface, partagés par la CLI et la surveillance. |
+| `core/film_info.py`, `film_collections.py` | Lecture des `.nfo` ; choix du dossier `… Collection` (fonction pure). |
+| `core/tmdb.py` | Client et cache TMDB. L'analyse ne lit que le cache ; seul `lookup` utilise le réseau. |
+| `core/watch.py` | Dossiers surveillés : stabilité, file, tout ou rien, quarantaine, état dans `watch.sqlite`. |
 | `logging_setup.py` | Journalisation dans `~/Library/Logs/CleanName/`. |
 | `core/config.py` | `Settings` et sections, chargement tolérant, sauvegarde atomique, emplacements (`CLEANNAME_HOME`). |
 | `core/scanner.py` | Parcours des chemins (profondeur, exclusions, plafond), sans écriture. |
@@ -46,6 +50,9 @@ L'interface ne fait que présenter la `Session` ; Apply et Undo s'exécutent dan
 - Seules les cibles planifiées et leurs dossiers parents manquants sont écrits.
 - Revalidation du plan juste avant exécution ; erreurs rapportées par opération, sans interrompre les autres.
 - Journal écrit et synchronisé (`fsync`) à chaque opération ; un lot tronqué reste lisible et annulable.
+- Les opérations prévues sont écrites dans le journal avant la première : après un arrêt brutal, l'annulation retrouve celle qui était en cours.
+- Un verrou (`apply.lock`) réserve l'exécution à un seul processus ; un autre (`watch.lock`) n'autorise qu'un surveillant.
+- Le surveillant n'applique que des plans sans élément à vérifier ni conflit ; en cas d'échec, il annule tout le lot de l'entrée.
 - Annulation : chemins exprimés dans l'état courant du disque, fichier modifié ou chemin d'origine occupé = opération bloquée et annoncée.
 - L'analyse et le plan sont en lecture seule ; seule l'exécution écrit.
 
