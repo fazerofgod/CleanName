@@ -47,6 +47,10 @@ def _build_parser() -> argparse.ArgumentParser:
     common.add_argument("--tv-root", type=Path)
     common.add_argument("--depth", type=int)
     common.add_argument("--rules", type=Path, help="JSON file with rename rules")
+    common.add_argument("--collections", choices=("off", "sequels", "distributor"),
+                        help="group movies in '… Collection' folders (this run only)")
+    common.add_argument("--collection-sort", choices=("name", "date"),
+                        help="order of the films inside a collection (this run only)")
     sub.add_parser("plan", parents=[common], help="show the operations that would be performed")
     apply = sub.add_parser("apply", parents=[common], help="show the plan, ask, then perform it")
     apply.add_argument("--dry-run", action="store_true", help="show the plan only, write nothing")
@@ -312,6 +316,10 @@ def _cmd_plan(args: argparse.Namespace, settings: Settings) -> int:
         settings.roots.tv = str(args.tv_root)
     if args.depth is not None:
         settings.scan.max_depth = args.depth
+    if args.collections is not None:
+        settings.collections.mode = args.collections
+    if args.collection_sort is not None:
+        settings.collections.sort = args.collection_sort
     mode = _MODES.get(args.mode or settings.default_mode, Mode.CLEAN)
     rules = _load_rules(args.rules)
     if mode is Mode.RENAME and not rules:

@@ -23,13 +23,17 @@ from cleanname.core.classify import (
     WARN_PLEXIGNORE, classify_item, detect_extra, known_extensions, parser_inputs)
 from cleanname.core.cleaner import looks_like_release
 from cleanname.core.config import LibraryRoots, Settings
+from cleanname.core.film_collections import REVIEW_PREFIX, Decision, Film, assign
+from cleanname.core.film_info import film_info
 from cleanname.core.formatting import (
     SEASON_DIR_RE,
     apply_word_separator,
     season_dir_number,
 )
 from cleanname.core import naming_format
-from cleanname.core.library import LibraryEntry, LibraryIndex, parse_library_folder_name, title_key
+from cleanname.core.library import (
+    DATE_PREFIX, LibraryEntry, LibraryIndex, folder_title_name, is_collection_name,
+    parse_library_folder_name, title_key)
 from cleanname.core.models import (
     ExtraCategory,
     ExtraInfo,
@@ -169,6 +173,7 @@ class _Group:
     videos: list[MediaItem]
     series: bool = False
     personal: bool = False
+    pack: Path | None = None  # folder of several films this group was split from
 
 
 class _Run:
@@ -194,6 +199,8 @@ class _Run:
         self.exts = known_extensions(settings)
         #: (parent folder, title key) -> the single year known for that show among its folders
         self.year_hints: dict[tuple[Path, str], int] = {}
+        #: group id -> (collection decision, folder that holds the collection folder)
+        self.collections: dict[str, tuple[Decision, Path]] = {}
         #: (parent folder, title key, season) -> ids of the groups that put episodes in that season
         self.season_claims: dict[tuple[Path, str, int | None], set[str]] = {}
 
@@ -221,10 +228,12 @@ class _Run:
     def parse_dir(self, path: Path) -> ReleaseInfo:
         if path not in self._parse:
             known = self.dirs.get(path)
-            if self.reuse_release and known is not None and known.release is not None:
+            name = folder_title_name(path)
+            if (self.reuse_release and known is not None and known.release is not None
+                    and name == path.name):
                 self._parse[path] = known.release  # already parsed from this very name
             else:
-                self._parse[path] = self.parser.parse(path.name, is_dir=True)
+                self._parse[path] = self.parser.parse(name, is_dir=True)
         return self._parse[path]
 
     def siblings(self, parent: Path, exclude: Path | None) -> list[str]:
@@ -236,7 +245,9 @@ class _Run:
                 with os.scandir(parent) as it:
                     for e in it:
                         if (e.is_dir(follow_symlinks=False) and not e.name.startswith(".")
-                                and not is_generic_folder(e.name) and _is_plex_name(e.name)):
+                                and not is_generic_folder(e.name) and _is_plex_name(e.name)
+                                and not (self.settings.collections.active
+                                         and is_collection_name(e.name))):
                             names.append(e.name)
             except OSError:
                 pass
@@ -245,6 +256,20 @@ class _Run:
         if exclude is None or exclude.name not in names:
             return names
         return [n for n in names if n != exclude.name]
+
+    def collection_names(self, parent: Path) -> list[str]:
+        try:
+            with os.scandir(parent) as it:
+                return [e.name for e in it
+                        if e.is_dir(follow_symlinks=False) and is_collection_name(e.name)]
+        except OSError:
+            return []
+
+    def is_collection_folder(self, folder: Path) -> bool:
+        """A collection folder (and not the folder of a film that is titled ``… Collection``)."""
+        return is_collection_name(folder.name) and not any(
+            v.release is not None and title_key(v.release.title or "") == title_key(folder.name)
+            for v in self.by_parent.get(folder, []))
 
     def movie_library(self, parent: Path, exclude: Path | None) -> LibraryIndex:
         """Index of the movie folders of ``parent`` except ``exclude``; parsed once per parent.
@@ -367,7 +392,8 @@ class _Run:
         return False
 
     def _qualifies(self, folder: Path, nxt: Path | None) -> bool:
-        if is_generic_folder(folder.name):
+        if is_generic_folder(folder.name) or (
+                self.settings.collections.active and self.is_collection_folder(folder)):
             return False
         if looks_like_release(folder.name):
             return True
@@ -599,6 +625,58 @@ def _relink_subtitles(run: _Run, root: Path | None, mains: list[MediaItem]) -> N
         link_sidecar(item, main, SidecarInfo(lang=lang, flags=list(info.flags)), "b", 0.85)
 
 
+def _plan_collections(run: _Run, groups: list[_Group]) -> None:
+    """Collection decision of every movie group, per folder. A pack whose films all go to the same
+    collection gets it next to the pack, else inside as usual."""
+    if not run.settings.collections.active:
+        return
+    entries: list[tuple[_Group, Film, Path]] = []
+    for g in groups:
+        if g.series or g.personal:
+            continue
+        live = [v for v in g.videos if v.content_override != IGNORE
+                and not (v.media_type is MediaType.SAMPLE and v.content_override is None)]
+        mains = _pick_mains(run, sorted(live, key=lambda i: str(i.source)), g.root)
+        if not mains:
+            continue
+        rel = _movie_release(run, mains[0], g.root)
+        if not rel.title:
+            continue
+        inside = g.parent.name if is_collection_name(g.parent.name) else None
+        if g.root is None and inside is None:  # already in a folder of its own that is not renamed
+            own = parse_library_folder_name(folder_title_name(g.parent))
+            if title_key(own.title) == title_key(rel.title) and own.year == rel.year:
+                continue
+        nfo = [run.by_id[s].source for s in mains[0].linked_ids
+               if s in run.by_id and run.by_id[s].role is FileRole.METADATA]
+        info = film_info(mains[0], nfo, run.settings, own_folder=g.root)
+        place = g.parent.parent if inside else g.parent
+        if g.pack is not None and not inside and g.pack.parent.is_relative_to(g.scope):
+            place = g.pack.parent
+        entries.append((g, Film(g.gid, rel.title, rel.year, info, inside), place))
+
+    def decide() -> dict[str, tuple[Decision, Path]]:
+        places: dict[Path, list[Film]] = {}
+        for _, film, place in entries:
+            places.setdefault(place, []).append(film)
+        out: dict[str, tuple[Decision, Path]] = {}
+        for place, films in places.items():
+            for key, d in assign(films, run.collection_names(place), run.settings).items():
+                out[key] = (d, place)
+        return out
+
+    run.collections = decide()
+    packs: dict[Path, set[str | None]] = {}
+    for g, _, _ in entries:
+        if g.pack is not None:
+            d = run.collections[g.gid][0]
+            packs.setdefault(g.pack, set()).add(None if d.review else d.folder)
+    split = {p for p, found in packs.items() if len(found) != 1 or None in found}
+    if split:
+        entries = [(g, film, g.parent if g.pack in split else place) for g, film, place in entries]
+        run.collections = decide()
+
+
 def _film(run: _Run, g: _Group) -> None:
     settings = run.settings
     live: list[MediaItem] = []
@@ -630,21 +708,40 @@ def _film(run: _Run, g: _Group) -> None:
     loose = g.root is None and not settings.naming.movie_folders
     library = LibraryIndex([], []) if loose else run.movie_library(parent, g.root)
     roots = LibraryRoots(movies=str(parent))
+    decision, place = run.collections.get(g.gid, (Decision(), parent))
+    inside = is_collection_name(parent.name)  # it stays there, never nested a second time
+    home = parent
+    if not inside and decision.folder and not decision.review:
+        home = place / decision.folder
+    # date prefix of the film folder: the decided one; mode off (or year unknown) keeps the current one
+    own = g.root or parent
+    old = DATE_PREFIX.match(own.name) if is_collection_name(own.parent.name) else None
+    prefix = decision.prefix if not decision.review else None
+    if old is not None and (decision.review or not settings.collections.active):
+        prefix = old[1]
     built0 = build_movie_target(rel0, mains[0].source.suffix, roots=roots, library=library,
                                 settings=settings)
     if built0.error is not None or not built0.folders:
         for v in live:
             run.fail(v, built0.error or "movie target unknown")
         return
-    folder = built0.folders[0]
+    folder = built0.folders[-1]
+    if prefix and (inside or home != parent):
+        folder, _ = truncate_name(f"{prefix} - {folder}", "")
     dirmap = _DirMap()
     if g.root is not None:
-        target_dir = parent / folder
+        target_dir = home / folder
         merged = _foreign_exists(target_dir, g.root)
         if not merged and g.root.name != folder:
             dirmap.add(g.root, target_dir)
     else:
-        target_dir = parent if loose or _same_key(parent.name, folder) else parent / folder
+        if home != parent:
+            target_dir = home if loose else home / folder
+        elif old is not None and title_key(folder_title_name(parent)) == title_key(built0.folders[-1]):
+            target_dir = parent.with_name(folder)  # its own folder under a date prefix: not nested
+            dirmap.add(parent, target_dir)
+        else:
+            target_dir = parent if loose or _same_key(parent.name, folder) else parent / folder
 
     finals: dict[str, Path] = {}
     for v in versions:
@@ -661,6 +758,10 @@ def _film(run: _Run, g: _Group) -> None:
         final = target_dir / built.filename
         finals[main.id] = final
         run.assign(main, dirmap.to_exec(final), review=built.needs_review)
+        if decision.review:
+            _add(main.warnings, REVIEW_PREFIX + decision.review)
+            if main.status is ItemStatus.READY:  # nothing to do stays UNCHANGED
+                main.status = ItemStatus.REVIEW
         run.sync_sidecars(main, final, dirmap)
 
     # extras: Plex inline suffix next to the movie, with an index when names collide
@@ -969,7 +1070,7 @@ def _split_films(run: _Run, root: Path, vids: list[MediaItem]) -> list[_Group] |
     groups: list[_Group] = []
     for (key, year), films in keyed.items():
         groups.append(_Group(f"movie:{root}:{key}:{year}", None, False, run.scope_of(films[0]),
-                             films[0].source.parent, films))
+                             films[0].source.parent, films, pack=root))
     taken = {id(v) for g in groups for v in g.videos}
     for v in vids:
         if id(v) in taken:
@@ -1226,6 +1327,7 @@ def _analyze_plex(
     run = _Run(items, settings, parser, siblings_cache=siblings_cache, reuse_release=reuse_release)
     groups = _build_groups(run)
     _collect_year_hints(run, groups)
+    _plan_collections(run, groups)
     done = 0
     videos_total = sum(len(g.videos) for g in groups) or 1
     for g in groups:

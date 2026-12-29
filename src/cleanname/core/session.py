@@ -418,6 +418,8 @@ class Session:
             self._cache_blanks[origin] = {r.relpath: r for r in rows if r.data is None}
             self.add_items(items, [], apply_edits=False)
             self._restore_edits(items)
+            if self.settings.collections.active:  # targets depend on neighbours and .nfo: not reused
+                self._reanalyze_group(group=items)
             self.loaded_origins.add(origin)
             if stale:
                 self.stale_origins.add(origin)
@@ -577,6 +579,7 @@ class Session:
         groups = {i.group_id for i in near if i.group_id}
         batch = list({i.id: i for i in (*near, *(i for i in self.items if i.id not in fresh
                                                   and i.group_id in groups), *new)}.values())
+        batch = self._with_collections(batch)
         if batch and not analyze_plex(batch, self.settings, self._context().parser, reuse_release=True,
                                       siblings_cache=self._siblings, cancel=cancel):
             return False
@@ -643,7 +646,7 @@ class Session:
         for item in chosen:
             for member in self._group_of(item):
                 groups.setdefault(member.id, member)  # type: ignore[arg-type]
-        scope = list(groups.values())
+        scope = self._with_collections(list(groups.values()))
         before = {i.id: self._fingerprint(i) for i in scope}
         for item in chosen:
             item.content_override = IGNORE if value else None
@@ -744,6 +747,14 @@ class Session:
         self._reapply_overrides(self.items)
         return done
 
+    def _with_collections(self, items: list[MediaItem]) -> list[MediaItem]:
+        """With collections on a film depends on the other films: a partial re-analysis takes
+        the whole shortcut (or all the drops)."""
+        if not items or not self.settings.collections.active:
+            return items
+        origins = {i.origin for i in items}
+        return [i for i in self.items if i.origin in origins]
+
     def analyze_subset(
         self, items: list[MediaItem], *,
         siblings_cache: dict[tuple[Path, Path | None], list[str]] | None = None,
@@ -758,6 +769,7 @@ class Session:
         """
         if self.mode is not Mode.PLEX:
             return self.analyze(cancel=cancel, progress=progress, on_item=on_item)
+        items = self._with_collections(items)
         ids = {i.id for i in items}
         for item_id in ids:  # their old conflicts / statuses describe a state that is gone
             self._conflicts.pop(item_id, None)
@@ -1556,7 +1568,8 @@ class Session:
             elif item.group_id not in seen:
                 seen.add(item.group_id)
                 groups.append(by_group[item.group_id])
-        before = {i.id: self._fingerprint(i) for g in groups for i in g}
+        scope = self._with_collections([i for g in groups for i in g])
+        before = {i.id: self._fingerprint(i) for i in scope}
         for item in chosen:
             item.content_override = wanted_values[item.id]
             item.user_name = None  # the name follows the new type
@@ -1568,7 +1581,9 @@ class Session:
             self._reanalyze_group(group=group)
         if value == IGNORE:
             self._apply_ignores(self.items)
-        return [i for g in groups for i in g if self._fingerprint(i) != before[i.id]]
+        changed = [i for i in scope if self._fingerprint(i) != before[i.id]]
+        self.pending_check.update(i.id for i in changed)
+        return changed
 
     @staticmethod
     def _extra_base(item: MediaItem) -> str:
@@ -1587,6 +1602,7 @@ class Session:
         """Re-run the in-place analysis on one group; names are not parsed again, only the override changed."""
         if group is None:
             group = self._group_of(item)
+        group = self._with_collections(group)
         analyze_plex(group, self.settings, self._context().parser, reuse_release=True,
                      siblings_cache=self._siblings)
         self._apply_manual_names(group)

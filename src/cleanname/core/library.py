@@ -17,6 +17,20 @@ _YEAR_GROUP = re.compile(r"\s*\((\d{4})\)\s*$")
 _DROPPED_PUNCT = re.compile(r"['’‘`.,:;!?\"“”\-–—]")
 
 
+_COLLECTION = re.compile(r"^.+[ .]collection$", re.IGNORECASE)
+DATE_PREFIX = re.compile(r"^(\d{4}(?:-\d{2}-\d{2})?) - (?=.)")
+
+
+def is_collection_name(name: str) -> bool:
+    """``<something> Collection`` (release packs with tags after the word do not match)."""
+    return bool(_COLLECTION.match(name))
+
+
+def folder_title_name(path: Path) -> str:
+    """Name of a film folder as it must be parsed: inside a collection, without its date prefix."""
+    return DATE_PREFIX.sub("", path.name) if is_collection_name(path.parent.name) else path.name
+
+
 @dataclass(slots=True)
 class LibraryEntry:
     """One existing library folder, split into title, year and provider ids."""
@@ -25,6 +39,7 @@ class LibraryEntry:
     title: str
     year: int | None = None
     provider_ids: dict[str, str] = field(default_factory=dict)
+    parent: str | None = None  # collection folder holding it
 
 
 def parse_library_folder_name(name: str) -> LibraryEntry:
@@ -105,6 +120,7 @@ class LibraryIndex:
     movies: list[LibraryEntry] = field(default_factory=list)
     shows: list[LibraryEntry] = field(default_factory=list)
     load_warnings: list[str] = field(default_factory=list)
+    collections: list[str] = field(default_factory=list)  # movie collection folders (when enabled)
     _movie_idx: dict[str, list[LibraryEntry]] = field(init=False, repr=False, default_factory=dict)
     _show_idx: dict[str, list[LibraryEntry]] = field(init=False, repr=False, default_factory=dict)
 
@@ -120,12 +136,20 @@ class LibraryIndex:
         )
 
     @classmethod
-    def load(cls, roots: LibraryRoots) -> LibraryIndex:
+    def load(cls, roots: LibraryRoots, *, collections: bool = False) -> LibraryIndex:
         """Scan one level of each root (read-only); unreadable roots only add a warning."""
         warnings: list[str] = []
         movies = _scan_root(roots.movies, "movies", warnings)
         shows = _scan_root(roots.tv, "tv", warnings)
-        index = cls.from_folder_names(movies, shows)
+        found = [n for n in movies if is_collection_name(n)] if collections else []
+        index = cls.from_folder_names([n for n in movies if n not in found], shows)
+        for coll in found:
+            for name in _scan_root(str(Path(roots.movies) / coll), "movies", warnings):
+                entry = parse_library_folder_name(DATE_PREFIX.sub("", name))
+                entry.folder_name, entry.parent = name, coll
+                index.movies.append(entry)
+        index.collections = found
+        index._movie_idx = _group(index.movies)
         index.load_warnings = warnings
         return index
 

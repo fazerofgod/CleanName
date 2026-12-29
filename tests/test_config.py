@@ -134,3 +134,15 @@ def test_migration_skipped_for_v2_and_applies_without_version() -> None:
     assert load_settings().verify_shortcuts_on_startup is False
     p.write_text(json.dumps({"verify_shortcuts_on_startup": False}))
     assert load_settings().verify_shortcuts_on_startup is True
+
+
+def test_preferences_collections_group(qtbot) -> None:
+    from cleanname.ui.preferences_dialog import PreferencesDialog
+
+    dialog = PreferencesDialog(Settings(), neurelease_available=False)
+    qtbot.addWidget(dialog)
+    assert dialog.result_settings().collections == Settings().collections
+    dialog.collection_mode_combo.setCurrentIndex(dialog.collection_mode_combo.findData("sequels"))
+    dialog.collection_sort_combo.setCurrentIndex(dialog.collection_sort_combo.findData("date"))
+    result = dialog.result_settings().collections
+    assert (result.mode, result.sort) == ("sequels", "date")

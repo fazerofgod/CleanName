@@ -15,8 +15,15 @@ from cleanname.core.associations import SUBS_FOLDERS, associate
 from cleanname.core.classify import FOLDER_CATEGORIES, SAMPLE_FOLDERS, classify_item
 from cleanname.core.cleaner import clean_item
 from cleanname.core.config import Settings
+from cleanname.core.film_collections import REVIEW_PREFIX, Decision, Film, assign
+from cleanname.core.film_info import film_info
 from cleanname.core.formatting import SEASON_DIR_RE
-from cleanname.core.library import LibraryIndex, title_key
+from cleanname.core.library import (
+    LibraryIndex,
+    folder_title_name,
+    is_collection_name,
+    title_key,
+)
 from cleanname.core.models import (
     ExtraCategory,
     FileRole,
@@ -48,7 +55,7 @@ _MAX_CONTEXT_LEVELS = 3
 # warnings produced by the Plex target builders (dropped before a recomputation)
 _TARGET_WARNING_PREFIXES = (
     "no year recognized", "ambiguous", "date-based", "season unknown for extra",
-    "file name truncated",
+    "file name truncated", REVIEW_PREFIX,
 )
 LEFT_IN_PLACE = "left in place"
 UNLINKED_SUBTITLE = "not linked to a video — left in place"
@@ -65,7 +72,8 @@ class AnalysisContext:
 
 def make_context(settings: Settings, mode: Mode, rename_rules: list[Rule] | None = None) -> AnalysisContext:
     """Build a context; the library index is only loaded (read-only) in ORGANIZE mode."""
-    library = LibraryIndex.load(settings.roots) if mode is Mode.ORGANIZE else None
+    library = (LibraryIndex.load(settings.roots, collections=settings.collections.active)
+               if mode is Mode.ORGANIZE else None)
     return AnalysisContext(settings, mode, get_parser(settings.parsing.second_opinion), library, list(rename_rules or []))
 
 
@@ -120,12 +128,13 @@ class _State:
     extra_index: dict[str, int | None] = field(default_factory=dict)
     movies_with_files: set[str] = field(default_factory=set)  # movies that come with sidecars, extras or a sample
     rename_index: dict[str, int] = field(default_factory=dict)
+    collections: dict[str, Decision] = field(default_factory=dict)  # movies and their extras
     fresh: bool = True  # False when recomputing: confidence deltas are not re-applied
 
 
 def _parse_folder(path: Path, st: _State) -> ReleaseInfo | None:
     if path not in st.folder_cache:
-        st.folder_cache[path] = st.ctx.parser.parse(path.name, is_dir=True)
+        st.folder_cache[path] = st.ctx.parser.parse(folder_title_name(path), is_dir=True)
     return st.folder_cache[path]
 
 
@@ -231,10 +240,40 @@ def _prepare_organize(items: list[MediaItem], st: _State) -> None:
     for members in groups.values():
         for pos, member in enumerate(members, start=1):
             st.extra_index[member.id] = pos if len(members) > 1 else None
-    _movies_with_files(items, st)
+    owners = _movies_with_files(items, st)
+    _plan_collections(items, st, owners)
 
 
-def _movies_with_files(items: list[MediaItem], st: _State) -> None:
+def _plan_collections(items: list[MediaItem], st: _State, owners: dict[str, str]) -> None:
+    """Collection of every movie (all go to the movies root: one batch); extras follow theirs."""
+    st.collections.clear()
+    settings = st.ctx.settings
+    if not settings.collections.active or not settings.roots.movies:
+        return
+    root = Path(settings.roots.movies)
+    by_id = {i.id: i for i in items}
+    mains = [i for i in items if i.role is FileRole.VIDEO and not i.is_dir
+             and i.media_type is MediaType.MOVIE and i.release is not None and i.release.title]
+    per_folder: dict[Path, set[str]] = {}
+    for m in mains:
+        per_folder.setdefault(m.source.parent, set()).add(title_key(m.release.title))
+    films = []
+    for m in mains:
+        folder = m.source.parent
+        nfo = [by_id[s].source for s in m.linked_ids
+               if s in by_id and by_id[s].role is FileRole.METADATA]
+        own = folder if len(per_folder[folder]) == 1 and m.id in st.movies_with_files else None
+        inside = next((p.name for p in (folder, folder.parent)
+                       if p.parent == root and is_collection_name(p.name)), None)
+        films.append(Film(m.id, m.release.title, m.release.year,
+                          film_info(m, nfo, settings, own_folder=own), inside))
+    st.collections.update(assign(films, st.ctx.library.collections if st.ctx.library else [], settings))
+    for extra_id, owner in owners.items():
+        if owner in st.collections:
+            st.collections[extra_id] = st.collections[owner]
+
+
+def _movies_with_files(items: list[MediaItem], st: _State) -> dict[str, str]:
     """Movies that come with other files (sidecars, extras, a sample): only those get a folder of their own."""
     st.movies_with_files.clear()
     by_title: dict[str, list[MediaItem]] = {}
@@ -259,12 +298,15 @@ def _movies_with_files(items: list[MediaItem], st: _State) -> None:
         alone = by_folder.get(folder, [])  # no usable title: the only movie of that folder
         return alone if len(alone) == 1 else []
 
+    owner_of: dict[str, str] = {}  # extra -> its movie
     for item in items:
         folder = item.source.parent
         if item.media_type is MediaType.EXTRA:
             if folder.name.lower() in FOLDER_CATEGORIES:
                 folder = folder.parent
             found = owners(st.extra_ctx.get(item.id), folder)
+            if found:
+                owner_of[item.id] = found[0].id
         elif item.media_type is MediaType.SAMPLE:
             if folder.name.lower() in SAMPLE_FOLDERS:
                 folder = folder.parent
@@ -272,6 +314,7 @@ def _movies_with_files(items: list[MediaItem], st: _State) -> None:
         else:
             continue
         st.movies_with_files.update(m.id for m in found)
+    return owner_of
 
 
 def _extra_episode_key(item: MediaItem, ctx_rel: ReleaseInfo) -> _EpisodeKey | None:
@@ -327,6 +370,8 @@ def _propose_organize(item: MediaItem, st: _State) -> None:
         return
     ext = item.source.suffix
     release = item.release
+    decision = st.collections.get(item.id) or Decision()
+    folder = None if decision.review else decision.folder
     if item.media_type is MediaType.EXTRA and item.extra is not None:
         context = st.extra_ctx.get(item.id)
         if context is None:
@@ -341,13 +386,17 @@ def _propose_organize(item: MediaItem, st: _State) -> None:
         target = build_extra_target(
             release, item.extra, ext, stem, context=context, roots=settings.roots,
             library=library, settings=settings, episode_stem=episode_stem,
-            index=st.extra_index.get(item.id))
+            index=st.extra_index.get(item.id), collection=folder, prefix=decision.prefix)
         _apply_target(item, target, st, item.extra.needs_review)
     elif item.media_type is MediaType.MOVIE:
         # a folder of its own only for a movie that comes with other files (or that the library holds in one)
         target = build_movie_target(release, ext, roots=settings.roots, library=library,
-                                    settings=settings, with_folder=item.id in st.movies_with_files)
-        _apply_target(item, target, st, False)
+                                    settings=settings,
+                                    with_folder=item.id in st.movies_with_files or bool(folder and decision.prefix),
+                                    collection=folder, prefix=decision.prefix)
+        if decision.review:
+            target.warnings.append(REVIEW_PREFIX + decision.review)
+        _apply_target(item, target, st, bool(decision.review))
     elif item.media_type is MediaType.EPISODE:
         target = build_episode_target(release, ext, roots=settings.roots, library=library,
                                       settings=settings)

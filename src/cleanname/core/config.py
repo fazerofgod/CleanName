@@ -191,6 +191,20 @@ class NamingSettings:
     movie_folders: bool = True
 
 
+@dataclass(slots=True)
+class CollectionSettings:
+    """Optional ``… Collection`` folders for movies (see ``core/film_collections``)."""
+
+    mode: str = "off"  # off | sequels | distributor (anything else: off)
+    sort: str = "name"  # name | date (anything else: name)
+    overrides: dict[str, str] = field(default_factory=dict)  # "Title (Year)" or "Title" -> collection
+    studios: dict[str, str] = field(default_factory=dict)  # studio alias -> label
+
+    @property
+    def active(self) -> bool:
+        return self.mode in ("sequels", "distributor")
+
+
 SETTINGS_VERSION = 4  # 2: verify_shortcuts_on_startup on by default; 3: ``naming`` section; 4: new default season folder
 
 
@@ -210,6 +224,7 @@ class Settings:
     parsing: ParsingSettings = field(default_factory=ParsingSettings)
     cleanup: CleanupSettings = field(default_factory=CleanupSettings)
     naming: NamingSettings = field(default_factory=NamingSettings)
+    collections: CollectionSettings = field(default_factory=CollectionSettings)
     rename_presets: dict[str, list[dict]] = field(default_factory=dict)
     bookmarks: list[str] = field(default_factory=list)  # folders re-scanned by "Verify"
     verify_shortcuts_on_startup: bool = True  # quietly look for new items in the shortcuts at launch

@@ -64,6 +64,8 @@ def config_fingerprint(settings: Settings) -> str:
              ("clean", "naming", "extras", "extensions", "roots", "parsing", "review_threshold")}
     scan = settings.scan
     parts["scan"] = [scan.max_depth, scan.follow_symlinks, scan.include_hidden, list(scan.exclude_patterns)]
+    if settings.collections.active:  # off: fingerprints stay what they were before collections
+        parts["collections"] = to_jsonable(settings.collections)
     raw = json.dumps([CACHE_VERSION, _layout(), parts], sort_keys=True)
     return hashlib.sha1(raw.encode()).hexdigest()
 

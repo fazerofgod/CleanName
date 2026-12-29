@@ -94,6 +94,7 @@ class _Resolved:
     title: str
     year: int | None
     existing: bool = False  # the folder is one the library already holds
+    parent: str | None = None  # collection folder of the existing one
 
 
 def _fail(root: Path, message: str, review: bool = False) -> PlexTarget:
@@ -105,6 +106,18 @@ def _safe(name: str, settings: Settings) -> str:
     safe = sanitize_component(name, portable=clean.portable_names,
                               colon_replacement=clean.colon_replacement)
     return apply_word_separator(safe, clean.word_separator)
+
+
+def _place(res: _Resolved, collection: str | None, prefix: str | None) -> list[str]:
+    """Film folder, below its collection. An existing library folder stays where it is."""
+    if res.existing:
+        return [res.parent, res.folder] if res.parent else [res.folder]
+    if collection is None:
+        return [res.folder]
+    name = res.folder
+    if prefix:
+        name, _ = truncate_name(f"{prefix} - {name}", "")
+    return [collection, name]
 
 
 def _file_name(stem: str, ext: str, settings: Settings, target: PlexTarget) -> str:
@@ -124,7 +137,7 @@ def _resolve(
         entry: LibraryEntry = match.entry
         target.traces.append(RuleTrace(
             "library-match", title, entry.folder_name, f"{kind} {match.kind}: existing folder reused"))
-        return _Resolved(entry.folder_name, entry.title, entry.year, existing=True)
+        return _Resolved(entry.folder_name, entry.title, entry.year, existing=True, parent=entry.parent)
     if match.kind == "ambiguous":
         names = ", ".join(repr(c.folder_name) for c in match.candidates)
         target.needs_review = True
@@ -203,6 +216,7 @@ def build_personal_name(stem: str, ext: str, settings: Settings) -> str:
 def build_movie_target(
     release: ReleaseInfo, ext: str, *, roots: LibraryRoots, library: LibraryIndex,
     settings: Settings, version: str | None = None, with_folder: bool = True,
+    collection: str | None = None, prefix: str | None = None,
 ) -> PlexTarget:
     """``<movies>/Title (Year)/Title (Year)[ {edition-X}][ - ptN][ - version].ext``.
 
@@ -225,8 +239,10 @@ def build_movie_target(
         resolution=rel.resolution, source=rel.source, languages=rel.languages,
     ), part=rel.part, version=version)
     if with_folder or res.existing:
-        target.folders = [res.folder]
+        target.folders = _place(res, collection, prefix)
     else:
+        if collection:
+            target.folders = [collection]
         target.traces.append(RuleTrace("movie-no-folder", release.title or "", root.name,
                                        "no associated file: placed directly in the movies root"))
     target.filename = _file_name(stem, ext, settings, target)
@@ -311,6 +327,7 @@ def build_extra_target(
     release: ReleaseInfo, extra: ExtraInfo, ext: str, original_stem: str, *,
     context: ReleaseInfo, roots: LibraryRoots, library: LibraryIndex, settings: Settings,
     episode_stem: str | None = None, index: int | None = None,
+    collection: str | None = None, prefix: str | None = None,
 ) -> PlexTarget:
     """Place an extra in its Plex extras folder (or inline next to its episode)."""
     scope = extra.scope
@@ -336,7 +353,10 @@ def build_extra_target(
         target.needs_review = True
         scope = ExtraScope.SHOW
 
-    if scope is ExtraScope.MOVIE or scope is ExtraScope.SHOW:
+    if scope is ExtraScope.MOVIE:
+        target.folders = [*_place(res, collection, prefix), category.folder_name]
+        name = desc
+    elif scope is ExtraScope.SHOW:
         target.folders = [res.folder, category.folder_name]
         name = desc
     elif scope is ExtraScope.SEASON:

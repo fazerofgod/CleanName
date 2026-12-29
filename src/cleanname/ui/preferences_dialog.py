@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -40,6 +41,8 @@ from cleanname.ui import style
 _EXT_RE = re.compile(r"^[a-z0-9]{1,10}$")
 _FORBIDDEN = set('/\\:*?"<>|')
 _TITLE_CASE = [("Auto", "auto"), ("Preserve", "preserve"), ("Title Case", "title")]
+_COLLECTION_MODES = [("Off", "off"), ("Sagas and sequels", "sequels"), ("Studio", "distributor")]
+_COLLECTION_SORTS = [("By name", "name"), ("By release date", "date")]
 _SEPARATORS = [("Spaces", "space"), ("Dots", "dot")]
 _VERIFY = [("Hash (safest)", "hash"), ("Size (faster)", "size")]
 _CLEANUP_MODES = [("Dry run", "dry_run"), ("Confirm", "confirm"), ("Automatic", "auto")]
@@ -136,6 +139,13 @@ class PreferencesDialog(QDialog):
         form.addRow(note)
         self.update_check = QCheckBox("Check for updates at launch")
         form.addRow(self.update_check)
+        group = QGroupBox("Collections")
+        rows = QFormLayout(group)
+        self.collection_mode_combo = _combo(_COLLECTION_MODES)
+        self.collection_sort_combo = _combo(_COLLECTION_SORTS)
+        rows.addRow("Group movies", self.collection_mode_combo)
+        rows.addRow("Order", self.collection_sort_combo)
+        form.addRow(group)
         return page
 
     def _naming_tab(self) -> QWidget:
@@ -292,6 +302,9 @@ class PreferencesDialog(QDialog):
     def _load(self, s: Settings) -> None:
         self.startup_verify_check.setChecked(s.verify_shortcuts_on_startup)
         self.update_check.setChecked(s.check_for_updates)
+        for combo, value in ((self.collection_mode_combo, s.collections.mode),
+                             (self.collection_sort_combo, s.collections.sort)):
+            combo.setCurrentIndex(max(0, combo.findData(value)))
         self.case_combo.setCurrentIndex(max(0, self.case_combo.findData(s.clean.title_case)))
         self.separator_combo.setCurrentIndex(
             max(0, self.separator_combo.findData(s.clean.word_separator)))
@@ -331,6 +344,8 @@ class PreferencesDialog(QDialog):
         s = copy.deepcopy(self._original)
         s.verify_shortcuts_on_startup = self.startup_verify_check.isChecked()
         s.check_for_updates = self.update_check.isChecked()
+        s.collections.mode = self.collection_mode_combo.currentData()
+        s.collections.sort = self.collection_sort_combo.currentData()
         s.clean.title_case = self.case_combo.currentData()
         s.clean.word_separator = self.separator_combo.currentData()
         s.clean.portable_names = self.portable_check.isChecked()
