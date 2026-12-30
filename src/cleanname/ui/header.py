@@ -1,16 +1,16 @@
-"""Single-line header of the right column: menu, search and filters on the left; naming, clean, refresh and Apply on the right."""
+"""Single-line header of the right column: views and filters on the left; collections, naming, clean, refresh and Apply on the right."""
 
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPainter, QPen
-from PySide6.QtWidgets import QGridLayout, QMenu, QWidget
+from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QMenu, QWidget
 
 from cleanname.ui import style
-from cleanname.ui.widgets import ApplyButton, ControlButton, SearchField, StyledComboBox
+from cleanname.ui.widgets import ApplyButton, ControlButton, SearchField, SegmentedControl, StyledComboBox
 
 HEADER_V_MARGIN = 12
-SEARCH_WIDTH = 220
+SEARCH_WIDTH = 120  # at least; it fills the sidebar
 
 
 def apply_text(count: int | None, held_back: str = "", hidden: int = 0) -> str:
@@ -32,17 +32,20 @@ def apply_text(count: int | None, held_back: str = "", hidden: int = 0) -> str:
 class HeaderBar(QWidget):
     """One row, 20 px side margins and 12 px top and bottom.
 
-    Left to right: the ☰ menu button, search, type filter, status filter, stretch, naming format, the broom (Clean Directory), Refresh and Apply. All controls are 32 px high and share the same vertical centre.
+    Left to right: views, type filter, status filter, stretch, collections, naming format, the broom (Clean
+    Directory), Refresh and Apply. All controls are 32 px high and share the same vertical centre.
+    ``tools`` (the ⚙ menu button and the search) sits on top of the sidebar, and here when the sidebar is hidden.
     """
 
-    def __init__(self, type_filters: list[tuple[str, str]],
+    def __init__(self, view_labels: list[str], type_filters: list[tuple[str, str]],
                  status_filters: list[tuple[str, str]], parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("headerBar")
-        grid = QGridLayout(self)
+        grid = self._grid = QGridLayout(self)
         grid.setContentsMargins(style.PAGE_MARGIN, HEADER_V_MARGIN, style.PAGE_MARGIN, HEADER_V_MARGIN)
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(3)
+        self.segmented = SegmentedControl(view_labels)  # wired by the window
         self.type_combo = StyledComboBox()
         for label, key in type_filters:
             self.type_combo.addItem(label, key)
@@ -53,28 +56,40 @@ class HeaderBar(QWidget):
         self.status_combo.setToolTip("Filter by status")
         self.search = SearchField()
         self.search.setPlaceholderText("Search")
-        self.search.setFixedWidth(SEARCH_WIDTH)
+        self.search.setMinimumWidth(SEARCH_WIDTH)
         self.apply_button = ApplyButton(apply_text(0))
         self.apply_button.setToolTip("Rename everything now (⌘↩)")
         self.apply_button.setDefault(True)
+        self.collection_button = ControlButton(glyph="collection")
+        self.collection_button.setToolTip("Group films by collection…")
         self.naming_button = ControlButton(glyph="naming")
         self.naming_button.setToolTip("Naming format…")
         self.clean_button = ControlButton(glyph="broom")
         self.clean_button.setToolTip("Clean Directory… (⇧⌘K)")
         self.verify_button = ControlButton("Refresh")  # text only: ControlButton has no glyph + text
         self.verify_button.setToolTip("Refresh (⌘R)")
-        self.menu_button = ControlButton(glyph="menu")
+        self.menu_button = ControlButton(glyph="gear")
         self.menu_button.setToolTip("Menu")
         self._menu: QMenu | None = None
-        row = [self.menu_button, self.search, self.type_combo, self.status_combo, None,
+        self.tools = QWidget()
+        tools = QHBoxLayout(self.tools)
+        tools.setContentsMargins(0, 0, 0, 0)
+        tools.setSpacing(8)
+        tools.addWidget(self.menu_button)
+        tools.addWidget(self.search, 1)
+        row = [self.tools, self.segmented, self.type_combo, self.status_combo, None, self.collection_button,
                self.naming_button, self.clean_button, self.verify_button, self.apply_button]
         for column, widget in enumerate(row):
             if widget is not None:
                 grid.addWidget(widget, 0, column, Qt.AlignmentFlag.AlignVCenter)
         grid.setColumnStretch(4, 1)
 
+    def take_tools(self) -> None:
+        """Bring the menu and the search back here (the sidebar that holds them is hidden)."""
+        self._grid.addWidget(self.tools, 0, 0, Qt.AlignmentFlag.AlignVCenter)
+
     def set_menu(self, menu: QMenu) -> None:
-        """Attach the ☰ menu (built by the window)."""
+        """Attach the ⚙ menu (built by the window)."""
         self._menu = menu
         self.menu_button.setMenu(menu)
 

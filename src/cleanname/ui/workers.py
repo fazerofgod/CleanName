@@ -53,6 +53,7 @@ class ScanActivity:
 
 EDIT_CONTENT = "content"
 EDIT_RESET_NAMES = "reset_names"
+EDIT_FIX = "fix"
 EDIT_REMOVE = "remove"
 EDIT_CLEAR_DROPS = "clear_drops"
 
@@ -65,6 +66,7 @@ class EditResult:
     ids: list[str]  # items to repaint (changed ones and the requested ones)
     rows: list[RowNode]  # session.tree() after the edit (computed once, off the UI thread)
     seconds: float = 0.0
+    changed: list[str] = field(default_factory=list)  # EDIT_FIX: the items that got a new name
 
 
 def _user_task(fn):
@@ -281,6 +283,10 @@ class AnalysisWorker(QObject):
     def reset_names(self, ids: list[str]) -> None:
         """Forget the manual name of ``ids``."""
         self._post(self._request_edit, EDIT_RESET_NAMES, list(ids), None)
+
+    def fix_errors(self, ids: list[str]) -> None:
+        """Solve the errors of ``ids`` the app can solve (names in the list, nothing on disk)."""
+        self._post(self._request_edit, EDIT_FIX, list(ids), None)
 
     def remove(self, ids: list[str]) -> None:
         """Take ``ids`` (and their sidecars) out of the list."""
@@ -652,6 +658,8 @@ class AnalysisWorker(QObject):
                     for item in session.set_user_name(item_id, None):
                         seen[item.id] = item
                 changed = list(seen.values())
+            elif kind == EDIT_FIX:
+                changed = session.fix_errors(ids)
             elif kind == EDIT_REMOVE:
                 session.remove(ids)
                 if not session.items:
@@ -665,7 +673,10 @@ class AnalysisWorker(QObject):
             touched = [] if removal else list(dict.fromkeys([*ids, *(i.id for i in changed)]))
             elapsed = time.perf_counter() - started
             log.debug("edit %s on %d item(s): %.1f ms", kind, len(ids), elapsed * 1000)
-            self.edit_finished.emit(EditResult(kind, touched, rows, elapsed))
+            if kind == EDIT_FIX:
+                known = session.item_map()
+                touched = [i for i in touched if i in known]
+            self.edit_finished.emit(EditResult(kind, touched, rows, elapsed, [i.id for i in changed]))
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             self._fail("The edit", exc)
 

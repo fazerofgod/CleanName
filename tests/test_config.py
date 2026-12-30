@@ -13,7 +13,7 @@ from cleanname.core.config import (
 
 def test_defaults() -> None:
     s = Settings()
-    assert s.version == 4 and s.verify_shortcuts_on_startup and s.default_mode == "clean" and s.review_threshold == 0.6
+    assert s.version == 5 and s.verify_shortcuts_on_startup and s.default_mode == "clean" and s.review_threshold == 0.6
     assert s.scan.max_depth == 3 and s.scan.max_items == 2000
     assert s.scan.folder_drop_behavior["organize"] == "contents"
     assert "mkv" in s.extensions.video and s.extensions.metadata == ["nfo"]
@@ -67,7 +67,7 @@ def test_invalid_types_use_defaults(caplog: pytest.LogCaptureFixture) -> None:
         s = load_settings()
     assert s.review_threshold == 0.6 and s.scan.max_depth == 3
     assert s.scan.exclude_patterns == Settings().scan.exclude_patterns
-    assert s.clean == Settings().clean and s.version == 4
+    assert s.clean == Settings().clean and s.version == 5
     assert "Invalid type" in caplog.text
 
 
@@ -120,8 +120,8 @@ def test_migration_v1_turns_startup_check_on_once() -> None:
     p.parent.mkdir(parents=True)
     p.write_text(json.dumps({"version": 1, "verify_shortcuts_on_startup": False, "default_mode": "plex"}))
     s = load_settings()
-    assert s.verify_shortcuts_on_startup is True and s.version == 4 and s.default_mode == "plex"
-    assert json.loads(p.read_text())["version"] == 4  # persisted: applied only once
+    assert s.verify_shortcuts_on_startup is True and s.version == 5 and s.default_mode == "plex"
+    assert json.loads(p.read_text())["version"] == 5  # persisted: applied only once
     s.verify_shortcuts_on_startup = False  # the user unticks the box in Settings
     save_settings(s)
     assert load_settings().verify_shortcuts_on_startup is False
@@ -146,3 +146,15 @@ def test_preferences_collections_group(qtbot) -> None:
     dialog.collection_sort_combo.setCurrentIndex(dialog.collection_sort_combo.findData("date"))
     result = dialog.result_settings().collections
     assert (result.mode, result.sort) == ("sequels", "date")
+
+
+def test_migration_v4_turns_collections_on_once(tmp_path: Path) -> None:
+    p = tmp_path / "settings.json"
+    p.write_text(json.dumps({"version": 4, "collections": {"mode": "off"}}))
+    s = load_settings(p)
+    assert s.collections.mode == "sequels"
+    s.collections.mode = "off"  # the user turns it off: kept from now on
+    save_settings(s, p)
+    assert load_settings(p).collections.mode == "off"
+    p.write_text(json.dumps({"version": 4, "collections": {"mode": "distributor"}}))
+    assert load_settings(p).collections.mode == "distributor"

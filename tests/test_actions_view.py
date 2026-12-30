@@ -9,6 +9,7 @@ import pytest
 from cleanname.core.models import ItemStatus, MediaItem, MediaType, Mode, OperationPlan
 from cleanname.core.structural import (
     ALL_SHORTCUTS,
+    NOT_STRUCTURAL,
     ActionCategory,
     actions_by_origin,
     alert_actions,
@@ -66,7 +67,8 @@ def test_alerts_from_conflicts_failures_and_apply_alerts_not_review(tmp_path: Pa
     assert all(a.category is ActionCategory.ALERTS for a in alerts)
     by = actions_by_origin(OperationPlan(Mode.PLEX), [conflict, failed, review, flagged],
                            {str(flagged.source): (ItemStatus.CONFLICT, "gone")})
-    assert len(by["/s"]) == 2 and len(by[ALL_SHORTCUTS]) == 2 and len(by[None]) == 1
+    assert [a.category for a in by["/s"]].count(ActionCategory.REVIEW) == 1  # to review: listed, not an error
+    assert len(by["/s"]) == 3 and len(by[ALL_SHORTCUTS]) == 3 and len(by[None]) == 1
 
 
 # -- view ---------------------------------------------------------------------------------------
@@ -82,14 +84,28 @@ def test_view_groups_by_category_and_signals(qtbot) -> None:
     acts = [StructuralAction(ActionCategory.MOVES, "Dune", "move x", Path("/a/x.mkv"), ["i1"]),
             StructuralAction(ActionCategory.ALERTS, "d", "boom", Path("/a/y.mkv"), ["i2"])]
     view.set_actions(acts)
-    assert view.tree.topLevelItem(0).text(0) == "Moves into folders (1)" and view.action_count() == 2
-    leaf = view.tree.topLevelItem(0).child(0).child(0)
+    tabs = [view.tabs.tabText(i) for i in range(view.tabs.count())]
+    assert tabs == ["Errors (1)", "Collections (0)", "Moves into folders (1)"] and view.action_count() == 2
+    assert view.category() is ActionCategory.ALERTS and "Fix" in view.banner.label.text()
+    view.show_category(ActionCategory.MOVES)
+    assert view.tree.topLevelItemCount() == 1 and view.tree.topLevelItem(0).text(0) == "Dune (1)"
+    leaf = view.tree.topLevelItem(0).child(0)
     view.tree.setCurrentItem(leaf)
     with qtbot.waitSignal(view.reveal_requested) as reveal:
         view.finder_button.click()
     with qtbot.waitSignal(view.select_requested) as select:
         view.select_button.click()
     assert reveal.args == [Path("/a/x.mkv")] and select.args == [["i1"]]
+    with qtbot.waitSignal(view.fix_requested) as one:  # one by one: the Fix cell of the row
+        view.tree.itemClicked.emit(leaf, 2)
+    assert leaf.text(2) == "Fix" and one.args == [[acts[0]], False]
+    with qtbot.waitSignal(view.fix_requested) as every:
+        view.fix_all_button.click()
+    assert every.args == [[acts[0]], True]
+    view.set_grouping(False)
+    view.show_category(ActionCategory.COLLECTIONS)
+    with qtbot.waitSignal(view.collections_requested):
+        view.fix_all_button.click()
     with qtbot.assertNotEmitted(view.filter_changed):
         view.set_filter("/b/Series")
     assert view.filter_path() == "/b/Series"
@@ -126,7 +142,8 @@ def test_banner_counts_and_hides_on_pages(qtbot, tmp_path: Path, loose: Path) ->
     lib = loose
     win = _loaded(qtbot, tmp_path, lib)
     win.show()
-    n = len(win.session.actions_by_origin[str(lib)])
+    moves = lambda slot: [a for a in win.session.actions_by_origin[slot] if a.category not in NOT_STRUCTURAL]  # noqa: E731
+    n = len(moves(str(lib)))
     assert n > 0 and win.change_banners.count == n and win.change_banners.isVisibleTo(win)
     assert win.change_banners.label.text() == pending_text(n)
     win.set_view(VIEW_SIZES)
@@ -135,10 +152,10 @@ def test_banner_counts_and_hides_on_pages(qtbot, tmp_path: Path, loose: Path) ->
     assert win.change_banners.isVisibleTo(win)
     win.set_view(VIEW_ACTIONS)
     assert not win.change_banners.isVisibleTo(win)
-    assert win.actions_view.action_count() == n
+    assert win.actions_view.action_count() == len(win.session.actions_by_origin[str(lib)]) > n
     win.set_view(VIEW_FILES)
     win.shortcuts.select_path(None)  # All shortcuts: same count here (a single shortcut)
-    qtbot.waitUntil(lambda: win.change_banners.count == len(win.session.actions_by_origin[ALL_SHORTCUTS]))
+    qtbot.waitUntil(lambda: win.change_banners.count == len(moves(ALL_SHORTCUTS)))
 
 
 def test_review_opens_actions_with_filter_and_filter_selects_shortcut(qtbot, tmp_path: Path, loose: Path) -> None:
@@ -172,3 +189,72 @@ def test_select_switches_to_files_and_reveal_uses_path(qtbot, tmp_path: Path, lo
     assert win._view == VIEW_FILES and win.central.currentWidget() is win.views
     ids = {win.model.node_item(win.proxy.mapToSource(i)).id for i in win.tree.selectionModel().selectedRows()}
     assert set(action.item_ids) <= ids
+
+
+# -- fixing from the page ------------------------------------------------------------------------
+def _files(root: Path) -> set[str]:
+    return {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+
+
+@pytest.fixture
+def saga(tmp_path: Path) -> Path:
+    root = tmp_path / "films"
+    for name in ("Shrek.2001.1080p.BluRay-GRP", "Shrek.2.2004.1080p.BluRay-GRP", "Heat.1995.1080p.BluRay-GRP"):
+        (root / name).mkdir(parents=True)
+        (root / name / f"{name}.mkv").write_bytes(b"x")
+        (root / name / f"{name}.en.srt").write_bytes(b"s")
+    return root
+
+
+def test_collection_button_proposes_then_groups_and_undo_restores(qtbot, tmp_path: Path, saga: Path, monkeypatch) -> None:
+    win = _loaded(qtbot, tmp_path, saga)
+    win.show()
+    before = _files(saga)
+    win.header.collection_button.click()
+    view = win.actions_view
+    assert win._view == VIEW_ACTIONS and view.category() is ActionCategory.COLLECTIONS
+    assert [view.tree.topLevelItem(i).text(0) for i in range(view.tree.topLevelItemCount())] == ["Shrek Collection (2)"]
+    assert _files(saga) == before  # only proposed
+    asked: list[str] = []
+    monkeypatch.setattr(win, "_ask", lambda _t, text, _c="": bool(asked.append(text)))
+    view.fix_all_button.click()
+    assert asked and _files(saga) == before  # refused: nothing moves
+    monkeypatch.setattr(win, "_ask", lambda *_a: True)
+    view.fix_all_button.click()
+    qtbot.waitUntil(lambda: not win.is_busy and not win._plan_stale and _files(saga) != before, timeout=30000)
+    after = _files(saga)
+    assert sum(f.startswith("Shrek Collection/") for f in after) == 4 and len(after) == 6  # with their subtitles
+    assert "Heat.1995.1080p.BluRay-GRP/Heat.1995.1080p.BluRay-GRP.mkv" in after  # not part of it
+    win.undo_last()
+    qtbot.waitUntil(lambda: not win.is_busy and _files(saga) == before, timeout=30000)
+
+
+def test_fix_one_row_runs_only_that_file(qtbot, tmp_path: Path, saga: Path) -> None:
+    win = _loaded(qtbot, tmp_path, saga)
+    win.show()
+    before = _files(saga)
+    checked = next(i for i in win.session.items if i.source.name == "Shrek.2001.1080p.BluRay-GRP.mkv")
+    win.session.set_checked([checked], True)  # checked in the list, but not what Fix is about
+    win.set_view(VIEW_ACTIONS)
+    view = win.actions_view
+    view.show_category(ActionCategory.RENAMES)
+    rows = [view.tree.topLevelItem(i).child(j) for i in range(view.tree.topLevelItemCount())
+            for j in range(view.tree.topLevelItem(i).childCount())]
+    row = next(r for r in rows if r.text(0).startswith("Heat.1995") and ".mkv" in r.text(0))
+    view.tree.itemClicked.emit(row, 2)
+    qtbot.waitUntil(lambda: not win.is_busy and _files(saga) != before, timeout=30000)
+    changed = _files(saga) - before
+    assert changed and all(f.startswith("Heat (1995)/") for f in changed) and len(changed) == 2
+    assert win.session.is_checked(checked)  # the selection of the user is untouched
+
+
+def test_turn_collections_on_from_the_page(qtbot, tmp_path: Path, saga: Path) -> None:
+    win = _loaded(qtbot, tmp_path, saga)
+    win.settings.collections.mode = "off"
+    win.show()
+    win.show_collections()
+    assert win.actions_view.fix_all_button.text() == "Turn On"
+    win.actions_view.fix_all_button.click()
+    assert win.settings.collections.mode == "sequels"
+    qtbot.waitUntil(lambda: not win.is_busy and not win._plan_stale, timeout=30000)
+    assert win.actions_view.fix_all_button.text() == "Fix All"

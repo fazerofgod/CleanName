@@ -6,6 +6,7 @@ import os
 import time
 from pathlib import Path
 
+import pytest
 from PySide6.QtCore import QModelIndex, Qt
 
 from cleanname.core.config import Settings
@@ -13,6 +14,8 @@ from cleanname.core.models import ItemStatus, MediaItem
 from cleanname.core.progressive import pending_items, plan_chunks
 from cleanname.core.session import RowNode, Session, count_files, is_pending_batch
 from cleanname.ui.main_window import MainWindow
+
+pytestmark = pytest.mark.usefixtures("tick_all")
 
 MOVIES = 27
 
@@ -173,8 +176,8 @@ def test_cancel_midway_rolls_the_streamed_rows_back(qtbot, tmp_path: Path, monke
 def test_chunks_keep_a_show_together_and_movies_apart(tmp_path: Path) -> None:
     lib = _build(tmp_path)
     session = Session(Settings(bookmarks=[str(lib)]))
-    from cleanname.core.scanner import scan
     from cleanname.core.models import Mode
+    from cleanname.core.scanner import scan
 
     items = scan([lib], session.settings, Mode.PLEX, allow_exceed_limit=True,
                  folder_behavior="contents").items
@@ -188,8 +191,8 @@ def test_chunks_keep_a_show_together_and_movies_apart(tmp_path: Path) -> None:
 def test_stream_analysis_leaves_the_items_untouched(tmp_path: Path) -> None:
     lib = _build(tmp_path)
     session = Session(Settings(bookmarks=[str(lib)]))
-    from cleanname.core.scanner import scan
     from cleanname.core.models import Mode
+    from cleanname.core.scanner import scan
 
     items = scan([lib], session.settings, Mode.PLEX, allow_exceed_limit=True,
                  folder_behavior="contents").items

@@ -259,6 +259,9 @@ class MediaItem:
     origin: str | None = None
     #: set by the session: the user ignores this item (or a folder above it): never proposed
     ignored: bool = False
+    #: last collection choice of a film, on its main video (plain strings, kept in the analysis cache):
+    #: [what it depended on, folder, review, prefix, source, place]
+    film: list | None = field(default=None, repr=False, compare=False)
 
     @property
     def final_name(self) -> str:

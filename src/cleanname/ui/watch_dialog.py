@@ -44,14 +44,14 @@ log = logging.getLogger(__name__)
 NOT_SUPPORTED = "not supported yet"
 ADD_WARNING = ("New entries that are certainly safe, INCLUDING those already in this folder, will be "
                "organised without asking. Everything can be undone.")
-_TYPES = {"film": "Films", "serie": "Series", "musique": "Music", "application": "Applications"}
+_TYPES = {"auto": "Films and series", "film": "Films", "serie": "Series", "musique": "Music", "application": "Applications"}
 _COLLECTIONS = {"off": "Off", "sequels": "Sagas", "distributor": "Studio"}
 
 
 class WatchService(QObject):
     """Runs :meth:`Watcher.run` on its own daemon thread. Nothing starts before :meth:`start`."""
 
-    changed = Signal()
+    moved = Signal(str)  # an entry was organised or quarantined: its former path
     status = Signal(str)
 
     def __init__(self, history: HistoryStore, parent: QObject | None = None) -> None:
@@ -101,6 +101,10 @@ class WatchService(QObject):
         self.text = text
         self._emit("status", text)
 
+    def _on_event(self, _level: str, path: str, message: str) -> None:
+        if message == watch.DONE or message.startswith(watch.QUARANTINED):
+            self._emit("moved", path)
+
     def _run(self, previous: threading.Thread | None, settings: Settings | None, stop: threading.Event) -> None:
         if previous is not None:
             previous.join()
@@ -114,7 +118,7 @@ class WatchService(QObject):
                 self._say("No active folder")
                 return
             watcher = watch.Watcher(settings, HistoryStore(self.history.root),
-                                    on_event=lambda *_: self._emit("changed"))
+                                    on_event=self._on_event)
             watcher.busy = self.busy
             watcher.open()
             self._say("Watching")
@@ -186,7 +190,7 @@ class FolderForm(QDialog):
         return box
 
     def _sync(self) -> None:
-        self.collections_combo.setEnabled(self.type_combo.currentData() == "film")
+        self.collections_combo.setEnabled(self.type_combo.currentData() in ("auto", "film"))
 
     def folder(self) -> dict:
         return {**self._original, "path": self.path_edit.text().strip(), "type": self.type_combo.currentData(),
@@ -336,8 +340,9 @@ class WatchDialog(QDialog):
             self.save_folders(new, retry=functools.partial(self._edit, row, typed))
             return
 
-    def save_folders(self, folders: list, retry: Callable[[], None] | None = None) -> None:
-        """Validate ``folders`` off the GUI thread; show what is new and wrong, else save."""
+    def save_folders(self, folders: list, retry: Callable[[], None] | None = None,
+                     then: Callable[[], None] | None = None) -> None:
+        """Validate ``folders`` off the GUI thread; show what is new and wrong, else save (and call ``then``)."""
         before = copy.deepcopy(self.settings)
         after = copy.deepcopy(self.settings)
         after.watch.folders = folders
@@ -348,12 +353,14 @@ class WatchDialog(QDialog):
         def done(result: object) -> None:
             if isinstance(result, Exception) or result:
                 text = str(result) if isinstance(result, Exception) else "\n".join(sorted(result))
-                QMessageBox.warning(self, "Watched Folders", text)
+                QMessageBox.warning(self if self.isVisible() else self.parent(), "Watched Folders", text)
                 if retry is not None:
                     retry()
                 return
             self.folders_changed.emit(folders)
             self._fill_folders()
+            if then is not None:
+                then()
 
         self._background(lambda: problems(after) - problems(before), done)
 

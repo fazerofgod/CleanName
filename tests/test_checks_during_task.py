@@ -7,6 +7,9 @@ from pathlib import Path
 from PySide6.QtCore import QItemSelectionModel, Qt
 
 from test_progressive import _build, _slow_scandir, _window
+import pytest
+
+pytestmark = pytest.mark.usefixtures("tick_all")
 
 CHECK = Qt.ItemDataRole.CheckStateRole
 
@@ -45,7 +48,7 @@ def _finish(qtbot, win) -> None:
 
 def test_toggle_is_shown_at_once_and_applied_at_the_end(qtbot, tmp_path: Path, monkeypatch) -> None:
     _, win, (first, second) = _start(qtbot, tmp_path, monkeypatch)
-    unchecked = set(win.session.user_edits.unchecked)
+    checked = set(win.session.user_edits.checked)
     path_a, path_b = first.internalPointer().item.source, second.internalPointer().item.source
     assert win.model.data(first, CHECK) == Qt.CheckState.Checked
     assert win.model.setData(first, Qt.CheckState.Unchecked, CHECK)
@@ -57,7 +60,7 @@ def test_toggle_is_shown_at_once_and_applied_at_the_end(qtbot, tmp_path: Path, m
                                      | QItemSelectionModel.SelectionFlag.Rows)
     win.toggle_selected_checks()
     assert win.model.data(second, CHECK) == Qt.CheckState.Unchecked
-    assert win.session.user_edits.unchecked == unchecked  # the session is untouched while busy
+    assert checked <= win.session.user_edits.checked  # the session is untouched while busy
     _finish(qtbot, win)
     by_path = {i.source: i for i in win.session.items}
     assert not win.session.is_checked(by_path[path_a])
@@ -79,7 +82,7 @@ def test_uncheck_all_during_the_task(qtbot, tmp_path: Path, monkeypatch) -> None
     _, win, (first, _) = _start(qtbot, tmp_path, monkeypatch)
     win.set_source_checked(False)
     assert win.model.data(first, CHECK) == Qt.CheckState.Unchecked
-    assert not win.session.user_edits.unchecked
+    assert win.session.user_edits.checked  # the session is untouched while busy
     _finish(qtbot, win)
     ok = win._item_filter()
     assert all(not win.session.is_checked(i) for i in win.session.items

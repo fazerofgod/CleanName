@@ -30,12 +30,14 @@ from cleanname.core.cleanup import (
 )
 from cleanname.core.cleanup import detect as cleanup_detect
 from cleanname.core.history import KIND_APPLY, KIND_CLEANUP, KIND_UNDO, BatchSummary, HistoryStore
-from cleanname.core.inplace import IGNORE, analyze_plex, is_valid_override, split_override
+from cleanname.core.inplace import IGNORE, NeighboursNeeded, analyze_plex, is_valid_override, split_override
 from cleanname.core.analysis_cache import (
     ROOT_REL, AnalysisCache, CacheDiff, CacheRow, compute_diff, config_fingerprint, item_from_data, item_to_data)
 from cleanname.core.library_index import FolderIndex
 from cleanname.core.user_edits import SavedEdit, UserEditsStore
 from cleanname.core.models import (
+    Conflict,
+    ConflictKind,
     ExtraCategory,
     ItemStatus,
     MediaItem,
@@ -44,11 +46,13 @@ from cleanname.core.models import (
     Operation,
     OperationPlan,
     OpState,
+    OpType,
     valid_added,
 )
 from cleanname.core.normalize import sanitize_component
 from cleanname.core.plex import build_sidecar_target
 from cleanname.core.planner import (
+    free_target,
     _SIDECAR_ROLES,
     _Probe,
     build_group_plans,
@@ -56,6 +60,7 @@ from cleanname.core.planner import (
     protected_dirs_for,
     recheck_collisions,
 )
+from cleanname.core.problems import REFRESH, RENAME, repair_of
 from cleanname.core.structural import (
     StructuralAction,
     StructuralChange,
@@ -111,16 +116,16 @@ class UserEdits:
     future persistence between two launches.
     """
 
-    #: items (files; folders for an explicit choice) the user unchecked: they are not applied
-    unchecked: set[str] = field(default_factory=set)
-    #: folders the user explicitly checked (a folder otherwise follows the files it contains)
-    checked_dirs: set[str] = field(default_factory=set)
+    #: items the user checked: only these are applied (nothing is checked by default)
+    checked: set[str] = field(default_factory=set)
+    #: folders the user explicitly unchecked (a folder otherwise follows the files it contains)
+    unchecked_dirs: set[str] = field(default_factory=set)
     #: bumped on every change of the selection (cache key of the Apply counter)
     version: int = 0
 
     def clear(self) -> None:
-        self.unchecked.clear()
-        self.checked_dirs.clear()
+        self.checked.clear()
+        self.unchecked_dirs.clear()
         self.version += 1
 
 
@@ -418,8 +423,6 @@ class Session:
             self._cache_blanks[origin] = {r.relpath: r for r in rows if r.data is None}
             self.add_items(items, [], apply_edits=False)
             self._restore_edits(items)
-            if self.settings.collections.active:  # targets depend on neighbours and .nfo: not reused
-                self._reanalyze_group(group=items)
             self.loaded_origins.add(origin)
             if stale:
                 self.stale_origins.add(origin)
@@ -492,10 +495,10 @@ class Session:
             if (item.content_override, item.user_name) != want:
                 item.content_override, item.user_name = want
                 dirty.append(item)
-            if saved and saved.unchecked:
-                edits.unchecked.add(item.id)
-            if saved and saved.checked_dir:
-                edits.checked_dirs.add(item.id)
+            if saved and saved.checked:
+                edits.checked.add(item.id)
+            if saved and saved.unchecked_dir:
+                edits.unchecked_dirs.add(item.id)
         edits.version += 1
         done: set[str] = set()
         for item in dirty:
@@ -589,7 +592,7 @@ class Session:
 
     @property
     def edits_store(self) -> UserEditsStore:
-        """Persistent user edits (names, content types, unchecked, Ignore), saved automatically."""
+        """Persistent user edits (names, content types, Ignore), saved automatically."""
         if self._edits_store is None:
             self._edits_store = UserEditsStore()
         return self._edits_store
@@ -600,7 +603,7 @@ class Session:
         for item in items:
             self.edits_store.update(item.source, SavedEdit(
                 name=item.user_name, content=item.content_override,
-                unchecked=item.id in edits.unchecked, checked_dir=item.id in edits.checked_dirs))
+                checked=item.id in edits.checked, unchecked_dir=item.id in edits.unchecked_dirs))
 
     def _load_edits(self, items: Iterable[MediaItem]) -> None:
         """Give new items the choices saved for their path."""
@@ -611,10 +614,10 @@ class Session:
                 continue
             item.user_name = saved.name
             item.content_override = saved.content
-            if saved.unchecked:
-                edits.unchecked.add(item.id)
-            if saved.checked_dir:
-                edits.checked_dirs.add(item.id)
+            if saved.checked:
+                edits.checked.add(item.id)
+            if saved.unchecked_dir:
+                edits.unchecked_dirs.add(item.id)
         edits.version += 1
 
     def _apply_ignores(self, items: Iterable[MediaItem]) -> None:
@@ -749,11 +752,14 @@ class Session:
 
     def _with_collections(self, items: list[MediaItem]) -> list[MediaItem]:
         """With collections on a film depends on the other films: a partial re-analysis takes
-        the whole shortcut (or all the drops)."""
+        the whole shortcut (or the drops of the same place)."""
         if not items or not self.settings.collections.active:
             return items
         origins = {i.origin for i in items}
-        return [i for i in self.items if i.origin in origins]
+        roots = {i.scope_root for i in items}
+        near = {r for r in {i.scope_root for i in self.items} if r is None or any(
+            o is None or r == o or r in o.parents or o in r.parents for o in roots)}
+        return [i for i in self.items if i.origin in origins and i.scope_root in near]
 
     def analyze_subset(
         self, items: list[MediaItem], *,
@@ -821,8 +827,8 @@ class Session:
         for item_id in doomed:
             self.inclusion_overrides.pop(item_id, None)
             self._previous_status.pop(item_id, None)
-            self.user_edits.unchecked.discard(item_id)
-            self.user_edits.checked_dirs.discard(item_id)
+            self.user_edits.checked.discard(item_id)
+            self.user_edits.unchecked_dirs.discard(item_id)
             self.pending_check.discard(item_id)
             self.drop_pins.discard(item_id)
         if self.mode is Mode.PLEX:  # folders of groups that left the list have nothing to do any more
@@ -1046,19 +1052,18 @@ class Session:
         return out
 
     def is_checked(self, item: MediaItem, by_id: Mapping[str, MediaItem] | None = None, *,
-                   dependents: Mapping[str, list[MediaItem]] | None = None) -> bool:
-        """Is ``item`` selected for Apply? (checked by default; a folder follows its files unless chosen)."""
+                   dependents: Mapping[str, list[MediaItem]] | None = None,
+                   edits: UserEdits | None = None) -> bool:
+        """Is ``item`` selected for Apply? (not by default; a folder follows its files unless chosen)."""
         by_id = by_id if by_id is not None else self.item_map()
         owner = self.check_owner(item, by_id)
-        edits = self.user_edits
-        if not owner.is_dir:
-            return owner.id not in edits.unchecked
-        if owner.id in edits.checked_dirs:
+        edits = edits or self.user_edits
+        if owner.id in edits.checked:
             return True
-        if owner.id in edits.unchecked:
+        if not owner.is_dir or owner.id in edits.unchecked_dirs:
             return False
         below = (dependents if dependents is not None else self.dependents_by_folder(by_id)).get(owner.id, [])
-        return not below or any(d.id not in edits.unchecked for d in below)
+        return any(d.id in edits.checked for d in below)
 
     def set_checked(self, items: Iterable[MediaItem], value: bool) -> None:
         """Check or uncheck items (a sidecar acts on its video); items with nothing to do are ignored."""
@@ -1070,40 +1075,50 @@ class Session:
             if not self.is_checkable(owner, by_id):
                 continue
             if value:
-                edits.unchecked.discard(owner.id)
-                if owner.is_dir:
-                    edits.checked_dirs.add(owner.id)
+                edits.checked.add(owner.id)
+                edits.unchecked_dirs.discard(owner.id)
             else:
-                edits.unchecked.add(owner.id)
-                edits.checked_dirs.discard(owner.id)
+                edits.checked.discard(owner.id)
+                if owner.is_dir:
+                    edits.unchecked_dirs.add(owner.id)
             touched.append(owner)
         edits.version += 1
         self._remember(touched)
 
     def check_all(self, value: bool, origin_ok: Callable[[MediaItem], bool] | None = None) -> None:
-        """Check (back to the default) or uncheck every item of a source."""
+        """Check or uncheck (back to the default) every item of a source."""
         scope = [i for i in self.items if origin_ok is None or origin_ok(i)]
-        if value:
-            for item in scope:
-                self.user_edits.unchecked.discard(item.id)
-                self.user_edits.checked_dirs.discard(item.id)
-            self.user_edits.version += 1
-            self._remember(scope)
-        else:
-            self.set_checked(scope, False)
+        self._forget_checks(scope)
+        if value:  # a folder follows its files; one without any file to rename has its own check
+            below = self.dependents_by_folder(self.item_map())
+            self.set_checked([i for i in scope if not (i.is_dir and below.get(i.id))], True)
 
-    def accepted_ids(self, origin_ok: Callable[[MediaItem], bool] | None = None) -> set[str]:
+    def _forget_checks(self, items: Iterable[MediaItem]) -> None:
+        """Back to unchecked."""
+        items = list(items)
+        for item in items:
+            self.user_edits.checked.discard(item.id)
+            self.user_edits.unchecked_dirs.discard(item.id)
+        self.user_edits.version += 1
+        self._remember(items)
+
+    def accepted_ids(self, origin_ok: Callable[[MediaItem], bool] | None = None, *,
+                     only: Iterable[str] | None = None) -> set[str]:
         """Ids Apply would run: checked items of the source, their sidecars, the folders they need.
 
         A folder runs when the user checked it, or (not unchecked) when a checked file below it does.
+        ``only``: as if exactly these items were checked, whatever the user checked.
         """
         by_id = self.item_map()
+        edits = None if only is None else UserEdits(
+            {self.check_owner(by_id[i], by_id).id for i in only if i in by_id})
         dependents = self.dependents_by_folder(by_id)
         accepted: set[str] = set()
         for item in self.items:
             if (origin_ok is not None and not origin_ok(item)) or self.follows_parent(item, by_id):
                 continue
-            if not self.is_checkable(item, by_id) or not self.is_checked(item, by_id, dependents=dependents):
+            if not self.is_checkable(item, by_id) or not self.is_checked(
+                    item, by_id, dependents=dependents, edits=edits):
                 continue
             accepted.add(item.id)
             if not item.is_dir:
@@ -1142,8 +1157,8 @@ class Session:
             "content_types": {str(i.source): i.content_override for i in self.items
                               if i.content_override is not None},
             "names": {str(i.source): i.user_name for i in self.items if i.user_name},
-            "unchecked": path(self.user_edits.unchecked),
-            "checked_dirs": path(self.user_edits.checked_dirs),
+            "checked": path(self.user_edits.checked),
+            "unchecked_dirs": path(self.user_edits.unchecked_dirs),
         }
 
     # -- plan --------------------------------------------------------------------------------
@@ -1599,12 +1614,18 @@ class Session:
 
     def _reanalyze_group(self, item: MediaItem | None = None, *,
                          group: list[MediaItem] | None = None) -> None:
-        """Re-run the in-place analysis on one group; names are not parsed again, only the override changed."""
+        """Re-run the in-place analysis on one group; names are not parsed again, only the override changed.
+
+        Its neighbours follow only when their collections depend on what changed."""
         if group is None:
             group = self._group_of(item)
-        group = self._with_collections(group)
-        analyze_plex(group, self.settings, self._context().parser, reuse_release=True,
-                     siblings_cache=self._siblings)
+        try:
+            analyze_plex(group, self.settings, self._context().parser, reuse_release=True,
+                         siblings_cache=self._siblings, partial=True)
+        except NeighboursNeeded:
+            group = self._with_collections(group)
+            analyze_plex(group, self.settings, self._context().parser, reuse_release=True,
+                         siblings_cache=self._siblings)
         self._apply_manual_names(group)
         self._apply_ignores(group)
 
@@ -1652,6 +1673,49 @@ class Session:
         item.errors = []
         item.included = True
         item.status = ItemStatus.UNCHANGED if _nfc(str(target)) == _nfc(str(item.source)) else ItemStatus.READY
+
+    def fix_errors(self, ids: Iterable[str]) -> list[MediaItem]:
+        """Solve what can be among ``ids``, in the list only: new names for the clashing files (then checked
+        with the disk), dropped files that vanished leave the list. Returns the items renamed.
+
+        Shortcuts whose content changed on disk are read again by :meth:`verify`, not here.
+        """
+        wanted = set(ids)
+        for item in [i for i in self.items if i.id in wanted and repair_of(i) == REFRESH and i.origin is None]:
+            self._drop_alerts([item.source])
+            if os.path.lexists(item.source):
+                self.set_user_name(item.id, item.user_name)  # analysed again
+            else:
+                self.remove([item.id])
+        changed: dict[str, MediaItem] = {}
+        for _ in range(4):  # a video first, then what still clashes among the files that follow it
+            plan = self.refresh_plan(use_scan_listing=False)
+            by_id = self.item_map()
+            clashing = [(op, by_id[op.item_id]) for op in plan.operations
+                        if op.item_id in wanted and op.item_id in by_id and repair_of(by_id[op.item_id]) == RENAME]
+            owners = {item.id for _op, item in clashing}
+            clashing = [(op, item) for op, item in clashing if item.parent_id not in owners]
+            if not clashing:
+                break
+            clashing.sort(key=lambda pair: -(pair[1].size or 0))
+            kept: set[str] = set()
+            for op, item in clashing:
+                if not op.is_blocked:  # failed at the last Apply, free since
+                    self._drop_alerts([item.source])
+                    self.set_user_name(item.id, item.user_name)
+                    continue
+                key = _nfc(str(op.target)).casefold()
+                alone = all(c.kind is ConflictKind.DUPLICATE_TARGET for c in op.conflicts if c.blocking)
+                holders = [o for o in plan.operations if o.op_type is not OpType.DELETE and o is not op
+                           and _nfc(str(o.target)).casefold() == key]
+                if alone and key not in kept and all(o.item_id in owners for o in holders):
+                    kept.add(key)  # the biggest file keeps the name
+                    continue
+                self._drop_alerts([item.source])
+                op.target = free_target(plan, op, item)  # taken from now on
+                for fixed in self.set_user_name(item.id, op.target.name):
+                    changed[fixed.id] = fixed
+        return [i for i in self.items if i.id in changed]
 
     # -- PLEX mode: plan, apply, undo --------------------------------------------------------
     def _clear_conflicts(self) -> None:
@@ -1773,11 +1837,23 @@ class Session:
                     item.errors = [*item.errors, message]
             raise
         by_id = {i.id: i for i in self.items}
+        ops = {op.id: op for op in plan.operations}
+        leaving = {_nfc(str(op.source)).casefold(): op for op in plan.selected_ops()}
+
+        def detail(op: Operation, conflict: Conflict) -> str:
+            """The message of the planner, completed with the other file involved (read by core.problems)."""
+            if conflict.kind is ConflictKind.DUPLICATE_TARGET and conflict.other_op_id in ops:
+                return f"{conflict.message} (also wanted by “{ops[conflict.other_op_id].source.name}”)"
+            if conflict.kind is ConflictKind.TARGET_EXISTS and leaving.get(
+                    _nfc(str(op.target)).casefold(), op) is not op:
+                return f"target is the source of another operation: {op.target}"
+            return conflict.message
+
         for op in plan.operations:
             item = by_id.get(op.item_id or "")
             if item is None or not op.selected or not op.is_blocked or item.id in self._conflicts:
                 continue
-            message = "; ".join([*op.errors, *(c.message for c in op.conflicts if c.blocking)])
+            message = "; ".join([*op.errors, *(detail(op, c) for c in op.conflicts if c.blocking)])
             self._conflicts[item.id] = (item.status, message)
             item.status = ItemStatus.CONFLICT
             item.errors = [*item.errors, message]
@@ -2092,6 +2168,10 @@ class Session:
                     self.apply_alerts.pop(key, None)
                 elif r.state is OpState.FAILED and key in listed:
                     self.apply_alerts[key] = (ItemStatus.FAILED, r.message or "Failed")
+        by_id = self.item_map()
+        moved = {src for src, _dst in done}
+        self._forget_checks({o.id: o for o in (self.check_owner(i, by_id) for i in self.items if i.source in moved)}
+                            .values())  # done: a later change of its name must be chosen again
         remapped = self._remap_many(done)
         self.edits_store.remap(done)
         if done and self.settings.bookmarks:

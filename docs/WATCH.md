@@ -4,7 +4,7 @@ Note d'exploitation des trois fonctions ajoutées après la v0.4.0. Tout est dé
 
 ## Collections de films
 
-Settings > General > Collections, ou en ligne de commande :
+Activé par défaut (`sequels`). Settings > Collections, ou en ligne de commande :
 
 ```sh
 .venv/bin/cleanname-cli apply ~/Films --mode plex --collections sequels --collection-sort date --dry-run
@@ -61,7 +61,9 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 
 ## Dossiers surveillés
 
-Menu ☰ > Watched Folders…. La surveillance tourne tant que l'application est ouverte. **Toute entrée sûre est rangée sans demander, y compris celles déjà présentes dans le dossier.**
+Le plus simple : « + » de la barre latérale > Add Magic Folder… ajoute un dossier de type `auto`, affiché avec une icône dorée. Le retirer de la barre latérale arrête aussi sa surveillance.
+
+Tous les réglages : menu ⚙ > Watched Folders…. La surveillance tourne tant que l'application est ouverte. **Toute entrée sûre est rangée sans demander, y compris celles déjà présentes dans le dossier.**
 
 ```json
 "watch": {
@@ -79,10 +81,10 @@ Menu ☰ > Watched Folders…. La surveillance tourne tant que l'application est
 
 | Clé d'un dossier | Valeurs |
 |---|---|
-| `type` | `film`, `serie` ; `musique` et `application` sont acceptés mais pas encore traités |
+| `type` | `auto` (films et séries mélangés, sur place uniquement), `film`, `serie` ; `musique` et `application` sont acceptés mais pas encore traités |
 | `destination` | dossier existant ; vide = rangement sur place |
-| `collections` | `off`, `sequels`, `distributor` (films) |
-| `preset` | préréglage de nommage ; vide = `seasons` pour les séries, vos réglages pour les films |
+| `collections` | `off`, `sequels`, `distributor` (types `film` et `auto`) |
+| `preset` | préréglage de nommage ; vide = `seasons` pour le type `serie`, vos réglages pour `film` et `auto` |
 | `enabled` | `true` ou `false` |
 
 ### Quand une entrée est-elle traitée ?

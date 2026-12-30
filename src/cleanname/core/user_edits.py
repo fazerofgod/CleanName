@@ -1,5 +1,6 @@
-"""Persistent user edits (``user_edits.json``, no Qt): names, content types, unchecked boxes, Ignore.
+"""Persistent user edits (``user_edits.json``, no Qt): names, content types, Ignore.
 
+The check boxes are kept here too, but only while the app runs: nothing is checked at launch.
 Everything is keyed by the absolute source path. Every change schedules an automatic save after a
 short quiet time (debounce, one daemon timer); nothing is applied to the disk. A broken file yields
 an empty store and the file is always rewritten atomically.
@@ -32,12 +33,12 @@ def user_edits_path() -> Path:
 class SavedEdit:
     name: str | None = None
     content: str | None = None  # content type; "ignore" = Ignore
-    unchecked: bool = False
-    checked_dir: bool = False
+    checked: bool = False  # never written to the file
+    unchecked_dir: bool = False  # idem
 
     @property
     def empty(self) -> bool:
-        return not (self.name or self.content or self.unchecked or self.checked_dir)
+        return not (self.name or self.content or self.checked or self.unchecked_dir)
 
 
 class UserEditsStore:
@@ -57,9 +58,7 @@ class UserEditsStore:
                 return {}
             out: dict[str, SavedEdit] = {}
             for key, raw in data.get("edits", {}).items():
-                edit = SavedEdit(
-                    name=raw.get("name") or None, content=raw.get("content") or None,
-                    unchecked=raw.get("unchecked") is True, checked_dir=raw.get("checked_dir") is True)
+                edit = SavedEdit(name=raw.get("name") or None, content=raw.get("content") or None)
                 if isinstance(key, str) and not edit.empty:
                     out[key] = edit
             return out
@@ -76,8 +75,8 @@ class UserEditsStore:
                 return
             self._dirty = False
             payload = {"version": EDITS_VERSION, "edits": {
-                k: {"name": e.name, "content": e.content, "unchecked": e.unchecked,
-                    "checked_dir": e.checked_dir} for k, e in sorted(self.edits.items())}}
+                k: {"name": e.name, "content": e.content} for k, e in sorted(self.edits.items())
+                if e.name or e.content}}
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".user_edits-")

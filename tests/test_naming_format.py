@@ -184,7 +184,7 @@ def test_settings_migration(tmp_path: Path) -> None:
     p = tmp_path / "s.json"
     p.write_text(json.dumps({"version": 2, "default_mode": "plex"}))
     s = load_settings(p)
-    assert s.version == 4 and s.naming == NamingSettings()
+    assert s.version == 5 and s.naming == NamingSettings()
     assert json.loads(p.read_text())["naming"]["season_folder"] == "{Series Title} - Saison {season}"
     p.write_text(json.dumps({"version": 2, "naming": {"season_folder": "  ", "movie_file": "{Movie Title}"}}))
     s = load_settings(p)
@@ -195,11 +195,11 @@ def test_migration_v3_new_default_season_folder_unless_customised(tmp_path: Path
     p = tmp_path / "s.json"
     p.write_text(json.dumps({"version": 3, "naming": {"season_folder": "Season {season:00}"}}))
     s = load_settings(p)
-    assert s.version == 4 and s.naming.season_folder == "{Series Title} - Saison {season}"
+    assert s.version == 5 and s.naming.season_folder == "{Series Title} - Saison {season}"
     p.write_text(json.dumps({"version": 3, "naming": {"season_folder": "S{season:00}"}}))
     s = load_settings(p)
-    assert s.version == 4 and s.naming.season_folder == "S{season:00}"
-    assert json.loads(p.read_text())["version"] == 4
+    assert s.version == 5 and s.naming.season_folder == "S{season:00}"
+    assert json.loads(p.read_text())["version"] == 5
 
 
 @pytest.mark.parametrize("name, number", [

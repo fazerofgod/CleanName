@@ -59,8 +59,9 @@ _FINAL = (HELD, DONE, FAILED, QUARANTINED)
 #: held/failed rows that stay as they are, whatever the content becomes, until Retry
 _STICKY = ("interrupted", "rollback")
 
-TYPES = ("film", "serie", "musique", "application")
-SUPPORTED_TYPES = ("film", "serie")
+#: ``auto``: films and series together, named with the current settings
+TYPES = ("auto", "film", "serie", "musique", "application")
+SUPPORTED_TYPES = ("auto", "film", "serie")
 COLLECTION_MODES = ("off", "sequels", "distributor")
 FAILED_DIR_NAME = ".cleanname-failed"
 MIN_INTERVAL, MIN_GRACE = 1.0, 5.0  # floors of the settings (tests lower them)
@@ -140,6 +141,8 @@ def parse_folders(settings: Settings) -> tuple[list[WatchFolder], list[str]]:
             problem = "the path must be absolute"
         elif kind not in TYPES:
             problem = f"unknown type {kind!r}"
+        elif kind == "auto" and dest:
+            problem = "a folder of type 'auto' is organised in place: remove the destination"
         elif collections not in COLLECTION_MODES:
             problem = f"unknown collections mode {collections!r}"
         elif not isinstance(enabled, bool):
@@ -159,7 +162,7 @@ def parse_folders(settings: Settings) -> tuple[list[WatchFolder], list[str]]:
             errors.append(f"{where}: {problem}")
             continue
         folders.append(WatchFolder(Path(text), kind, Path(dest) if dest else None,
-                                   collections if kind == "film" else "off", values["preset"], enabled))
+                                   collections if kind in ("auto", "film") else "off", values["preset"], enabled))
     bad: dict[int, str] = {}
     active = [(i, f) for i, f in enumerate(folders) if f.enabled]
     for i, one in active:
@@ -662,7 +665,7 @@ class Watcher:
         videos = [i for i in items if i.role is FileRole.VIDEO and not i.is_dir]
         if not videos:
             return _Verdict("done", "nothing to do")
-        wrong = _TV_TYPES if folder.type == "film" else (MediaType.MOVIE,)
+        wrong = {"film": _TV_TYPES, "serie": (MediaType.MOVIE,)}.get(folder.type, ())
         for item in videos:
             if item.media_type in wrong:
                 return _Verdict("held", f"{item.source.name}: looks like {item.media_type.value}, "

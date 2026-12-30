@@ -14,6 +14,8 @@ from cleanname.ui.main_window import MainWindow
 from cleanname.ui.table_model import COL_ORIGINAL
 from helpers import BB, MATRIX, build_plex_tree, wait_idle, wait_worker
 
+pytestmark = pytest.mark.usefixtures("tick_all")
+
 EP3 = "Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv"
 EP4 = "Breaking.Bad.S02E04.1080p.BluRay.x264-GROUP.mkv"
 CHECK = Qt.ItemDataRole.CheckStateRole
@@ -77,7 +79,7 @@ def _sources(win: MainWindow) -> set[str]:
     return {op.source.name for op in plan.operations if op.selected and not op.is_blocked}
 
 
-def test_default_checked_for_changes_and_absent_when_unchanged(window: MainWindow) -> None:
+def test_box_for_changes_and_absent_when_unchanged(window: MainWindow) -> None:
     assert _state(window, f"{MATRIX}.mkv") == Qt.CheckState.Checked
     assert _state(window, "Dune.2021.2160p.BluRay-GRP.mkv") == Qt.CheckState.Checked
     assert _state(window, "Alien (1979).mkv") is None  # nothing to do: no box
@@ -117,7 +119,7 @@ def test_check_all_uncheck_all_and_the_apply_label(window: MainWindow) -> None:
     assert window.apply_button.text() == apply_text(total) == f"Apply {total} changes"
     window.act_uncheck_all.trigger()
     assert _state(window, f"{MATRIX}.mkv") == Qt.CheckState.Unchecked
-    assert window.apply_button.text() == "Nothing to apply" and not window.apply_button.isEnabled()
+    assert window.apply_button.text() == "Nothing selected" and not window.apply_button.isEnabled()
     assert not window.act_apply.isEnabled()
     window.act_check_all.trigger()
     assert window.apply_button.text() == f"Apply {total} changes" and window.apply_button.isEnabled()
@@ -138,7 +140,7 @@ def test_header_box_acts_on_the_visible_rows(window: MainWindow, qtbot) -> None:
     header.toggle_requested.emit()  # some checked: check everything visible
     assert _state(window, "Dune.2021.2160p.BluRay-GRP.mkv") == Qt.CheckState.Checked
     header.toggle_requested.emit()
-    assert window.apply_button.text() == "Nothing to apply"
+    assert window.apply_button.text() == "Nothing selected"
 
 
 def test_checks_survive_a_reanalysis_and_a_type_change(window: MainWindow, qtbot) -> None:
@@ -173,7 +175,7 @@ def test_count_is_the_number_of_real_operations_of_the_checked_items(window: Mai
     assert BB not in _sources(window)
     assert shown() == _real_ops(window)
     window.act_uncheck_all.trigger()
-    assert window.apply_button.text() == "Nothing to apply"
+    assert window.apply_button.text() == "Nothing selected"
 
 
 def test_apply_runs_only_the_checked_items(window: MainWindow, dl: Path, qtbot) -> None:
@@ -224,10 +226,9 @@ def test_a_folder_checked_in_the_folders_view_is_renamed_alone(window: MainWindo
 
 
 def test_user_edits_snapshot_is_keyed_by_path(window: MainWindow) -> None:
-    _set(window, "Gag Reel.mkv", False)
     snap = window.session.user_edits_snapshot()
-    assert any(p.endswith("Gag Reel.mkv") for p in snap["unchecked"])
-    assert set(snap) == {"content_types", "names", "unchecked", "checked_dirs"}
+    assert any(p.endswith("Gag Reel.mkv") for p in snap["checked"])
+    assert set(snap) == {"content_types", "names", "checked", "unchecked_dirs"}
 
 
 def test_apply_tooltip_explains_files_and_folders(window: MainWindow) -> None:

@@ -22,6 +22,8 @@ from cleanname.ui.table_model import (
     COL_ADDED, DEFAULT_VISIBLE_COLUMNS, FILE_COLUMNS, HEADERS, SortRole, FileTreeModel)
 from helpers import wait_worker
 
+pytestmark = pytest.mark.usefixtures("tick_all")
+
 NS = 1_000_000_000
 
 

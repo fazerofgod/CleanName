@@ -5,10 +5,14 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pytest
+
 from cleanname.core.config import Settings
 from cleanname.core.models import MediaItem, Mode
 from cleanname.core.session import Session
 from cleanname.ui.main_window import MainWindow
+
+pytestmark = pytest.mark.usefixtures("tick_all")
 
 DUNE = "Dune.2021.1080p.BluRay.x264-GRP.mkv"
 HEAT = "Heat.1995.1080p.BluRay.x264-GRP.mkv"
@@ -151,6 +155,7 @@ def test_apply_is_available_while_the_plan_is_checked(qtbot, tmp_path: Path, mon
     item = MediaItem(source=tmp_path / "a.mkv", is_dir=False)
     item.target_path = tmp_path / "A.mkv"
     win.session.items.append(item)
+    win.session.check_all(True)
     started: list[object] = []
     monkeypatch.setattr(win.worker, "apply", lambda *a, **k: started.append(a))
     win._invalidate_plan({None}, fast=True)

@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from cleanname.core.models import MediaItem
+from cleanname.core.problems import explain
 from cleanname.ui import style
 from cleanname.ui.table_model import confidence_label, status_label, type_label
 
@@ -126,7 +127,8 @@ class DetailsPanel(QScrollArea):
                 label = _selectable(f"{sidecar.source.name} → {sidecar.final_name}")
                 label.setToolTip(str(sidecar.source))
                 layout.addWidget(label)
-        problems = [f"Error: {e}" for e in item.errors] + [f"Warning: {w}" for w in item.warnings]
+        problems = [f"Error: {p.cause}\n→ {p.solution}" for p in explain(item)]
+        problems += [f"Warning: {w}" for w in item.warnings]
         if problems:
             layout.addWidget(_heading("Warnings and errors"))
             for line in problems:

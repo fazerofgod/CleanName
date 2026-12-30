@@ -16,6 +16,8 @@ from cleanname.ui.main_window import MainWindow
 from cleanname.ui.table_model import COL_STATUS, DEFAULT_VISIBLE_COLUMNS, state_kind
 from helpers import wait_worker, build_plex_tree
 
+pytestmark = pytest.mark.usefixtures("tick_all")
+
 
 def _dark_palette():
     from PySide6.QtGui import QColor, QPalette
@@ -81,7 +83,7 @@ def test_header_footer_margins_and_blue_apply(window: MainWindow) -> None:
     assert header.left() == header.right() == 20 and header.top() == header.bottom() == 12
     footer = window.statusBar().contentsMargins()
     assert footer.left() == footer.right() == 20
-    assert window.search.width() <= 220 and window.search.placeholderText() == "Search"
+    assert window.search.placeholderText() == "Search"
     assert window.apply_button.text() == "Nothing to apply"
     light, dark = style.theme_for(QPalette()), style.theme_for(_dark_palette())
     assert light.apply[0].name() == "#2e8bff" and light.apply[1].name() == "#0a6cff"

@@ -1,4 +1,4 @@
-"""Settings dialog (tabs: General, Naming, Files, Safety, Parsing, Cleanup).
+"""Settings dialog (pages: General, Naming, Collections, Files, Cleanup).
 
 The dialog edits a private copy of the settings; the caller reads :meth:`result_settings` after
 ``exec()`` and applies it (persist + re-analyse).
@@ -10,24 +10,26 @@ import copy
 import re
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
-    QFormLayout,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -38,6 +40,7 @@ from cleanname.core.cleanup_view import CATEGORY_TITLES
 from cleanname.core.parsing import NeureleaseParser
 from cleanname.ui import style
 
+_LABEL_WIDTH = 150
 _EXT_RE = re.compile(r"^[a-z0-9]{1,10}$")
 _FORBIDDEN = set('/\\:*?"<>|')
 _TITLE_CASE = [("Auto", "auto"), ("Preserve", "preserve"), ("Title Case", "title")]
@@ -97,13 +100,24 @@ class PreferencesDialog(QDialog):
         self._settings = copy.deepcopy(settings)
         self._neurelease = (NeureleaseParser.is_available()
                             if neurelease_available is None else neurelease_available)
-        self.tabs = QTabWidget()
-        self.tabs.addTab(self._general_tab(), "General")
-        self.tabs.addTab(self._naming_tab(), "Naming")
-        self.tabs.addTab(self._files_tab(), "Files")
-        self.tabs.addTab(self._safety_tab(), "Safety")
-        self.tabs.addTab(self._parsing_tab(), "Parsing")
-        self.tabs.addTab(self._cleanup_tab(), "Cleanup")
+        self.resize(820, 640)
+        self.sections = QListWidget()  # the pages, like the sidebar of the System Settings
+        self.sections.setFixedWidth(180)
+        self.sections.setFrameShape(QFrame.Shape.NoFrame)
+        self.sections.setAccessibleName("Settings sections")
+        style.ThemeWatcher(self.sections, lambda t: (
+            "QListWidget { background: transparent; border: none; outline: 0; padding: 16px 10px; }"
+            "QListWidget::item { padding: 8px 12px; margin-bottom: 2px; border-radius: 8px; "
+            f"color: {style.css(t.text)}; }}"
+            f"QListWidget::item:selected {{ background: {style.css(t.accent)}; color: #ffffff; }}"))
+        self.pages = QStackedWidget()
+        self._general_page()
+        self._naming_page()
+        self._collections_page()
+        self._files_page()
+        self._cleanup_page()
+        self.sections.currentRowChanged.connect(self.pages.setCurrentIndex)
+        self.sections.setCurrentRow(0)
         self.error_label = QLabel()
         style.themed_label_color(self.error_label, lambda t: t.red)
         self.error_label.setWordWrap(True)
@@ -117,41 +131,136 @@ class PreferencesDialog(QDialog):
         self.buttons.button(QDialogButtonBox.StandardButton.RestoreDefaults).clicked.connect(
             self.restore_defaults)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(12)
-        layout.addWidget(self.tabs)
-        layout.addWidget(self.error_label)
-        layout.addWidget(self.buttons)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        body = QHBoxLayout()
+        body.setSpacing(0)
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.VLine)
+        line.setFrameShadow(QFrame.Shadow.Sunken)
+        for widget in (self.sections, line, self.pages):
+            body.addWidget(widget)
+        layout.addLayout(body, 1)
+        footer = QVBoxLayout()
+        footer.setContentsMargins(20, 12, 20, 16)
+        footer.addWidget(self.error_label)
+        footer.addWidget(self.buttons)
+        layout.addLayout(footer)
         self._load(self._settings)
         for edit in (self.video_edit, self.subtitle_edit, self.colon_edit):
             edit.textChanged.connect(self._validate)
         self._validate()
 
-    # -- tabs --------------------------------------------------------------------------------
-    def _general_tab(self) -> QWidget:
+    # -- pages -------------------------------------------------------------------------------
+    def _page(self, title: str) -> QVBoxLayout:
+        """Add a page (its name in the list on the left); returns the layout for its groups."""
         page = QWidget()
-        form = QFormLayout(page)
-        self.startup_verify_check = QCheckBox("Refresh shortcuts contents on startup")
-        note = QLabel("Checks every shortcut in the background when the app opens and tells you "
-                      "about new items to rename.")
+        box = QVBoxLayout(page)
+        box.setContentsMargins(28, 24, 28, 24)
+        box.setSpacing(28)
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setWidget(page)
+        self.sections.addItem(title)
+        self.pages.addWidget(area)
+        return box
+
+    @staticmethod
+    def _group(page: QVBoxLayout, title: str) -> QVBoxLayout:
+        """A titled group of settings."""
+        box = QVBoxLayout()
+        box.setSpacing(16)
+        label = QLabel(title)
+        font = label.font()
+        font.setPointSize(font.pointSize() + 2)
+        font.setWeight(QFont.Weight.DemiBold)
+        label.setFont(font)
+        box.addWidget(label)
+        page.addLayout(box)
+        return box
+
+    @staticmethod
+    def _note(text: str = "") -> QLabel:
+        note = QLabel(text)
         note.setWordWrap(True)
-        form.addRow(self.startup_verify_check)
-        form.addRow(note)
+        style.themed_label_color(note, lambda t: t.dim)
+        return note
+
+    def _add(self, group: QVBoxLayout, label: str, control: QWidget, help_text: str | QLabel = "") -> None:
+        """One setting: its name (none for a check box, which has its own), the control, the explanation below."""
+        box = QVBoxLayout()
+        box.setSpacing(6)
+        if label:
+            line = QHBoxLayout()
+            line.setSpacing(16)
+            name = QLabel(label)
+            name.setBuddy(control)
+            name.setFixedWidth(_LABEL_WIDTH)
+            line.addWidget(name, 0, Qt.AlignmentFlag.AlignTop if isinstance(control, QPlainTextEdit)
+                           else Qt.AlignmentFlag.AlignVCenter)
+            line.addWidget(control, 1 if isinstance(control, (QLineEdit, QPlainTextEdit)) else 0)
+            if not isinstance(control, (QLineEdit, QPlainTextEdit)) or control.maximumWidth() < _LABEL_WIDTH:
+                line.addStretch(1)
+            box.addLayout(line)
+        else:
+            box.addWidget(control)
+        if help_text:
+            note = self._note(help_text) if isinstance(help_text, str) else help_text
+            note.setContentsMargins(_LABEL_WIDTH + 16 if label else 22, 0, 0, 0)
+            box.addWidget(note)
+        group.addLayout(box)
+
+    def _general_page(self) -> None:
+        page = self._page("General")
+        group = self._group(page, "At launch")
+        self.startup_verify_check = QCheckBox("Refresh shortcuts contents on startup")
+        self._add(group, "", self.startup_verify_check,
+                  "Checks every shortcut in the background when the app opens and tells you about new items to rename.")
         self.update_check = QCheckBox("Check for updates at launch")
-        form.addRow(self.update_check)
-        group = QGroupBox("Collections")
-        rows = QFormLayout(group)
+        self._add(group, "", self.update_check)
+        group = self._group(page, "Safety")
+        self.verify_combo = _combo(_VERIFY)
+        self._add(group, "Verify copies", self.verify_combo,
+                  "When a file moves to another volume, the copy is compared with the original before that one is "
+                  "removed. Renames on the same volume are atomic and need no verification.")
+        page.addStretch(1)
+
+    def _naming_page(self) -> None:
+        page = self._page("Naming")
+        group = self._group(page, "Names")
+        self.case_combo = _combo(_TITLE_CASE)
+        self.separator_combo = _combo(_SEPARATORS)
+        self.portable_check = QCheckBox("Portable names")
+        self.colon_edit = QLineEdit()
+        self.colon_edit.setMaximumWidth(120)
+        self.edition_check = QCheckBox("Keep edition tags")
+        self._add(group, "Title case", self.case_combo)
+        self._add(group, "Word separator", self.separator_combo)
+        self._add(group, "Replace “:” with", self.colon_edit, "A colon is not allowed in file names.")
+        self._add(group, "", self.portable_check, "Avoids the characters that Windows and NAS volumes refuse.")
+        self._add(group, "", self.edition_check, "Director’s Cut, Extended…")
+        group = self._group(page, "Recognition")
+        self.second_check = QCheckBox("Second opinion (neurelease)")
+        self.second_note = self._note(
+            "A neural parser cross-checks each name and lowers confidence when it disagrees." if self._neurelease else
+            "neurelease is not installed, so there is no second opinion. "
+            "Install it with: pip install 'cleanname[neural]'.")
+        self.second_check.setEnabled(self._neurelease)
+        self._add(group, "", self.second_check, self.second_note)
+        page.addStretch(1)
+
+    def _collections_page(self) -> None:
+        page = self._page("Collections")
+        group = self._group(page, "Films")
         self.collection_mode_combo = _combo(_COLLECTION_MODES)
         self.collection_sort_combo = _combo(_COLLECTION_SORTS)
-        rows.addRow("Group movies", self.collection_mode_combo)
-        rows.addRow("Order", self.collection_sort_combo)
-        form.addRow(group)
-        form.addRow(self._online_group())
-        return page
-
-    def _online_group(self) -> QGroupBox:
-        group = QGroupBox("Online metadata (TMDB)")
-        rows = QFormLayout(group)
+        self._add(group, "Group films", self.collection_mode_combo,
+                  "Proposes to put the films of a saga together in one “… Collection” folder. Nothing moves until you "
+                  "click Fix or Apply.")
+        self._add(group, "Order", self.collection_sort_combo,
+                  "By release date: the year is written before the title of each film folder.")
+        group = self._group(page, "Online metadata (TMDB)")
         self.online_check = QCheckBox("Allow online lookups")
         self.token_edit = QLineEdit()
         self.token_edit.setEchoMode(QLineEdit.EchoMode.Password)
@@ -161,109 +270,59 @@ class PreferencesDialog(QDialog):
         self.language_edit = QLineEdit()
         self.language_edit.setMaximumWidth(120)
         self.titles_check = QCheckBox("Replace episode titles")
-        rows.addRow(self.online_check)
-        rows.addRow("Token", self.token_edit)
-        rows.addRow("", self.forget_token_check)
-        rows.addRow("Language", self.language_edit)
-        rows.addRow(self.titles_check)
-        notice = QLabel("This product uses the TMDB API but is not endorsed or certified by TMDB.")
-        notice.setWordWrap(True)
-        rows.addRow(notice)
-        return group
+        self._add(group, "", self.online_check)
+        self._add(group, "Token", self.token_edit)
+        self._add(group, "", self.forget_token_check)
+        self._add(group, "Language", self.language_edit)
+        self._add(group, "", self.titles_check)
+        group.addWidget(self._note("This product uses the TMDB API but is not endorsed or certified by TMDB."))
+        page.addStretch(1)
 
-    def _naming_tab(self) -> QWidget:
-        page = QWidget()
-        form = QFormLayout(page)
-        self.case_combo = _combo(_TITLE_CASE)
-        self.separator_combo = _combo(_SEPARATORS)
-        self.portable_check = QCheckBox("Portable names (safe for Windows and NAS)")
-        self.colon_edit = QLineEdit()
-        self.colon_edit.setMaximumWidth(120)
-        self.edition_check = QCheckBox("Keep edition tags (Director's Cut, Extended…)")
-        form.addRow("Title case", self.case_combo)
-        form.addRow("Word separator", self.separator_combo)
-        form.addRow("", self.portable_check)
-        form.addRow("Replace “:” with", self.colon_edit)
-        form.addRow("", self.edition_check)
-        return page
-
-    def _files_tab(self) -> QWidget:
-        page = QWidget()
-        form = QFormLayout(page)
+    def _files_page(self) -> None:
+        page = self._page("Files")
+        group = self._group(page, "Extensions")
         self.video_edit = QLineEdit()
         self.subtitle_edit = QLineEdit()
+        self._add(group, "Videos", self.video_edit)
+        self._add(group, "Subtitles", self.subtitle_edit, "Separated by commas.")
+        group = self._group(page, "Scan")
         self.depth_spin = QSpinBox()
         self.depth_spin.setRange(0, 20)
-        self.exclude_edit = QPlainTextEdit()
-        self.exclude_edit.setPlaceholderText("One pattern per line (e.g. *.part)")
-        self.exclude_edit.setMaximumHeight(110)
         self.items_spin = QSpinBox()
         self.items_spin.setRange(1, 1_000_000)
         self.items_spin.setSingleStep(100)
-        form.addRow("Video extensions", self.video_edit)
-        form.addRow("Subtitle extensions", self.subtitle_edit)
-        form.addRow("Scan depth", self.depth_spin)
-        form.addRow("Exclude patterns", self.exclude_edit)
-        form.addRow("Maximum items", self.items_spin)
-        form.addRow("", QLabel("Extensions are comma-separated. Scan limits apply to files added next."))
-        return page
+        self.exclude_edit = QPlainTextEdit()
+        self.exclude_edit.setPlaceholderText("One pattern per line (e.g. *.part)")
+        self.exclude_edit.setFixedHeight(130)
+        self._add(group, "Depth", self.depth_spin)
+        self._add(group, "Maximum items", self.items_spin, "These limits apply to files added next.")
+        self._add(group, "Exclude patterns", self.exclude_edit)
+        page.addStretch(1)
 
-    def _safety_tab(self) -> QWidget:
-        page = QWidget()
-        form = QFormLayout(page)
-        self.verify_combo = _combo(_VERIFY)
-        form.addRow("Verify copies across volumes", self.verify_combo)
-        note = QLabel("Renames on the same volume are atomic and need no verification.")
-        note.setWordWrap(True)
-        form.addRow("", note)
-        return page
-
-    def _parsing_tab(self) -> QWidget:
-        page = QWidget()
-        form = QFormLayout(page)
-        self.second_check = QCheckBox("Second opinion (neurelease)")
-        self.second_note = QLabel()
-        self.second_note.setWordWrap(True)
-        if not self._neurelease:
-            self.second_check.setEnabled(False)
-            self.second_note.setText(
-                "neurelease is not installed, so there is no second opinion. "
-                "Install it with: pip install 'cleanname[neural]'.")
-        else:
-            self.second_note.setText(
-                "A neural parser cross-checks each name and lowers confidence when it disagrees.")
-        form.addRow(self.second_check)
-        form.addRow(self.second_note)
-        return page
-
-    def _cleanup_tab(self) -> QWidget:
-        page = QWidget()
-        box = QVBoxLayout(page)
-        form = QFormLayout()
+    def _cleanup_page(self) -> None:
+        page = self._page("Cleanup")
+        group = self._group(page, "Behaviour")
         self.cleanup_mode_combo = _combo(_CLEANUP_MODES)
-        self.cleanup_mode_note = QLabel(
+        self.cleanup_mode_note = self._note(
             "Dry run lists what could be cleaned and never changes anything. Confirm asks before "
             "cleaning. Automatic cleans only when you click Apply, and only the categories marked "
             "Auto below.")
-        self.cleanup_mode_note.setWordWrap(True)
         self.cleanup_action_combo = _combo(_CLEANUP_ACTIONS)
         self.cleanup_action_warning = QLabel("Permanent — cannot be undone")
         style.themed_label_color(self.cleanup_action_warning, lambda t: t.red, " font-weight: 600;")
         self.cleanup_depth_spin = QSpinBox()
         self.cleanup_depth_spin.setRange(0, 100)
         self.cleanup_depth_spin.setSpecialValueText("0 (unlimited)")
-        self.cleanup_depth_spin.setToolTip("Scan depth: 0 = unlimited (independent of the main scan depth)")
         self.cleanup_entries_spin = QSpinBox()
         self.cleanup_entries_spin.setRange(0, 100_000_000)
         self.cleanup_entries_spin.setSingleStep(10_000)
         self.cleanup_entries_spin.setSpecialValueText("0 (no limit)")
-        self.cleanup_entries_spin.setToolTip("Safety cap: the scan stops with a partial report beyond this many entries")
-        form.addRow("Mode", self.cleanup_mode_combo)
-        form.addRow("", self.cleanup_mode_note)
-        form.addRow("Action", self.cleanup_action_combo)
-        form.addRow("", self.cleanup_action_warning)
-        form.addRow("Scan depth: 0 = unlimited", self.cleanup_depth_spin)
-        form.addRow("Max entries", self.cleanup_entries_spin)
+        self._add(group, "Mode", self.cleanup_mode_combo, self.cleanup_mode_note)
+        self._add(group, "Action", self.cleanup_action_combo, self.cleanup_action_warning)
+        self._add(group, "Scan depth", self.cleanup_depth_spin, "0 = unlimited. Independent of the main scan depth.")
+        self._add(group, "Maximum entries", self.cleanup_entries_spin,
+                  "The scan stops with a partial report beyond this number.")
+        group = self._group(page, "Categories")
         self.cleanup_table = QTableWidget(len(_rules.CATEGORIES), 5)
         self.cleanup_table.setHorizontalHeaderLabels(
             ["Category", "Level", "Description", "Enabled", "Auto"])
@@ -292,17 +351,14 @@ class PreferencesDialog(QDialog):
                 auto.setToolTip("Level 2 files are probably useless, not certainly: "
                                 "they are cleaned automatically only if you enable Auto here.")
         style.ThemeWatcher(self.cleanup_table, lambda t: style.check_indicator_css(t, "QTableView"))
-        self.cleanup_table.resizeRowsToContents()
+        for row in range(self.cleanup_table.rowCount()):
+            self.cleanup_table.setRowHeight(row, style.ROW_HEIGHT)
+        self.cleanup_table.setMinimumHeight(style.ROW_HEIGHT * 8)
+        group.addWidget(self.cleanup_table)
         self.empty_quarantine_button = QPushButton("Empty Quarantine…")
         self.empty_quarantine_button.clicked.connect(self.empty_quarantine_requested.emit)
-        row = QHBoxLayout()
-        row.addWidget(self.empty_quarantine_button)
-        row.addStretch(1)
-        box.addLayout(form)
-        box.addWidget(self.cleanup_table, 1)
-        box.addLayout(row)
+        group.addWidget(self.empty_quarantine_button, 0, Qt.AlignmentFlag.AlignLeft)
         self.cleanup_action_combo.currentIndexChanged.connect(self._sync_cleanup_warning)
-        return page
 
     def _sync_cleanup_warning(self) -> None:
         self.cleanup_action_warning.setVisible(self.cleanup_action_combo.currentData() == "delete")

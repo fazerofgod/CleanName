@@ -13,6 +13,9 @@ from cleanname.core.models import MediaItem, Mode
 from cleanname.core.scanner import ScanResult, SkippedEntry, _Scanner, _sort_key, birthtime_ns, scan
 from cleanname.core.session import Session
 from cleanname.ui.main_window import MainWindow
+import pytest
+
+pytestmark = pytest.mark.usefixtures("tick_all")
 
 DUNE = "Dune.2021.2160p.BluRay-GRP"
 HEAT = "Heat.1995.1080p.BluRay-GRP"

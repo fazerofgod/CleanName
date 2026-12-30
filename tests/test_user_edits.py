@@ -19,11 +19,12 @@ def _fresh(tmp_path: Path, dl: Path) -> Session:
 
 def test_store_roundtrip_remap_purge(tmp_path: Path) -> None:
     store = UserEditsStore(tmp_path / "e.json", delay=0.05)
-    store.update(tmp_path / "a" / "x.mkv", SavedEdit(name="X", unchecked=True))
+    store.update(tmp_path / "a" / "x.mkv", SavedEdit(name="X", checked=True))
     store.update(tmp_path / "gone.mkv", SavedEdit(content="ignore"))
     store.flush()
     again = UserEditsStore(tmp_path / "e.json")
     assert again.get(tmp_path / "a" / "x.mkv").name == "X"
+    assert not again.get(tmp_path / "a" / "x.mkv").checked  # nothing is checked at launch
     again.remap([(tmp_path / "a", tmp_path / "b")])
     assert again.get(tmp_path / "b" / "x.mkv") is not None and again.get(tmp_path / "a" / "x.mkv") is None
     assert again.purge_under(tmp_path) == 2  # nothing of it exists on disk
@@ -38,14 +39,13 @@ def test_edits_persist_between_launches(tmp_path: Path) -> None:
     session.set_content_type(bloopers.id, "behindthescenes")
     dune = next(i for i in session.items if i.source.name.startswith("Dune"))
     session.set_user_name(dune.id, "My Dune (2024).mkv")
-    session.set_checked([item_of(session, dl / MATRIX / f"{MATRIX}.mkv")], False)
+    session.set_checked([item_of(session, dl / MATRIX / f"{MATRIX}.mkv")], True)
     session.edits_store.flush()
     other = _fresh(tmp_path, dl)
     assert item_of(other, dl / MATRIX / "Bloopers.mkv").content_override == "behindthescenes"
     assert item_of(other, dl / MATRIX / "Bloopers.mkv").target_path.name == "Bloopers-behindthescenes.mkv"
     assert next(i for i in other.items if i.source.name.startswith("Dune")).final_name == "My Dune (2024).mkv"
-    unchecked = item_of(other, dl / MATRIX / f"{MATRIX}.mkv")
-    assert unchecked.id in other.user_edits.unchecked
+    assert not other.user_edits.checked  # a check is not kept between launches
 
 
 def test_edits_follow_apply_and_undo_and_are_purged(tmp_path: Path) -> None:

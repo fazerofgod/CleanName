@@ -20,6 +20,8 @@ from cleanname.ui.shortcuts_panel import ShortcutsPanel
 from cleanname.ui.table_model import COL_CONTENT, COL_TRANSFORMED, FILE_COLUMNS
 from helpers import wait_worker, BB, MATRIX, build_plex_tree, dir_names, file_contents
 
+pytestmark = pytest.mark.usefixtures("tick_all")
+
 EP3 = "Breaking.Bad.S02E03.1080p.BluRay.x264-GROUP.mkv"
 
 
@@ -248,7 +250,7 @@ def test_rename_via_transformed_column(window: MainWindow, qtbot, dl: Path) -> N
 def test_add_remove_and_persist_shortcuts(window: MainWindow, qtbot, dl: Path, monkeypatch) -> None:
     monkeypatch.setattr(folder_picker, "pick_folders", lambda parent, start, cb: cb([dl]))
     with wait_worker(qtbot, window.worker.verify_finished):
-        window.shortcuts.add_button.click()
+        window.shortcuts.act_add.trigger()
     _idle(window, qtbot)
     assert window.shortcuts.paths() == [str(dl)]
     assert window.shortcuts.list.item(1).toolTip().startswith(str(dl))

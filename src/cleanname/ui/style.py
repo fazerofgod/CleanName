@@ -27,7 +27,7 @@ from cleanname.core.models import ItemStatus
 
 MARGIN = 8
 SPACING = 6
-ROW_HEIGHT = 28
+ROW_HEIGHT = 36
 PAGE_MARGIN = 20
 PANEL_MARGIN = 16
 FONT_POINTS = 13
@@ -176,7 +176,7 @@ def _make_theme(dark: bool) -> Theme:
             rail_inner_shadow=_rgba(0, 0, 0, 0.40), rail_inner_light=_rgba(255, 255, 255, 0.05),
             apply=pair("#3B9BFF", "#0A84FF"), apply_hover=pair("#52A8FF", "#2392FF"),
             apply_pressed=pair("#2F8CEB", "#0873E6"), apply_disabled=pair("#4A4C52", "#404247"),
-            apply_shadow=_rgba(10, 132, 255, 0.40), row_alt=_rgba(255, 255, 255, 0.04),
+            apply_shadow=_rgba(10, 132, 255, 0.40), row_alt=_rgba(255, 255, 255, 0.08),
             green=QColor("#30D158"), orange=QColor("#FF9F0A"), red=QColor("#FF453A"))
     window, text = QColor("#F5F5F7"), QColor("#1D1D1F")
     return Theme(
@@ -192,7 +192,7 @@ def _make_theme(dark: bool) -> Theme:
         rail_inner_shadow=_rgba(0, 0, 0, 0.11), rail_inner_light=_rgba(255, 255, 255, 0.70),
         apply=pair("#2E8BFF", "#0A6CFF"), apply_hover=pair("#4799FF", "#1F7BFF"),
         apply_pressed=pair("#1F76EA", "#0559D6"), apply_disabled=pair("#CDD2DA", "#C2C8D0"),
-        apply_shadow=_rgba(10, 108, 255, 0.35), row_alt=_rgba(0, 0, 0, 0.035),
+        apply_shadow=_rgba(10, 108, 255, 0.35), row_alt=_rgba(0, 0, 0, 0.07),
         green=QColor("#34C759"), orange=QColor("#FF9500"), red=QColor("#FF3B30"))
 
 
@@ -382,7 +382,7 @@ def paint_chevron(p: QPainter, center: QPointF, color: QColor, half_width: float
 
 
 def paint_glyph(p: QPainter, kind: str, center: QPointF, color: QColor, box: float = 16) -> None:
-    """Small vector glyphs: ``menu`` (three bars), ``plus``, ``minus``, ``search`` (magnifier),
+    """Small vector glyphs: ``gear`` (the menu), ``plus``, ``minus``, ``search`` (magnifier),
     ``broom`` (clean) and ``refresh`` (two circular arrows, verify)."""
     if kind in GLYPH_SYMBOLS and paint_system_icon(
             p, QRectF(center.x() - box / 2, center.y() - box / 2, box, box), color, GLYPH_SYMBOLS[kind]):
@@ -391,9 +391,14 @@ def paint_glyph(p: QPainter, kind: str, center: QPointF, color: QColor, box: flo
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setPen(_glyph_pen(color))
     cx, cy = center.x(), center.y()
-    if kind == "menu":
-        for dy in (-4.5, 0, 4.5):
-            p.drawLine(QPointF(cx - 6.5, cy + dy), QPointF(cx + 6.5, cy + dy))
+    if kind == "gear":
+        p.setPen(_glyph_pen(color, 1.5))
+        p.drawEllipse(center, 4.6, 4.6)
+        p.drawEllipse(center, 1.7, 1.7)
+        for step in range(8):  # teeth
+            a = step * math.pi / 4
+            p.drawLine(QPointF(cx + 4.6 * math.cos(a), cy + 4.6 * math.sin(a)),
+                       QPointF(cx + 6.6 * math.cos(a), cy + 6.6 * math.sin(a)))
     elif kind == "plus":
         p.drawLine(QPointF(cx - 5, cy), QPointF(cx + 5, cy))
         p.drawLine(QPointF(cx, cy - 5), QPointF(cx, cy + 5))
@@ -422,6 +427,11 @@ def paint_glyph(p: QPainter, kind: str, center: QPointF, color: QColor, box: flo
             p.drawLine(QPointF(cx - 4.0, cy + y), QPointF(cx + 1.0, cy + y))
         p.drawLine(QPointF(cx + 3.0, cy - 1.0), QPointF(cx + 6.5, cy - 1.0))
         p.drawLine(QPointF(cx + 3.0, cy + 2.5), QPointF(cx + 6.5, cy + 2.5))
+    elif kind == "collection":  # a stack: a card and the edges of two others above it
+        p.setPen(_glyph_pen(color, 1.5))
+        p.drawRoundedRect(QRectF(cx - 6.5, cy - 1.5, 13, 7.5), 1.5, 1.5)
+        p.drawLine(QPointF(cx - 5, cy - 4), QPointF(cx + 5, cy - 4))
+        p.drawLine(QPointF(cx - 3.5, cy - 6.5), QPointF(cx + 3.5, cy - 6.5))
     elif kind == "refresh":
         p.setPen(_glyph_pen(color, 1.5))
         box = QRectF(cx - 5.6, cy - 5.6, 11.2, 11.2)
@@ -465,8 +475,9 @@ _SYSTEM_ICONS: dict[str, QIcon | None] = {}  # SF Symbol name -> icon (None: una
 
 #: glyph kind -> SF Symbol names tried in order (vector drawing when none loads)
 GLYPH_SYMBOLS = {"refresh": ("arrow.clockwise",), "broom": ("sparkles", "wand.and.stars", "trash"),
-                 "menu": ("line.3.horizontal", "ellipsis.circle"),
-                 "naming": ("textformat", "character.cursor.ibeam")}
+                 "gear": ("gearshape", "gear"),
+                 "naming": ("textformat", "character.cursor.ibeam"),
+                 "collection": ("rectangle.stack", "square.stack")}
 
 
 def system_icon(*names: str) -> QIcon | None:
@@ -511,11 +522,6 @@ def paint_system_icon(p: QPainter, rect: QRectF, color: QColor, names: tuple[str
     return True
 
 
-def parent_tint(t: Theme) -> QColor:
-    """Very light accent wash behind rows that have linked files (distinct from the alternate row)."""
-    return _rgba(t.accent.red(), t.accent.green(), t.accent.blue(), 0.16 if t.dark else 0.10)
-
-
 def chevron_color(t: Theme) -> QColor:
     return QColor("#f5f5f7") if t.dark else QColor("#111111")
 
@@ -532,22 +538,6 @@ def paint_disclosure(p: QPainter, cell: QRectF, expanded: bool, color: QColor) -
     pts = ([QPointF(cx - 3.5, cy - 2.2), QPointF(cx, cy + 2.2), QPointF(cx + 3.5, cy - 2.2)] if expanded
            else [QPointF(cx - 2.2, cy - 3.5), QPointF(cx + 2.2, cy), QPointF(cx - 2.2, cy + 3.5)])
     p.drawPolyline(pts)
-    p.restore()
-
-
-def paint_refresh_icon(p: QPainter, rect: QRectF, color: QColor) -> None:
-    """Circular arrow: the system symbol tinted with ``color``, else a vector drawing."""
-    if paint_system_icon(p, rect, color, GLYPH_SYMBOLS["refresh"]):
-        return
-    p.save()
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setPen(_glyph_pen(color, 1.6))
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    box = rect.adjusted(2, 2, -2, -2)
-    p.drawArc(box, 60 * 16, 290 * 16)  # open circle, gap at the top right
-    cx, cy, r = box.center().x(), box.center().y(), box.width() / 2
-    tip = QPointF(cx + r * 0.5, cy - r * 0.87)  # end of the arc (60 degrees)
-    p.drawPolyline([QPointF(tip.x() + 3.2, tip.y() - 0.4), tip, QPointF(tip.x() + 0.6, tip.y() + 3.4)])
     p.restore()
 
 

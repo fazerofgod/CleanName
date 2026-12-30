@@ -170,11 +170,13 @@ def test_group_rows_in_the_model(mixed) -> None:
     tops = [model.index(r, 0) for r in range(model.rowCount())]
     folders = [i for i in tops if model.node_item(i) is None]
     he = next(i for i in folders if model.data(i) == HE)
-    assert model.data(he, Qt.ItemDataRole.FontRole).weight() == 700  # bold
+    assert model.data(he, Qt.ItemDataRole.FontRole).weight() == 500  # medium
     assert model.data(he, Qt.ItemDataRole.DecorationRole) is not None  # folder icon
     assert model.data(he, LinkedCountRole) == 6
     assert model.flags(he) & Qt.ItemFlag.ItemIsUserCheckable
     assert not model.flags(model.index(he.row(), model.column_of(COL_TRANSFORMED))) & Qt.ItemFlag.ItemIsEditable
+    assert model.data(he, Qt.ItemDataRole.CheckStateRole) == Qt.CheckState.Unchecked  # the default
+    assert model.setData(he, Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
     assert model.data(he, Qt.ItemDataRole.CheckStateRole) == Qt.CheckState.Checked
     assert model.setData(he, Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole)
     videos = [model.node_item(model.index(r, 0, he)) for r in range(model.rowCount(he))

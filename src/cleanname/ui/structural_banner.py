@@ -8,9 +8,12 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QStyle, QVBoxLayout, QWidget
 
+from cleanname.core.problems import FIX_LABEL
 from cleanname.ui import style
 
 REVIEW_TEXT = "Review"
+SHOW_TEXT = "Show Errors"
+FIX_TOOLTIP = "Proposes new names in the list. No file is touched until you click Apply."
 OUTER_MARGIN = 20
 
 
@@ -22,6 +25,7 @@ class PendingActionsBanner(QWidget):
     """One amber strip: the number of pending actions of the source on screen and a Review link."""
 
     review_requested = Signal()
+    tint = "orange"  # theme colour
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -52,10 +56,10 @@ class PendingActionsBanner(QWidget):
         style.ThemeHook(self, lambda t: style.apply_window_background(self, t))
         style.ThemeWatcher(self, self._css)
 
-    @staticmethod
-    def _css(t: style.Theme) -> str:
-        tint = style.css(style.blend(t.window, t.orange, 0.20 if t.dark else 0.14))
-        edge = style.css(style.blend(t.window, t.orange, 0.55))
+    def _css(self, t: style.Theme) -> str:
+        color = getattr(t, self.tint)
+        tint = style.css(style.blend(t.window, color, 0.20 if t.dark else 0.14))
+        edge = style.css(style.blend(t.window, color, 0.55))
         return (f"#structuralBanner {{ background: {tint}; border: 1px solid {edge}; border-radius: 10px; }}"
                 f"#structuralText, #structuralIcon {{ background: transparent; }}"
                 f"#structuralLink {{ background: transparent; border: none; padding: 0 4px; "
@@ -70,3 +74,23 @@ class PendingActionsBanner(QWidget):
         self._count = count
         self.label.setText(pending_text(count))
         self.setVisible(allowed and count > 0)
+
+
+class ErrorsBanner(PendingActionsBanner):
+    """Red strip: the items in error of the source on screen, with Fix Errors when the app can solve some."""
+
+    tint = "red"
+
+    def set_errors(self, total: int, fixable: int, *, allowed: bool = True) -> None:
+        self._count = total
+        text = f"{total} {'error' if total == 1 else 'errors'}"
+        if fixable == total:
+            text += ": CleanName can fix it" if total == 1 else ": CleanName can fix them all"
+        elif fixable:
+            text += f": CleanName can fix {fixable}, the others need you (hover a row to see how)"
+        else:
+            text += ": hover the row to see how to solve it" if total == 1 else ": hover a row to see how to solve it"
+        self.label.setText(text)
+        self.review_button.setText(FIX_LABEL if fixable else SHOW_TEXT)
+        self.review_button.setToolTip(FIX_TOOLTIP if fixable else "List only the items in error")
+        self.setVisible(allowed and total > 0)

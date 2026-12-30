@@ -30,8 +30,10 @@ from PySide6.QtWidgets import QFileIconProvider
 
 from cleanname.core.inplace import CONTENT_TYPES
 from cleanname.core.models import ExtraCategory, FileRole, ItemStatus, MediaItem, MediaType, valid_added
+from cleanname.core.problems import explain
 from cleanname.core.session import FolderRow, GroupInfo, RowNode, Session, file_rows, is_group_item
 from cleanname.ui import style
+from cleanname.ui.widgets import FolderRowRole
 
 log = logging.getLogger(__name__)
 
@@ -250,10 +252,11 @@ def problem_lines(item: MediaItem) -> list[str]:
     else:
         return []
     lines = [title]
-    seen = []
-    for message in [*item.errors, *item.warnings]:
-        if message not in seen:
-            seen.append(message)
+    for problem in explain(item):
+        lines += [f"• {problem.cause}", f"   → {problem.solution}"]
+    seen = list(dict.fromkeys(w for w in item.warnings if w not in item.errors))
+    if len(lines) > 1:
+        return lines + [f"• {m}" for m in seen]
     if not seen:
         seen.append(derived_reason(item))
     lines += [f"• {m}" for m in seen]
@@ -261,11 +264,7 @@ def problem_lines(item: MediaItem) -> list[str]:
 
 
 def derived_reason(item: MediaItem) -> str:
-    """Why an item is in review / conflict when no warning or error says so."""
-    if item.status is ItemStatus.CONFLICT:
-        return "Conflict: the target name is already taken or clashes with another file"
-    if item.status in (ItemStatus.ERROR, ItemStatus.FAILED):
-        return "Error: the operation cannot be done"
+    """Why an item is in review when no warning says so."""
     pct = round(item.confidence * 100)
     if item.confidence < 0.6:
         return f"Low confidence: {pct} %"
@@ -1021,8 +1020,6 @@ class FileTreeModel(QAbstractItemModel):
         node: _Node = index.internalPointer()
         if role == LinkedCountRole:
             return len(node.children) and linked_count(node) if key == COL_ORIGINAL else 0
-        if role == Qt.ItemDataRole.BackgroundRole:
-            return style.parent_tint(style.current_theme()) if node.children else None
         palette = QGuiApplication.palette()
         if role == Qt.ItemDataRole.ForegroundRole:
             if key == COL_STATUS and item.status in _PROBLEMS:
@@ -1033,7 +1030,7 @@ class FileTreeModel(QAbstractItemModel):
             if self._dimmed(item) or parent_name:
                 font = QFont()
                 if parent_name:
-                    font.setWeight(QFont.Weight.DemiBold)
+                    font.setWeight(QFont.Weight.Medium)
                 if self._dimmed(item):
                     font.setItalic(True)
                     font.setStrikeOut(item.ignored and key in (COL_ORIGINAL, COL_TRANSFORMED))
@@ -1079,11 +1076,11 @@ class FileTreeModel(QAbstractItemModel):
                 return f"{text}\n{ADDED_TOOLTIP}"
             return "\n".join([f"Folder: {node.item.source}",
                               f"{group.files} file{'s' if group.files != 1 else ''}"])
-        if role == Qt.ItemDataRole.BackgroundRole:
-            return style.parent_tint(style.current_theme())
+        if role == FolderRowRole:
+            return True
         if role == Qt.ItemDataRole.FontRole and key in (COL_ORIGINAL, COL_TRANSFORMED):
             font = QFont()
-            font.setWeight(QFont.Weight.Bold)
+            font.setWeight(QFont.Weight.Medium)
             return font
         if role == Qt.ItemDataRole.DecorationRole and key == COL_ORIGINAL:
             return file_icon(node.item.source, True)
@@ -1490,7 +1487,8 @@ class FolderTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.ToolTipRole:
             if row.virtual:
                 return f"New folder: {row.path}"
-            return f"Source: {row.path}\nTarget: {row.target}"
+            problems = problem_lines(row.item) if row.item is not None and not row.item.ignored else []
+            return "\n".join([*problems, *([""] if problems else []), f"Source: {row.path}", f"Target: {row.target}"])
         if role == Qt.ItemDataRole.ForegroundRole and row.virtual:
             return style.dim_color(QGuiApplication.palette())
         return None

@@ -14,6 +14,8 @@ from cleanname.ui.main_window import MainWindow
 from cleanname.ui.table_model import origin_matches
 from helpers import wait_worker
 
+pytestmark = pytest.mark.usefixtures("tick_all")
+
 MATRIX = "The Matrix (1999)"
 DUNE = "Dune.2021.2160p.BluRay-GRP"
 HEAT = "Heat.1995.1080p.BluRay-GRP"

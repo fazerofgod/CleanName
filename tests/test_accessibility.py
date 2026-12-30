@@ -21,7 +21,7 @@ def test_buttons_name_follows_text(qtbot) -> None:
 
 
 def test_glyph_button_uses_tooltip(qtbot) -> None:
-    button = ControlButton(glyph="menu")
+    button = ControlButton(glyph="gear")
     qtbot.addWidget(button)
     button.setToolTip("Menu")
     assert button.accessibleName() == "Menu"

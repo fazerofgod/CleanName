@@ -8,6 +8,9 @@ from cleanname.core.config import Settings
 from cleanname.core.session import Session
 from cleanname.ui.main_window import MainWindow
 from helpers import wait_worker
+import pytest
+
+pytestmark = pytest.mark.usefixtures("tick_all")
 
 DUNE = "Dune.2021.2160p.BluRay-GRP"
 

@@ -226,7 +226,7 @@ def test_confidence_label() -> None:
     assert [confidence_label(v) for v in (0.9, 0.7, 0.1)] == ["High", "Medium", "Low"]
 
 
-def test_parent_rows_are_highlighted_and_tooltip_lists_problems(session: Session) -> None:
+def test_parent_rows_are_medium_and_tooltip_lists_problems(session: Session) -> None:
     from PySide6.QtGui import QFont
 
     from cleanname.ui.table_model import LinkedCountRole, linked_summary, problem_lines
@@ -234,8 +234,8 @@ def test_parent_rows_are_highlighted_and_tooltip_lists_problems(session: Session
     model = FileTreeModel(session)
     movie = _find(model, f"{MATRIX}.mkv")
     name = _col(model, movie, "original")
-    assert model.data(name, Qt.ItemDataRole.BackgroundRole) is not None
-    assert model.data(name, Qt.ItemDataRole.FontRole).weight() == QFont.Weight.DemiBold
+    assert model.data(name, Qt.ItemDataRole.BackgroundRole) is None  # must not look selected
+    assert model.data(name, Qt.ItemDataRole.FontRole).weight() == QFont.Weight.Medium
     assert model.data(name, LinkedCountRole) == 2
     assert "extra" in linked_summary(movie.internalPointer())
     child = _find(model, "English.srt")
@@ -243,7 +243,8 @@ def test_parent_rows_are_highlighted_and_tooltip_lists_problems(session: Session
     item = model.node_item(child)
     item.errors, item.warnings = ["bad thing"], ["odd thing"]
     item.status = ItemStatus.CONFLICT
-    assert problem_lines(item) == ["Conflict", "• bad thing", "• odd thing"]
+    lines = problem_lines(item)
+    assert lines[:2] == ["Conflict", "• bad thing"] and "→ Refresh" in lines[2] and lines[3:] == ["• odd thing"]
     for key in ("original", "status", "warnings"):
         tip = model.data(_col(model, child, key), Qt.ItemDataRole.ToolTipRole)
         assert tip.startswith("Conflict\n• bad thing") and "Source:" in tip and "Target:" in tip

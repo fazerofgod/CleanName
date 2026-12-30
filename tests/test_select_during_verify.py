@@ -12,6 +12,8 @@ from test_progressive import _build, _slow_scandir, _window
 
 def _click_first_item_row(win, qtbot):
     """Click a visible row that is an item (not a folder group) with the mouse; return its item id."""
+    win.resize(win.width(), 1300)  # every row on screen
+    qtbot.wait(50)
     index = win.proxy.index(0, 0)
     while index.isValid():
         node = win.proxy.mapToSource(index).internalPointer()

@@ -16,6 +16,8 @@ from cleanname.ui.main_window import MainWindow
 from cleanname.ui.preferences_dialog import PreferencesDialog, parse_extensions
 from helpers import wait_worker, build_plex_tree, dir_names, file_contents
 
+pytestmark = pytest.mark.usefixtures("tick_all")
+
 
 @pytest.fixture
 def dl(tmp_path: Path) -> Path:

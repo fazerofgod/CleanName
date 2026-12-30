@@ -172,7 +172,7 @@ ce lot échoue pour ses fichiers (la quarantaine a suivi le dossier) : restaurer
 
 ## Interface
 
-* Menu ☰ et menu File : « Clean Directory… » (⇧⌘K) ; menu ☰ : « Empty Quarantine… ».
+* Menu ⚙ et menu File : « Clean Directory… » (⇧⌘K) ; menu ⚙ : « Empty Quarantine… ».
 * Clean Directory (`ui/cleanup_dialog.py`) : liste des racines (dossiers déposés et raccourcis)
   avec une case chacune ; une racine refusée ou remplacée par ses sous-dossiers est expliquée sur
   une ligne. La détection tourne dans un worker (progression, journal des chemins) et n'écrit

@@ -93,3 +93,27 @@ def _parse_memo_isolated(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     yield
     memo.shutdown_pool()
     memo.reset()
+
+
+@pytest.fixture
+def tick_all(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The user ticks every file the first time it is listed (nothing is checked by default)."""
+    from dataclasses import replace
+
+    from cleanname.core.session import Session
+    from cleanname.core.user_edits import SavedEdit
+
+    def ticking(real):
+        def load(self, items) -> None:
+            items = list(items)
+            seen = self.__dict__.setdefault("_ticked", set())
+            for item in items:
+                if not item.is_dir and item.source not in seen:
+                    seen.add(item.source)
+                    saved = self.edits_store.get(item.source) or SavedEdit()
+                    self.edits_store.edits[str(item.source)] = replace(saved, checked=True)
+            real(self, items)
+        return load
+
+    for name in ("_load_edits", "_restore_edits"):
+        monkeypatch.setattr(Session, name, ticking(getattr(Session, name)))

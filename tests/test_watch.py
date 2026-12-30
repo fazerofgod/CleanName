@@ -197,6 +197,25 @@ def test_film_to_destination_keeps_the_watched_folder(bench: Bench) -> None:
     assert bench.folder.is_dir() and bench.files() == []
 
 
+def test_auto_folder_takes_films_and_series_and_can_be_undone(bench: Bench) -> None:
+    bench.watch("auto")
+    show = "Dark.S01E02.1080p.WEB-GRP"
+    bench.make(f"{MOVIE}.mkv", f"{show}.mkv", "holiday clip.mkv")
+    before = snapshot_tree(bench.folder)
+    bench.settle()
+    files = bench.files()
+    assert DONE_MOVIE in files and any(f.startswith("Dark/") and f.endswith("S01E02.mkv") for f in files)
+    assert "holiday clip.mkv" in files and bench.row("holiday clip.mkv")["state"] == watch.HELD
+    count = bench.batches()
+    bench.settle()
+    assert bench.batches() == count
+    for batch in bench.history.list_batches():
+        bench.undo(batch.id)
+    assert snapshot_tree(bench.folder) == before
+    bench.watch("auto", destination=str(bench.root))
+    assert "remove the destination" in watch.parse_folders(bench.settings)[1][0]
+
+
 def test_offline_destination_is_never_created(bench: Bench) -> None:
     dest = bench.root / "nas"
     bench.watch("film", destination=str(dest))

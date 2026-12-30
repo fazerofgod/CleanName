@@ -114,7 +114,8 @@ def test_folder_name_suffixes_and_refusals() -> None:
 def test_off_mode_and_config(tmp_path: Path) -> None:
     assert folders(["Shrek", "Shrek 2"], cfg("off")) == [None, None]
     assert folders(["Shrek", "Shrek 2"], cfg("nonsense")) == [None, None]
-    base = config_fingerprint(Settings())
+    assert Settings().collections.mode == "sequels"  # grouping is on by default
+    base = config_fingerprint(cfg("off"))
     assert config_fingerprint(cfg("off", "date")) == base != config_fingerprint(cfg())
     save_settings(cfg("distributor", "date", overrides={"A": "B"}), tmp_path / "s.json")
     assert load_settings(tmp_path / "s.json").collections == cfg("distributor", "date", overrides={"A": "B"}).collections

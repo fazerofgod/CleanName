@@ -1,4 +1,4 @@
-"""Step 9: one-line header, ☰ menu, shortcut results (state file, badges, startup verify), bug 'und'."""
+"""Step 9: one-line header, ⚙ menu, shortcut results (state file, badges, startup verify), bug 'und'."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QPushButton
 
 from cleanname.core.associations import language_from_name, split_sidecar_suffix
@@ -22,6 +23,8 @@ from cleanname.ui.new_items_dialog import NewItemsDialog, report_text
 from cleanname.ui.preferences_dialog import PreferencesDialog
 from cleanname.ui.widgets import DropZone
 from helpers import MATRIX, build_plex_tree, wait_worker
+
+pytestmark = pytest.mark.usefixtures("tick_all")
 
 
 @pytest.fixture
@@ -53,7 +56,7 @@ def test_header_is_one_aligned_row(window: MainWindow) -> None:
     window.resize(1180, 720)
     window.show()
     h = window.header
-    row = [h.menu_button, h.search, h.type_combo, h.status_combo, h.naming_button, h.clean_button,
+    row = [h.segmented, h.type_combo, h.status_combo, h.collection_button, h.naming_button, h.clean_button,
            h.verify_button, h.apply_button]
     xs = [w.mapTo(h, w.rect().topLeft()).x() for w in row]
     assert xs == sorted(xs) and len(set(xs)) == len(xs)
@@ -61,7 +64,7 @@ def test_header_is_one_aligned_row(window: MainWindow) -> None:
     axis = h.apply_button.geometry().center().y()
     assert all(abs(w.geometry().center().y() - axis) <= 1 for w in row)
     assert not hasattr(h, "apply_caption")
-    assert all(b.width() == b.height() == 32 for b in (h.naming_button, h.clean_button, h.menu_button))
+    assert all(b.width() == b.height() == 32 for b in (h.naming_button, h.clean_button, h.collection_button))
     assert h.clean_button.toolTip().startswith("Clean Directory") and h.verify_button.text() == "Refresh" and h.verify_button.toolTip() == "Refresh (⌘R)"
     texts = {b.text() for b in h.findChildren(QPushButton)}
     assert not texts & {"Add Files…", "Add Folder…"}
@@ -76,7 +79,17 @@ def test_sidebar_is_full_height_and_clear_lives_in_footer(window: MainWindow) ->
     column = window.splitter.widget(1)
     assert window.header.parent() is column and window.footer.parent() is column
     assert window.statusBar() is window.footer and window.clear_button.parent() is window.footer
-    assert window.shortcuts.segmented is window.segmented and window.segmented.parent() is window.shortcuts
+    assert window.segmented.parent() is window.header and window.shortcuts.width() >= 280
+    tools = window.header.tools  # the menu, then the search, on top of the sidebar, level with the views
+    assert tools.parent() is window.shortcuts and window.header.menu_button.x() < window.search.x()
+    level = lambda w: w.mapTo(window, w.rect().center()).y()  # noqa: E731
+    assert abs(level(window.search) - level(window.segmented)) <= 1
+    assert all(b.testAttribute(Qt.WidgetAttribute.WA_LayoutUsesWidgetRect)  # else macOS shifts them by 2 px
+               for b in (window.header.menu_button, window.apply_button, window.type_combo))
+    window.act_toggle_sidebar.trigger()  # hidden: they move to the header, the menu is never lost
+    assert tools.parent() is window.header and window.search.isVisible() and window.header.menu_button.isVisible()
+    window.act_toggle_sidebar.trigger()
+    assert tools.parent() is window.shortcuts and window.search.isVisible()
     assert window.header.y() == 0 and window.shortcuts.y() == 0
     assert window.shortcuts.mapTo(window, window.shortcuts.rect().bottomLeft()).y() \
         == window.footer.mapTo(window, window.footer.rect().bottomLeft()).y()
@@ -203,7 +216,7 @@ def test_startup_setting_is_persisted_and_edited_in_general_tab(tmp_path: Path) 
     settings = Settings()
     assert settings.verify_shortcuts_on_startup is True
     dialog = PreferencesDialog(settings, neurelease_available=False)
-    assert dialog.tabs.tabText(0) == "General"
+    assert dialog.sections.item(0).text() == "General"
     assert dialog.startup_verify_check.text() == "Refresh shortcuts contents on startup"
     assert dialog.startup_verify_check.isChecked()
     dialog.startup_verify_check.setChecked(False)

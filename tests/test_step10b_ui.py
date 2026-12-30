@@ -22,6 +22,8 @@ from cleanname.ui.preferences_dialog import PreferencesDialog
 from cleanname.ui.quarantine_dialog import EmptyQuarantineDialog
 from helpers import build_plex_tree, wait_idle, wait_worker
 
+pytestmark = pytest.mark.usefixtures("tick_all")
+
 OLD = time.time() - 86400
 CHECKED, UNCHECKED, PARTIAL = (Qt.CheckState.Checked, Qt.CheckState.Unchecked,
                                Qt.CheckState.PartiallyChecked)
@@ -344,8 +346,10 @@ def test_settings_cleanup_tab_persists(qtbot, tmp_path: Path) -> None:
     s = Settings()
     dialog = PreferencesDialog(s, neurelease_available=False)
     qtbot.addWidget(dialog)
-    names = [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())]
-    assert names[-1] == "Cleanup"
+    names = [dialog.sections.item(i).text() for i in range(dialog.sections.count())]
+    assert names == ["General", "Naming", "Collections", "Files", "Cleanup"] and dialog.pages.count() == 5
+    dialog.sections.setCurrentRow(4)
+    assert dialog.pages.currentIndex() == 4
     assert dialog.cleanup_mode_combo.currentData() == "dry_run"
     assert dialog.cleanup_action_combo.currentData() == "quarantine" and dialog.cleanup_action_warning.isHidden()
     t = dialog.cleanup_table

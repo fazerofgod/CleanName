@@ -234,7 +234,7 @@ class NamingSettings:
 class CollectionSettings:
     """Optional ``… Collection`` folders for movies (see ``core/film_collections``)."""
 
-    mode: str = "off"  # off | sequels | distributor (anything else: off)
+    mode: str = "sequels"  # off | sequels | distributor (anything else: off)
     sort: str = "name"  # name | date (anything else: name)
     overrides: dict[str, str] = field(default_factory=dict)  # "Title (Year)" or "Title" -> collection
     studios: dict[str, str] = field(default_factory=dict)  # studio alias -> label
@@ -256,7 +256,8 @@ class WatchSettings:
     max_attempts: int = 3
 
 
-SETTINGS_VERSION = 4  # 2: verify_shortcuts_on_startup on by default; 3: ``naming`` section; 4: new default season folder
+SETTINGS_VERSION = 5  # 2: verify_shortcuts_on_startup on by default; 3: ``naming`` section; 4: new default season folder;
+# 5: films grouped by collection by default
 
 
 @dataclass(slots=True)
@@ -353,6 +354,7 @@ def load_settings(path: Path | None = None) -> Settings:
             _migrate_v1(settings)
         _migrate_v2(settings)
         _migrate_v3(settings)
+        _migrate_v4(settings)
         try:
             save_settings(settings, path)  # so the migration is applied only once
         except OSError as exc:
@@ -384,6 +386,12 @@ def _migrate_v3(settings: Settings) -> None:
     """v3 -> v4: the old default season folder becomes ``{Series Title} - Saison {season}``."""
     if settings.naming.season_folder.strip() == OLD_SEASON_FOLDER:
         settings.naming.season_folder = NamingSettings().season_folder
+
+
+def _migrate_v4(settings: Settings) -> None:
+    """v4 -> v5: grouping by collection (old default: off) is switched on once; the user may turn it off."""
+    if settings.collections.mode == "off":
+        settings.collections.mode = CollectionSettings().mode
     settings.version = SETTINGS_VERSION
 
 

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from helpers import dir_names, file_contents, snapshot_tree
 
+from cleanname.core import session as session_module
 from cleanname.core.config import Settings
 from cleanname.core.executor import execute
 from cleanname.core.history import HistoryStore
@@ -163,7 +164,7 @@ def test_organize_reuses_film_in_collection(tmp_path: Path) -> None:
     assert {op.target.parent for op in result.plan.operations} == {tmp_path / "root" / c / a}
 
 
-def test_cached_shortcut_is_analysed_again(tmp_path: Path) -> None:
+def test_cached_shortcut_is_listed_as_it_was_and_refresh_reads_a_new_nfo(tmp_path: Path, monkeypatch) -> None:
     a, b = HP
     dl = tmp_path / "root/dl"
     write(tmp_path / "root", {f"dl/{a}/{a}.mkv": "", f"dl/{b}/{b}.mkv": ""})
@@ -174,9 +175,19 @@ def test_cached_shortcut_is_analysed_again(tmp_path: Path) -> None:
         return s
 
     session().verify()
-    write(tmp_path / "root", {f"dl/{b}/{b}.nfo": nfo("Wizards")})
     loaded = session()
-    assert loaded.load_cached([str(dl)])
+    assert loaded.load_cached([str(dl)])  # nothing analysed: a big library opens at once
+    video = next(i for i in loaded.items if i.source.name == f"{b}.mkv")
+    assert "Harry Potter Collection" in video.target_path.parts
+    calls: list[int] = []
+    real = session_module.analyze_plex
+    monkeypatch.setattr(session_module, "analyze_plex", lambda items, *a, **k: calls.append(len(items)) or real(items, *a, **k))
+    loaded.set_user_name(video.id, "Other.mkv")  # the collection of the cache is kept: only this film is analysed
+    assert calls and max(calls) < len(loaded.items)
+    assert "Harry Potter Collection" in video.target_path.parts
+    loaded.set_user_name(video.id, None)
+    write(tmp_path / "root", {f"dl/{b}/{b}.nfo": nfo("Wizards")})
+    loaded.verify()
     video = next(i for i in loaded.items if i.source.name == f"{b}.mkv")
     assert any("only film of" in w for w in video.warnings), video.warnings  # the new .nfo was read
 

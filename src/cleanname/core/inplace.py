@@ -626,12 +626,20 @@ def _relink_subtitles(run: _Run, root: Path | None, mains: list[MediaItem]) -> N
         link_sidecar(item, main, SidecarInfo(lang=lang, flags=list(info.flags)), "b", 0.85)
 
 
-def _plan_collections(run: _Run, groups: list[_Group]) -> None:
+class NeighboursNeeded(Exception):
+    """A film of a partial run changed what collections depend on: its neighbours must be analysed too."""
+
+
+def _plan_collections(run: _Run, groups: list[_Group], partial: bool = False) -> None:
     """Collection decision of every movie group, per folder. A pack whose films all go to the same
-    collection gets it next to the pack, else inside as usual."""
+    collection gets it next to the pack, else inside as usual.
+
+    ``partial``: the neighbours are not in the run, so each film must be the one its last decision was
+    made for (else :class:`NeighboursNeeded`)."""
     if not run.settings.collections.active:
         return
     entries: list[tuple[_Group, Film, Path]] = []
+    leads: dict[str, tuple[MediaItem, str]] = {}
     for g in groups:
         if g.series or g.personal:
             continue
@@ -655,6 +663,16 @@ def _plan_collections(run: _Run, groups: list[_Group]) -> None:
         if g.pack is not None and not inside and g.pack.parent.is_relative_to(g.scope):
             place = g.pack.parent
         entries.append((g, Film(g.gid, rel.title, rel.year, info, inside), place))
+        leads[g.gid] = (mains[0], repr((str(mains[0].source), rel.title, rel.year, info, inside, str(place))))
+    if partial:
+        known = {id(lead) for lead, _ in leads.values()}
+        if any(lead.film is None or lead.film[0] != basis for lead, basis in leads.values()) or any(
+                v.film is not None and id(v) not in known for v in run.videos):
+            raise NeighboursNeeded
+        for gid, (lead, _) in leads.items():
+            _, *choice, where = lead.film  # type: ignore[misc]
+            run.collections[gid] = (Decision(*choice), Path(where))
+        return
 
     def decide() -> dict[str, tuple[Decision, Path]]:
         places: dict[Path, list[Film]] = {}
@@ -676,6 +694,11 @@ def _plan_collections(run: _Run, groups: list[_Group]) -> None:
     if split:
         entries = [(g, film, g.parent if g.pack in split else place) for g, film, place in entries]
         run.collections = decide()
+    for v in run.videos:
+        v.film = None
+    for gid, (lead, basis) in leads.items():
+        d, where = run.collections[gid]
+        lead.film = [basis, d.folder, d.review, d.prefix, d.source, str(where)]
 
 
 def _film(run: _Run, g: _Group) -> None:
@@ -1256,11 +1279,13 @@ def analyze_plex(
     on_item: Callable[[MediaItem], None] | None = None,
     reuse_release: bool = False,
     siblings_cache: dict[tuple[Path, Path | None], list[str]] | None = None,
+    partial: bool = False,
 ) -> bool:
     """Classify, group and propose in-place Plex targets; False when cancelled.
 
     ``reuse_release``: items keep their parsed release (only the content override changed), so the
-    parser is not called. ``siblings_cache``: folder listings shared between calls.
+    parser is not called. ``siblings_cache``: folder listings shared between calls. ``partial``: only some
+    groups of a shortcut; :class:`NeighboursNeeded` when their collections depend on the other ones.
     """
     half = len(items)
     total = 2 * half  # one consistent scale: first half parses names, second half builds groups
@@ -1269,7 +1294,7 @@ def analyze_plex(
         if not reuse_release and not _prefetch_parses(items, settings, parser, cancel, progress, half):
             return False
         return _analyze_plex(items, settings, parser, cancel, progress, on_item, reuse_release,
-                             siblings_cache, half, total)
+                             siblings_cache, half, total, partial)
     finally:
         parse_memo.flush()  # names parsed by the group phase too: one write per analysis
 
@@ -1297,6 +1322,7 @@ def _analyze_plex(
     cancel: threading.Event | None, progress: Callable[[int, int], None] | None,
     on_item: Callable[[MediaItem], None] | None, reuse_release: bool,
     siblings_cache: dict[tuple[Path, Path | None], list[str]] | None, half: int, total: int,
+    partial: bool = False,
 ) -> bool:
     for item in items:
         if _cancelled(cancel):
@@ -1330,7 +1356,7 @@ def _analyze_plex(
     run = _Run(items, settings, parser, siblings_cache=siblings_cache, reuse_release=reuse_release)
     groups = _build_groups(run)
     _collect_year_hints(run, groups)
-    _plan_collections(run, groups)
+    _plan_collections(run, groups, partial)
     done = 0
     videos_total = sum(len(g.videos) for g in groups) or 1
     for g in groups:

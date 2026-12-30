@@ -5,6 +5,7 @@ Nothing here writes to disk. Resolutions (suffix, version, manual target) only r
 
 from __future__ import annotations
 
+import itertools
 import os
 import re
 from collections.abc import Callable
@@ -12,6 +13,7 @@ from pathlib import Path
 
 from cleanname.core.analysis import sidecar_follows, sidecar_name_for
 from cleanname.core.associations import split_sidecar_suffix
+from cleanname.core.classify import INLINE_EXTRA_RE
 from cleanname.core.config import LibraryRoots, ExtensionSettings, Settings
 from cleanname.core.formatting import format_sidecar_name
 from cleanname.core.fsops import is_case_only
@@ -630,6 +632,26 @@ def suggest_suffix_target(plan: OperationPlan, op: Operation) -> Path:
         if not os.path.lexists(candidate) and _key(candidate) not in taken:
             return candidate
         n += 1
+
+
+def free_target(plan: OperationPlan, op: Operation, item: MediaItem) -> Path:
+    """Free variant of the target Plex still understands: `` - 1080p`` / `` - Version 2`` for a video, a
+    number before the ``-trailer`` suffix of an extra, else :func:`suggest_suffix_target`."""
+    if item.role is not FileRole.VIDEO:
+        return suggest_suffix_target(plan, op)
+    taken = {_key(o.target) for o in plan.operations if o is not op}
+    stem, suffix = op.target.stem, op.target.suffix
+    numbers = itertools.count(2)
+    if item.media_type is MediaType.EXTRA:
+        inline = INLINE_EXTRA_RE.search(stem)
+        tail = inline.group(0) if inline else ""
+        names = (f"{stem.removesuffix(tail)} {n}{tail}" for n in numbers)
+    else:
+        resolution = item.release.resolution if item.release is not None else None
+        labels = itertools.chain([resolution] if resolution else [], (f"Version {n}" for n in numbers))
+        names = (f"{stem} - {label}" for label in labels)
+    return next(c for c in (op.target.with_name(n + suffix) for n in names)
+                if _key(c) not in taken and not os.path.lexists(c))
 
 
 def suggest_version_target(op: Operation, item: MediaItem, *, settings: Settings | None = None) -> Path | None:

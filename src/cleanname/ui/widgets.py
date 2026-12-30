@@ -42,6 +42,11 @@ from cleanname.ui import style
 class _NamedButton(QPushButton):
     """Painted button: the accessible name follows the text (or the tooltip for glyph-only buttons)."""
 
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        # else macOS keeps room for a native frame we do not paint, and the button sits off its row
+        self.setAttribute(Qt.WidgetAttribute.WA_LayoutUsesWidgetRect)
+
     def setText(self, text: str) -> None:  # noqa: N802
         super().setText(text)
         self.setAccessibleName(text)
@@ -53,20 +58,22 @@ class _NamedButton(QPushButton):
 
 
 class ControlButton(_NamedButton):
-    """Gradient button painted by the design (text or a vector glyph: menu, plus, minus)."""
+    """Gradient button painted by the design (text or a vector glyph: gear, plus, minus)."""
 
     def __init__(self, text: str = "", *, glyph: str | None = None, size: int | None = None,
-                 radius: float = style.CONTROL_RADIUS, parent: QWidget | None = None) -> None:
+                 radius: float = style.CONTROL_RADIUS, chevron: bool = False,
+                 parent: QWidget | None = None) -> None:
         super().__init__(text, parent)
         self.setAccessibleName(text)
         self._glyph = glyph
+        self._chevron = chevron  # split look: glyph | chevron
         self._radius = radius
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setFixedHeight(size or style.CONTROL_HEIGHT)
         if size is not None:
-            self.setFixedWidth(size)
+            self.setFixedWidth(size + (18 if chevron else 0))
         elif glyph:
             self.setFixedWidth(style.CONTROL_HEIGHT)
 
@@ -83,7 +90,14 @@ class ControlButton(_NamedButton):
                                    focused=self.hasFocus())
         color = t.text if self.isEnabled() else t.dim
         if self._glyph:
-            style.paint_glyph(p, self._glyph, body.center(), color, box=round(body.height() * 0.55))
+            center = body.center()
+            if self._chevron:
+                split = body.right() - 18
+                p.setPen(QPen(t.separator, 1))
+                p.drawLine(QPointF(split, body.top() + 5), QPointF(split, body.bottom() - 5))
+                style.paint_chevron(p, QPointF(split + 9, center.y()), color, 3)
+                center.setX((body.left() + split) / 2)
+            style.paint_glyph(p, self._glyph, center, color, box=round(body.height() * 0.55))
         else:
             p.setPen(color)
             text = p.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight,
@@ -125,6 +139,7 @@ class StyledComboBox(QComboBox):
 
     def __init__(self, parent: QWidget | None = None, *, compact: bool = False) -> None:
         super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_LayoutUsesWidgetRect)  # painted by us: see _NamedButton
         self._compact = compact
         self._open = False
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
@@ -646,6 +661,8 @@ class _BandOverlay(QWidget):
         p.end()
 
 
+FolderRowRole = Qt.ItemDataRole.UserRole + 21  # True on a folder row of the Files list
+
 _BAND_MODIFIERS = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier  # Ctrl = Cmd on macOS
 _AUTOSCROLL_EDGE = 24  # px from the top / bottom edge where the band scrolls the list
 
@@ -718,12 +735,16 @@ class ItemTreeView(QTreeView):
                 + style.check_indicator_css(t, "QTreeView"))
 
     def drawRow(self, painter, option, index) -> None:  # noqa: N802
-        """Rounded alternating background (inset by 2 px) and rounded accent-gradient selection."""
+        """Rounded alternating background and accent-gradient selection (inset by 2 px); a thin line, indented
+        like the row, between a folder and its neighbours of the same level."""
         t = style.current_theme()
         selected = self.selectionModel() is not None and self.selectionModel().isSelected(index)
-        tint = index.data(Qt.ItemDataRole.BackgroundRole)
-        if selected or tint is not None or index.row() % 2 == 1:
-            width = max(self.viewport().width(), self.header().length() - self.horizontalOffset())
+        width = max(self.viewport().width(), self.header().length() - self.horizontalOffset())
+        first = index.siblingAtColumn(0)
+        if index.row() > 0 and (first.data(FolderRowRole) or first.siblingAtRow(index.row() - 1).data(FolderRowRole)):
+            left = self.visualRect(first).left() - self.indentation()
+            painter.fillRect(QRectF(left, option.rect.top(), width - left, 1), t.separator)
+        if selected or index.row() % 2 == 1:
             rect = QRectF(0, option.rect.top(), width, option.rect.height()).adjusted(2, 2, -2, -2)
             if selected:
                 style.paint_selection(painter, rect, t, 7)
@@ -731,7 +752,7 @@ class ItemTreeView(QTreeView):
                 painter.save()
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(tint if tint is not None else t.row_alt)
+                painter.setBrush(t.row_alt)
                 painter.drawRoundedRect(rect, 7, 7)
                 painter.restore()
         super().drawRow(painter, option, index)

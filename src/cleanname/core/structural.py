@@ -8,8 +8,10 @@ from enum import StrEnum
 from pathlib import Path
 
 from cleanname.core.formatting import season_dir_number
+from cleanname.core.library import is_collection_name
 from cleanname.core.models import (ExtraCategory, ItemStatus, MediaItem, MediaType, Operation,
                                    OperationPlan, OpType)
+from cleanname.core.problems import ERROR_STATUSES, explain, repair_of
 
 _SUBTITLE_EXTS = frozenset({".srt", ".sub", ".ass", ".ssa", ".idx", ".vtt", ".sup", ".smi"})
 _MAX_NAME = 40
@@ -17,26 +19,35 @@ _EXTRA_FOLDERS = frozenset(c.folder_name for c in ExtraCategory)
 
 
 class ActionCategory(StrEnum):
-    """Groups of the Actions view (declaration order is the display order)."""
+    """Tabs of the Actions view (declaration order is the display order)."""
 
+    ALERTS = "Errors"
+    COLLECTIONS = "Collections"
+    RENAMES = "Renames"
     SEASON_PACKS = "Season packs"
     MOVES = "Moves into folders"
     MERGES = "Merges"
     FOLDERS = "Folder creations"
     EXTRAS = "Extras"
     SUBTITLES = "Subtitles"
-    ALERTS = "Alerts"
+    REVIEW = "To review"
+
+
+#: categories that are not a move of :func:`structural_changes`
+NOT_STRUCTURAL = (ActionCategory.ALERTS, ActionCategory.RENAMES, ActionCategory.REVIEW)
 
 
 @dataclass(slots=True)
 class StructuralAction:
-    """One thing that will happen (or goes wrong) beyond renaming a file in place."""
+    """One thing to do (or that goes wrong), listed in the Actions view."""
 
     category: ActionCategory
     media: str
     text: str
     reveal: Path  # the specific file (or season pack folder / media folder) to show in Finder
     item_ids: list[str] = field(default_factory=list)
+    hint: str = ""  # how to solve it
+    fixable: bool = True  # False: only the user can
 
 
 @dataclass(slots=True)
@@ -88,6 +99,12 @@ def _under(path: Path, folder: Path) -> str:
         return path.as_posix()
 
 
+def _new_collection(op: Operation) -> Path | None:
+    """The ``… Collection`` folder that ``op`` brings a film into (None: none, or already inside)."""
+    return next((p for p in op.target.parents
+                 if is_collection_name(p.name) and p not in op.source.parents), None)
+
+
 def structural_changes(plan: OperationPlan) -> list[StructuralChange]:
     """Group the selected operations that are not plain in-place renames, one entry per media.
 
@@ -114,7 +131,7 @@ def structural_changes(plan: OperationPlan) -> list[StructuralChange]:
         return e
 
     for op in plan.selected_ops():
-        if not _is_structural(op):
+        if not _is_structural(op) or op.is_blocked:  # blocked: listed with the errors
             continue
         folder, name = _media_folder(op, renames)
         e = entry(folder, name, op)
@@ -158,7 +175,15 @@ def structural_changes(plan: OperationPlan) -> list[StructuralChange]:
         for into, names in e["files"].items():
             what = f'"{_short(names[0])}"' if len(names) == 1 else f"{len(names)} files"
             actions.append(f"move {what} into {into}")
-            add(ActionCategory.MOVES, actions[-1], e["file_ops"][into][0].source, e["file_ops"][into])
+            ops = e["file_ops"][into]
+            collection = _new_collection(ops[0])
+            if collection is not None:  # one line per film
+                acts.extend(StructuralAction(
+                    ActionCategory.COLLECTIONS, collection.name,
+                    f"{op.source.name} → {op.target.relative_to(collection.parent).as_posix()}", op.source,
+                    [op.item_id] if op.item_id else []) for op in ops)
+            else:
+                add(ActionCategory.MOVES, actions[-1], ops[0].source, ops)
         if e["extras"][0]:
             actions.append(f"raise {_plural(e['extras'][0], 'extra')} from a sub-folder")
             add(ActionCategory.EXTRAS, actions[-1], e["extra_ops"][0][0].source, e["extra_ops"][0])
@@ -185,16 +210,43 @@ _DEFAULT_ALERT = {ItemStatus.CONFLICT: "The target name is already taken or clas
 
 def alert_actions(items: list[MediaItem], apply_alerts: dict[str, tuple[ItemStatus, str]] | None = None
                   ) -> list[StructuralAction]:
-    """One ALERTS action per item in conflict or failed (plain « review » items are not listed)."""
+    """One ALERTS action per item in error (see ``core/problems``)."""
     alerts = apply_alerts or {}
     out: list[StructuralAction] = []
     for item in items:
         known = alerts.get(str(item.source))
-        if item.status not in _DEFAULT_ALERT and known is None:
+        if item.ignored or (item.status not in ERROR_STATUSES and known is None):
             continue
-        reason = known[1] if known else "; ".join(dict.fromkeys(item.errors)) or _DEFAULT_ALERT[item.status]
+        problems = explain(item) if item.errors else []
+        reason = " ".join(p.cause for p in problems) or (
+            known[1] if known else _DEFAULT_ALERT.get(item.status, "The operation cannot be done"))
         out.append(StructuralAction(ActionCategory.ALERTS, item.source.parent.name or item.source.name,
-                                    reason, item.source, [item.id]))
+                                    reason, item.source, [item.id],
+                                    " ".join(dict.fromkeys(p.solution for p in problems)),
+                                    repair_of(item) is not None))
+    return out
+
+
+def rename_actions(plan: OperationPlan, items: dict[str, MediaItem]) -> list[StructuralAction]:
+    """RENAMES: names changed in place (a sidecar goes with its video), and REVIEW: uncertain names."""
+    todo: dict[str, Operation] = {}
+    for op in plan.selected_ops():
+        if op.item_id in items and not op.is_blocked:
+            todo.setdefault(op.item_id, op)
+    out: list[StructuralAction] = []
+    for item_id, op in todo.items():
+        item = items[item_id]
+        if item.status is ItemStatus.REVIEW or op.source.parent != op.target.parent or item.parent_id in todo:
+            continue
+        out.append(StructuralAction(ActionCategory.RENAMES, item.source.parent.name,
+                                    f"{op.source.name} → {op.target.name}", op.source, [item_id]))
+    for item in items.values():
+        if item.status is not ItemStatus.REVIEW or item.ignored:
+            continue
+        op = todo.get(item.id)
+        text = f"{item.source.name} → {op.target.name}" if op else item.source.name
+        out.append(StructuralAction(ActionCategory.REVIEW, item.source.parent.name, text, item.source, [item.id],
+                                    "; ".join(dict.fromkeys(item.warnings)), op is not None))
     return out
 
 
@@ -226,18 +278,15 @@ def actions_by_origin(plan: OperationPlan, items: list[MediaItem],
                       apply_alerts: dict[str, tuple[ItemStatus, str]] | None = None,
                       structural: dict[str | None, list[StructuralChange]] | None = None
                       ) -> dict[str | None, list[StructuralAction]]:
-    """Actions (structural + alerts) per origin, plus ``ALL_SHORTCUTS`` (every origin but None)."""
+    """Everything to do per origin, plus ``ALL_SHORTCUTS`` (every origin but None)."""
     if structural is None:
         structural = structural_by_origin(plan, {i.id: i.origin for i in items})
     out: dict[str | None, list[StructuralAction]] = {
         origin: [a for c in changes for a in c.items] for origin, changes in structural.items()}
-    by_origin: dict[str | None, list[MediaItem]] = {}
-    for item in items:
-        by_origin.setdefault(item.origin, []).append(item)
-    for origin, group in by_origin.items():
-        alerts = alert_actions(group, apply_alerts)
-        if alerts:
-            out.setdefault(origin, []).extend(alerts)
-            if origin is not None:
-                out.setdefault(ALL_SHORTCUTS, []).extend(alerts)
+    by_id = {i.id: i for i in items}
+    for action in (*rename_actions(plan, by_id), *alert_actions(items, apply_alerts)):
+        origin = by_id[action.item_ids[0]].origin
+        out.setdefault(origin, []).append(action)
+        if origin is not None:
+            out.setdefault(ALL_SHORTCUTS, []).append(action)
     return out

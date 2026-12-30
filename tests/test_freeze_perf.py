@@ -24,6 +24,8 @@ from cleanname.ui.main_window import MainWindow
 from cleanname.ui.table_model import COL_CONTENT
 from helpers import build_plex_tree, wait_worker
 
+pytestmark = pytest.mark.usefixtures("tick_all")
+
 GOLDEN = Path(__file__).parent / "data" / "planner_golden.json"
 MIXED = "Mixed.Movie.2012.1080p.BluRay.x264-GRP"
 
@@ -89,6 +91,7 @@ def big_window(analyzed, qtbot) -> MainWindow:
     qtbot.addWidget(win)
     win.session.items = copy.deepcopy(items)
     win.session.input_paths = [base]
+    win.session.check_all(True)
     win.session.refresh_plan()
     win.model.reset()
     win._on_model_changed()

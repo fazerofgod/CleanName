@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import copy
 import dataclasses
 import functools
 import html
@@ -70,7 +71,7 @@ from cleanname.core.config import (
 from cleanname.core.executor import ExecutionReport
 from cleanname.core.history import HistoryStore
 from cleanname.core.library_index import IndexResult
-from cleanname.core.models import MediaItem, MediaType, OpState
+from cleanname.core.models import ItemStatus, MediaItem, MediaType, OpState
 from cleanname.core.scanner import ScanResult
 from cleanname.core.session import RowNode, Session, VerifyResult, count_files, current_paths, is_pending_batch
 from cleanname.ui.finder import reveal_in_finder
@@ -93,10 +94,12 @@ from cleanname.ui.app_icon import load_app_icon
 from cleanname.ui.details_panel import DetailsPanel
 from cleanname.ui.history_dialog import HistoryDialog
 from cleanname.ui.new_items_dialog import NewItemsDialog
-from cleanname.core.structural import ALL_SHORTCUTS, alert_actions, structural_changes
+from cleanname.core.structural import ALL_SHORTCUTS, NOT_STRUCTURAL, ActionCategory, actions_by_origin
+from cleanname.core.problems import ERROR_STATUSES, REFRESH, RENAME, repair_of
+from cleanname.core.watch import SUPPORTED_TYPES
 from cleanname.ui.startup_banner import StartupBanner, banner_text
 from cleanname.ui.actions_view import ActionsView
-from cleanname.ui.structural_banner import PendingActionsBanner
+from cleanname.ui.structural_banner import ErrorsBanner, PendingActionsBanner
 from cleanname.ui.naming_dialog import NamingDialog
 from cleanname.ui.preferences_dialog import PreferencesDialog
 from cleanname.ui.quarantine_dialog import EmptyQuarantineDialog
@@ -129,7 +132,7 @@ from cleanname.ui.update_ui import Updater
 from cleanname.ui.sizes_view import SizesView
 from cleanname.ui.widgets import CentralArea, ControlButton, DropZone, FooterBar, ItemTreeView, LoadBar, NoticePane
 from cleanname.ui import style
-from cleanname.ui.workers import PHASE_VERIFY, AnalysisWorker, abandon_if_running, EditResult, IndexWorker, ScanActivity, VolumeMonitor, WorkerThread
+from cleanname.ui.workers import EDIT_FIX, PHASE_VERIFY, AnalysisWorker, abandon_if_running, EditResult, IndexWorker, ScanActivity, VolumeMonitor, WorkerThread
 
 log = logging.getLogger(__name__)
 
@@ -152,7 +155,7 @@ _PAGE_VIEWS = (VIEW_SIZES, VIEW_ACTIONS)  # full pages: no list filters, no load
 _LIST_VIEWS = (VIEW_FILES, VIEW_FOLDERS)  # the views that are item lists (the others have no rows)
 _DEFAULT_WIDTHS = {COL_CONTENT: 150, COL_STATUS: 120, COL_CONFIDENCE: 90, COL_WARNINGS: 80, COL_ADDED: 130}
 _STRETCHED = (COL_ORIGINAL, COL_TRANSFORMED)
-_SIDEBAR_WIDTH = 240
+_SIDEBAR_WIDTH = 300
 #: footer counters: (key of ItemModel.counts, label, Status filter)
 _COUNTERS = (("ready", "ready", "ready"), ("review", "need review", "review"), ("error", "errors", "problems"),
              ("unchanged", "unchanged", "unchanged"), ("excluded", "excluded", "excluded"))
@@ -209,6 +212,24 @@ def _plural(count: int, word: str) -> str:
     return f"{count} {word}" if count == 1 else f"{count} {word}s"
 
 
+MAGIC_TEXT = (
+    "CleanName will rename and organise the content of {names} automatically, without asking you.\n\n"
+    "• This includes the files already in it, and every film or series added later, once complete.\n"
+    "{grouping}"
+    "• Unclear files are left untouched: they wait in ⚙ > Watched Folders….\n"
+    "• It works while CleanName is open. Every change can be undone from that same window."
+)
+
+
+MAGIC_GROUPING = "• Films of the same saga go together into one “… Collection” folder.\n"
+
+
+def _watched_path(folder: object) -> str:
+    """Path of a watched folder of the settings, written like a shortcut."""
+    path = folder.get("path") if isinstance(folder, dict) else None
+    return str(Path(path)) if path and isinstance(path, str) else ""
+
+
 def shortcut_tooltip(path: str, record: ShortcutRecord | None) -> str:
     """Path, then ``Last refreshed <local date> — N to rename · M compliant`` once refreshed."""
     if record is None:
@@ -241,6 +262,10 @@ class MainWindow(QMainWindow):
         self.history = history or HistoryStore()
         self.watch = WatchService(self.history, self)  # idle until start_watching()
         self._watch_dialog: WatchDialog | None = None
+        self._moved_in: set[str] = set()  # shortcuts whose content the watcher changed: to refresh
+        self._moved_timer = QTimer(self, singleShot=True, interval=3000)  # one refresh per burst
+        self._moved_timer.timeout.connect(self._refresh_moved)
+        self.watch.moved.connect(self._on_watcher_moved)
         self._busy = False
         # checks toggled while a task runs: shown through the overlay (source path -> value), given to the
         # session in order when the task ends (the worker owns the session until then)
@@ -300,6 +325,7 @@ class MainWindow(QMainWindow):
         self._first_flushed = False  # the running task already showed its first streamed rows
         #: verifications a drop / Apply cancelled: (bookmarks, background, auto), restarted when those are done
         self._requeue_verify: list[tuple[list[str] | None, bool, bool]] = []
+        self._apply_only: list[str] | None = None  # what that Apply runs (None: the checked items)
         self._apply_after_preempt = False  # Apply was clicked during a verification: it runs once that stops
         self._drop_queued_t0: float | None = None  # when the pending drop was received (instrumentation)
         self._drop_t0: float | None = None  # start of the running/last drop task, until its plan is ready
@@ -472,10 +498,12 @@ class MainWindow(QMainWindow):
         self.actions_view.reveal_requested.connect(self._reveal_path)
         self.actions_view.select_requested.connect(self._select_items)
         self.actions_view.filter_changed.connect(self._on_actions_filter)
+        self.actions_view.fix_requested.connect(self.fix_actions)
+        self.actions_view.collections_requested.connect(self.turn_collections_on)
         self.central.addWidget(self.actions_view)
         self._pending_actions: list = []
 
-        self.shortcuts = ShortcutsPanel([_VIEW_LABELS[v] for v in VIEWS])
+        self.shortcuts = ShortcutsPanel()
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.addWidget(self.shortcuts)
         self.banner = StartupBanner()
@@ -489,8 +517,11 @@ class MainWindow(QMainWindow):
         center_box.setSpacing(0)
         center_box.addWidget(self.banner)  # above the list/DropZone, which keeps all the room
         self.change_banners = PendingActionsBanner()  # yellow: "N folder moves / merges to review", under the blue one
-        self.change_banners.review_requested.connect(lambda: self.set_view(VIEW_ACTIONS))
+        self.change_banners.review_requested.connect(self.review_pending)
         center_box.addWidget(self.change_banners)
+        self.errors_banner = ErrorsBanner()  # red: "N errors", with Fix Errors
+        self.errors_banner.review_requested.connect(self.fix_errors)
+        center_box.addWidget(self.errors_banner)
         self._structural_key: tuple | None = None
         self.load_bar = LoadBar()
         self.load_bar.button.clicked.connect(self.load_all_shortcuts)
@@ -580,8 +611,9 @@ class MainWindow(QMainWindow):
         self.act_toggle_sidebar = self._action("Hide Shortcuts", self.toggle_shortcuts)
 
     def _build_header(self) -> None:
-        self.header = HeaderBar(TYPE_FILTERS, STATUS_FILTERS)
-        self.segmented = self.shortcuts.segmented
+        self.header = HeaderBar([_VIEW_LABELS[v] for v in VIEWS], TYPE_FILTERS, STATUS_FILTERS)
+        self.segmented = self.header.segmented
+        self.header.collection_button.clicked.connect(self.show_collections)
         for button, view in zip(self.segmented.buttons, VIEWS, strict=True):
             button.setToolTip(f"{_VIEW_LABELS[view]} ({self.view_actions[view].shortcut().toString()})")
         self.segmented.selected.connect(lambda i: self.view_actions[VIEWS[i]].trigger())
@@ -600,7 +632,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.splitter)  # the sidebar spans the full height
 
     def _header_menu_entries(self) -> list[QAction | None]:
-        """Entries of the ☰ menu (None: separator). Add new ones here."""
+        """Entries of the ⚙ menu (None: separator). Add new ones here."""
         return [self.act_settings, self.act_naming, self.act_watch, self.act_history, self.act_undo, None,
                 self.act_clean, self.act_empty_quarantine, None,
                 self.act_open_error_log, self.act_show_logs, None,
@@ -1025,11 +1057,11 @@ class MainWindow(QMainWindow):
         self.dock.visibilityChanged.connect(lambda _v: self._refresh_details())
         self.splitter.splitterMoved.connect(lambda *_: self._sync_sidebar_action())
         self.shortcuts.add_requested.connect(self.add_shortcut_dialog)
+        self.shortcuts.add_magic_requested.connect(self.add_magic_folder_dialog)
         self.shortcuts.remove_requested.connect(self.remove_shortcuts)
         self.shortcuts.verify_requested.connect(lambda paths: self.verify(paths or None))
         self.shortcuts.folders_dropped.connect(self.add_and_scan_shortcuts)
         self.shortcuts.shortcut_selected.connect(self._on_source_selected)
-        self.shortcuts.refresh_requested.connect(lambda path: self.verify([path]))
         self.shortcuts.reveal_requested.connect(self.reveal_shortcut)
         self.shortcuts.reconnect_requested.connect(lambda path: self.reconnect_shortcuts([path]))
         self.shortcuts.clean_requested.connect(lambda path: self.clean_directory([Path(path)]))
@@ -1256,7 +1288,8 @@ class MainWindow(QMainWindow):
         held = ""
         if pending == 0:  # nothing runs now, but operations wait: never say "Nothing to apply"
             held = ("Waiting for refresh" if self._stale_count()
-                    else "Waiting for volume" if self._offline_count() else "")
+                    else "Waiting for volume" if self._offline_count()
+                    else "Nothing selected" if self._memo("available", self._available_count) else "")
         hidden = self._hidden_count(pending)
         self.header.set_pending(pending, held, hidden)
         self.apply_button.setToolTip(self._apply_tooltip(pending, hidden))
@@ -1327,16 +1360,88 @@ class MainWindow(QMainWindow):
             return list(cached.get(slot, []))
         accept = self._item_filter()  # no cache (plan built synchronously elsewhere): compute here
         items = [i for i in self.session.items if accept(i)]
-        ids = {i.id for i in items}
-        shown = dataclasses.replace(plan, operations=[op for op in plan.operations if op.item_id in ids])
-        return [a for c in structural_changes(shown) for a in c.items] + alert_actions(
-            items, self.session.apply_alerts)
+        found = actions_by_origin(plan, items, self.session.apply_alerts)
+        return [a for origin, actions in found.items() if origin != ALL_SHORTCUTS for a in actions]
 
     def _refresh_pending_ui(self) -> None:
         """Banner (never on the Sizes / Actions pages) and the Actions page."""
-        self.change_banners.set_count(len(self._pending_actions), allowed=self._view not in _PAGE_VIEWS)
+        moves = [a for a in self._pending_actions if a.category not in NOT_STRUCTURAL]
+        self.change_banners.set_count(len(moves), allowed=self._view not in _PAGE_VIEWS)
+        self._refresh_errors()
         if self._view == VIEW_ACTIONS:
+            self.actions_view.set_grouping(self.settings.collections.active)
             self.actions_view.set_actions(self._pending_actions)
+
+    def _show_actions(self, category: ActionCategory) -> None:
+        self.set_view(VIEW_ACTIONS)
+        self.actions_view.show_category(category)
+
+    def review_pending(self) -> None:
+        """The folder moves counted by the yellow banner."""
+        self._show_actions(next((a.category for a in self._pending_actions if a.category not in NOT_STRUCTURAL),
+                                ActionCategory.COLLECTIONS))
+
+    def show_collections(self) -> None:
+        """Propose to group the films of the source on screen that belong to the same collection."""
+        self._show_actions(ActionCategory.COLLECTIONS)
+
+    def turn_collections_on(self) -> None:
+        if self._busy:
+            self.statusBar().showMessage("Busy: try again when the task is done.", 6000)
+            return
+        new = copy.deepcopy(self.settings)
+        new.collections.mode = "sequels"
+        self.apply_preferences(new)
+
+    def fix_actions(self, actions: list, everything: bool) -> None:
+        """Do the given actions now, whatever is checked in the lists (``everything``: a whole tab, asked first)."""
+        ids = list(dict.fromkeys(i for a in actions for i in a.item_ids))
+        if not ids:
+            return
+        if actions[0].category is ActionCategory.ALERTS:
+            self.fix_errors(ids)
+            return
+        if everything:
+            accepted = self.session.accepted_ids(self._online_filter(), only=ids)
+            count = self.session.count_pending(accepted)
+            unsure = sum(i.id in accepted and i.status is ItemStatus.REVIEW for i in self.session.items)
+            text = f"{_plural(count, 'item')} will be renamed or moved."
+            if unsure:
+                text += f"\n{_plural(unsure, 'uncertain name')}: look at the “To review” tab first."
+            if count and not self._ask(actions[0].category.value, f"{text}\n\nYou can undo it from the ⚙ menu.",
+                                       "Fix All"):
+                return
+        self._start_apply(ids)
+
+    def _errors(self) -> dict[str, str | None]:
+        """Items in error of the source on screen (id -> how the app can solve it, None: it cannot)."""
+        accept = self._item_filter()
+        return {i.id: repair_of(i) for i in self.session.items
+                if i.status in ERROR_STATUSES and not i.ignored and accept(i)}
+
+    def _refresh_errors(self) -> None:
+        errors = self._errors()
+        self.errors_banner.set_errors(len(errors), sum(r is not None for r in errors.values()),
+                                      allowed=self._view not in _PAGE_VIEWS)
+
+    def fix_errors(self, only: list[str] | None = None) -> None:
+        """Solve the errors the app can solve (new names in the list, folders read again); none: show them.
+        ``only``: ids of the items to solve (default: every one of the source on screen)."""
+        repairs = {i: r for i, r in self._errors().items() if r is not None and (only is None or i in only)}
+        if not repairs:
+            self._filter_status("problems")
+            return
+        if self._busy:
+            self.statusBar().showMessage("Busy: click Fix Errors again when the task is done.", 6000)
+            return
+        stale = {o for o in self._origins_of([i for i, r in repairs.items() if r == REFRESH]) if o is not None}
+        if stale:
+            self._requeue_verify.append((sorted(stale), True, False))  # runs once the names are done
+        if stale and RENAME not in repairs.values() and None not in self._origins_of(list(repairs)):
+            self._run_queued_verify()
+            return
+        self._begin_edit_task("Fixing errors…")
+        self.worker.fix_errors(list(repairs))
 
     def _sync_actions_filter(self) -> None:
         kind, path = self._source
@@ -1378,6 +1483,7 @@ class MainWindow(QMainWindow):
         c = self.model.counts(self._source)
         self.setWindowTitle(f"CleanName — {_plural(c['total'], 'item')}")
         self._render_counts(c)
+        self._refresh_errors()
         self._update_actions()
         self._refresh_details()
 
@@ -1453,6 +1559,11 @@ class MainWindow(QMainWindow):
         """Operations held back because their shortcut still waits for its refresh (stale cache)."""
         return self._memo("stale", lambda: self._held_back_count(
             self.session.stale_origins - self._offline_origins()))
+
+    def _available_count(self) -> int:
+        """Operations the user could check in the source on screen."""
+        accept = self._online_filter()
+        return self.session.count_pending({i.id for i in self.session.items if accept(i)})
 
     def _count_key(self) -> tuple:
         """What the Apply count depends on besides the plan: edits, source, items, stale and offline origins."""
@@ -1547,9 +1658,9 @@ class MainWindow(QMainWindow):
             parts.append(f"{folders} folder{'s' if folders != 1 else ''}")
         return f"{base}\n{' · '.join(parts)}"
 
-    def _apply_filter(self):
-        """Predicate selecting exactly what Apply runs: checked items of the source on screen."""
-        accepted = self.session.accepted_ids(self._online_filter())
+    def _apply_filter(self, only: list[str] | None = None):
+        """Predicate selecting exactly what Apply runs: checked items of the source on screen (or ``only``)."""
+        accepted = self.session.accepted_ids(self._online_filter(), only=only)
         return lambda item: item.id in accepted
 
     def _dropped_dirs(self) -> list[Path]:
@@ -1804,10 +1915,16 @@ class MainWindow(QMainWindow):
         self.model.set_pending(False)
         structure = self.model.apply_edit_result(result.ids, result.rows)
         self._reset_folders(coalesce=True)
+        if result.kind == EDIT_FIX and result.changed:
+            keep = (result.changed, result.changed[0])  # shows what was renamed
+            self.statusBar().showMessage(
+                f"{_plural(len(result.changed), 'new name')} proposed on the highlighted rows: tick the ones you want, then click Apply")
         if structure:
             self._keep_selection = keep
             self._coalescer.request(self, self._finish_edit_view)  # after the model reset
         else:
+            if result.kind == EDIT_FIX:
+                self._restore_selection(*keep)
             self._on_model_changed()
         self._sync_badges()
         self._owed_plan_check()
@@ -2016,7 +2133,7 @@ class MainWindow(QMainWindow):
             self._save_shortcut_state()
         badges = {p: r.to_rename for p, r in records.items() if r is not None and not r.missing}
         tooltips = {p: shortcut_tooltip(p, r) for p, r in records.items() if r is not None}
-        self.shortcuts.set_bookmarks(paths, badges, missing, tooltips)
+        self.shortcuts.set_bookmarks(paths, badges, missing, tooltips, self._magic_folders())
         self.actions_view.set_shortcuts(paths)
         self.sizes.refresh()  # no-op while another view is shown (reloaded when Sizes is opened)
         self._update_actions()
@@ -2037,6 +2154,11 @@ class MainWindow(QMainWindow):
             visible = self.splitter.sizes()[0] > 0  # dragged shut counts as hidden
         self.act_shortcuts.setChecked(visible)
         self.act_toggle_sidebar.setText("Hide Shortcuts" if visible else "Show Shortcuts")
+        if visible:  # the menu and the search stay reachable without the sidebar
+            self.shortcuts.hold_tools(self.header.tools)
+        elif self.header.tools.parent() is not self.header:
+            self.header.take_tools()
+        self.header.tools.show()  # hidden by Qt when it changes parent
 
     def _on_source_selected(self, source: object) -> None:
         """A click in the sidebar: Drop Files or Folders, All shortcuts or one shortcut.
@@ -2164,6 +2286,45 @@ class MainWindow(QMainWindow):
 
         folder_picker.pick_folders(self, self._last_dir(), chosen)
 
+    def add_magic_folder_dialog(self) -> None:
+        def chosen(folders: list[Path]) -> None:
+            if folders:
+                self._remember_dir(folders[0])
+                self.add_magic_folders(folders)
+
+        folder_picker.pick_folders(self, self._last_dir(), chosen)
+
+    def add_magic_folders(self, folders: list[Path]) -> None:
+        """Explain what a magic folder does, then watch these folders and list them as shortcuts."""
+        names = ", ".join(f"“{Path(f).name or f}”" for f in folders)
+        if not self._ask("Add Magic Folder", MAGIC_TEXT.format(
+                names=names, grouping=MAGIC_GROUPING if self.settings.collections.active else ""), "Add Magic Folder"):
+            return
+        paths = [str(Path(f).expanduser().absolute()) for f in folders]
+        known = {_watched_path(f): f for f in self.settings.watch.folders
+                 if isinstance(f, dict) and f.get("type") in SUPPORTED_TYPES}
+        new = {"type": "auto", "collections": self.settings.collections.mode}
+        others = [f for f in self.settings.watch.folders if _watched_path(f) not in paths]
+        self._watched_folders_dialog().save_folders(
+            [*others, *({**known.get(p, new), "path": p, "enabled": True} for p in paths)],
+            then=lambda: self.add_and_scan_shortcuts(folders))
+
+    def _magic_folders(self) -> set[str]:
+        """Paths of the folders organised automatically."""
+        return {_watched_path(f) for f in self.settings.watch.folders
+                if isinstance(f, dict) and f.get("enabled", True) and f.get("type") in SUPPORTED_TYPES}
+
+    @Slot(str)
+    def _on_watcher_moved(self, path: str) -> None:
+        self._moved_in.update(b for b in self.session.bookmarks if Path(path).is_relative_to(b))
+        self._moved_timer.start()
+
+    def _refresh_moved(self) -> None:
+        paths, self._moved_in = sorted(self._moved_in), set()
+        if paths and not self._closed:
+            self._requeue_verify.append((paths, True, False))  # now, or once the running task ends
+            self._run_queued_verify()
+
     def add_shortcuts(self, folders: list[Path]) -> list[str]:
         """Save folders as shortcuts (persisted in the settings); returns the ones that are new."""
         added = []
@@ -2198,7 +2359,7 @@ class MainWindow(QMainWindow):
             return
         if self._apply_after_preempt:  # Apply clicked during a verification: it runs before the verify restarts
             self._apply_after_preempt = False
-            self.apply()
+            self._start_apply(self._apply_only)
             if self._busy:
                 return
         if self._requeue_verify:  # a verification cancelled by a drop / Apply restarts, same arguments
@@ -2254,6 +2415,9 @@ class MainWindow(QMainWindow):
         reveal_in_finder(path, window=self)
 
     def remove_shortcuts(self, paths: list[str]) -> None:
+        gone = self._magic_folders() & {str(Path(p).expanduser().absolute()) for p in paths}
+        if gone:  # a folder that left the list must not go on being renamed
+            self._set_watched_folders([f for f in self.settings.watch.folders if _watched_path(f) not in gone])
         for path in paths:
             key = str(Path(path).expanduser().absolute())
             self.session.remove_bookmark(path)
@@ -2721,19 +2885,30 @@ class MainWindow(QMainWindow):
 
     # -- apply / undo ------------------------------------------------------------------------
     def apply(self) -> None:
-        """Rename everything that is pending in the source on screen, without any preview."""
+        """Rename everything that is checked in the source on screen, without any preview."""
+        self._start_apply(None)
+
+    def _start_apply(self, only: list[str] | None) -> None:
+        """``only``: run these items whatever is checked (None: the checked ones)."""
         if self._busy:
-            if self._verify_running() and (self._plan_stale or self._apply_count()):
+            if self._verify_running() and (only or self._plan_stale or self._apply_count()):
+                self._apply_only = only
                 # a verification never blocks Apply: it is cancelled, Apply runs, then it restarts
                 self._apply_after_preempt = True
                 if not self._preempted:
                     self._preempted = True
                     self.worker.cancel()
                     self.statusBar().showMessage("Pausing the refresh to rename…", 6000)
+            elif only:
+                self.statusBar().showMessage("Busy: click Fix again when the task is done.", 6000)
             return
         # a pending / running plan check never blocks Apply: _begin_task abandons it and the worker
         # builds the plan of the items to rename itself
-        if not self._plan_stale and not self._apply_count():
+        if only is None and not self._plan_stale and not self._apply_count():
+            return
+        accept = self._apply_filter(only)
+        if only and not any(accept(i) for i in self.session.items):
+            self.statusBar().showMessage("Nothing to do now: this shortcut is offline or waits for its refresh.", 6000)
             return
         self._executing = True
         self._auto_cleanup = None
@@ -2741,7 +2916,8 @@ class MainWindow(QMainWindow):
         roots = self._source_roots()
         if roots is None:  # All: the shortcuts
             roots = [Path(b) for b in self.session.bookmarks]
-        self.worker.apply(self.history, self._apply_filter(), roots)
+        # the automatic cleanup belongs to the Apply button, not to the Fix of a few rows
+        self.worker.apply(self.history, accept, roots if only is None else [])
 
     def undo_last(self) -> None:
         """Undo the last Apply after a confirmation."""
@@ -2804,6 +2980,11 @@ class MainWindow(QMainWindow):
                     self._source = (SOURCE_SHORTCUT, new)
                     self._apply_source_filters()
                 self.shortcuts.follow_move(old, new)
+            moved = dict(moves)
+            if self._magic_folders() & moved.keys():  # a magic folder stays one under its new name
+                self._set_watched_folders([
+                    {**f, "path": moved[_watched_path(f)]} if _watched_path(f) in moved else f
+                    for f in self.settings.watch.folders])
         if changed:
             self._save_shortcut_state()
 
@@ -3128,15 +3309,19 @@ class MainWindow(QMainWindow):
         if not self._closed:
             self.watch.start(self.settings)
 
-    def show_watched_folders(self) -> None:
+    def _watched_folders_dialog(self) -> WatchDialog:
         if self._watch_dialog is None:
             self._watch_dialog = WatchDialog(self.settings, self.watch, self)
             self._watch_dialog.folders_changed.connect(self._set_watched_folders)
             self._watch_dialog.undo_requested.connect(self.undo_batch)
         else:
             self._watch_dialog.refresh()
-        self._watch_dialog.show()
-        self._watch_dialog.raise_()
+        return self._watch_dialog
+
+    def show_watched_folders(self) -> None:
+        dialog = self._watched_folders_dialog()
+        dialog.show()
+        dialog.raise_()
 
     def _set_watched_folders(self, folders: list) -> None:
         self.settings.watch.folders = folders
@@ -3145,6 +3330,9 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self._show_error(f"Could not save the settings: {exc}")
         self.watch.start(self.settings)
+        if self._watch_dialog is not None:
+            self._watch_dialog._fill_folders()
+        self._refresh_shortcuts(check=False)  # gold icons
 
     def undo_batch(self, batch_id: str) -> None:
         """Undo a confirmed batch in the worker (the confirmation is asked by the dialog)."""

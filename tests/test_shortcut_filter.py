@@ -14,6 +14,8 @@ from cleanname.ui.main_window import MainWindow
 from cleanname.ui.shortcuts_panel import ShortcutsPanel
 from helpers import wait_idle, wait_worker
 
+pytestmark = pytest.mark.usefixtures("tick_all")
+
 
 @pytest.fixture
 def two(tmp_path: Path) -> tuple[Path, Path]:
@@ -169,7 +171,7 @@ def test_plus_scans_indexes_and_selects(qtbot, tmp_path: Path, two, monkeypatch)
     monkeypatch.setattr(window, "reindex_shortcuts", lambda paths=None: indexed.append(paths))
     monkeypatch.setattr(folder_picker, "pick_folders", lambda parent, start, cb: cb([a]))
     with wait_worker(qtbot, window.worker.verify_finished):
-        window.shortcuts.add_button.click()
+        window.shortcuts.act_add.trigger()
     wait_idle(qtbot, window)
     assert indexed == [[str(a)]] and window.shortcuts.selected_path() == str(a)
     assert window.session.items and window.shortcuts.badge_of(str(a)) > 0

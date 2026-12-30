@@ -14,6 +14,9 @@ from cleanname.core.models import FileRole, MediaItem
 from cleanname.core.session import Session
 from cleanname.ui.main_window import VIEW_FILES, VIEW_FOLDERS, MainWindow
 from helpers import wait_worker
+import pytest
+
+pytestmark = pytest.mark.usefixtures("tick_all")
 
 DUNE = "Dune.2021.2160p.BluRay-GRP"
 HEAT = "Heat.1995.1080p.BluRay-GRP"
