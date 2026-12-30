@@ -476,7 +476,7 @@ def main() -> None:
             elif url.path == "/":
                 self.send(PAGE.encode(), "text/html; charset=utf-8")
             elif url.path == "/cleanname.js":
-                self.send((REPO / "packaging/dsm/ui/cleanname.js").read_bytes(),
+                self.send((REPO / "packaging/dsm/ui/cleanname.js").read_bytes().replace(b"@VERSION@", b"preview"),
                           "text/javascript; charset=utf-8")
             elif url.path.startswith("/ext/"):
                 try:

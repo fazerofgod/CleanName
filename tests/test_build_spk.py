@@ -54,6 +54,8 @@ def test_package(tmp_path: Path) -> None:
     with tarfile.open(fileobj=payload, mode="r:gz") as inner:
         files = {m.name: m for m in inner}
         config = json.loads(inner.extractfile("ui/config").read())
+        script = inner.extractfile("ui/cleanname-1.2.3-0004.js").read().decode()
+    assert '"CleanName 1.2.3-0004"' in script and "@VERSION@" not in script
     assert list(config) == ["cleanname-1.2.3-0004.js"] and f"ui/{next(iter(config))}" in files
     assert all(m.uid == m.gid == 0 for m in [*members.values(), *files.values()])
     assert files["ui/api.cgi"].mode == files["python/bin/python3.12"].mode == 0o755

@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   `_BuildDSM_CleanName.command`, `docs/DSM.md`.
 - Synology package source on GitHub, for automatic updates from Package Center: `packaging/publish_dsm.py`, offered by
   `_PushGit_CleanName.command`.
+- The Synology window shows the version in its title.
 
 ## [0.5.0] - 2026-12-30
 

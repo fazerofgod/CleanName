@@ -501,7 +501,7 @@ Ext.define("SYNO.SDS.App.CleanName.MainWindow", (function () {
         constructor: function (cfg) {
             this.cnBox = new Ext.BoxComponent({autoEl: {tag: "div", cls: "cn-app"}});
             this.callParent([Ext.apply({
-                title: "CleanName",
+                title: "CleanName @VERSION@",  // filled by build_spk.py
                 width: 1180,
                 height: 760,
                 minWidth: 860,

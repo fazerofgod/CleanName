@@ -131,7 +131,8 @@ def build(arch: str, *, version: str, python_tar: Path, deps: Path, out_dir: Pat
         config = (DSM / "ui" / "config").read_text(encoding="utf-8").replace("@JS@", js_name)
         size += _add(tar, "ui/config", config.encode())
         size += _add(tar, "ui/api.cgi", (DSM / "ui" / "api.cgi").read_bytes(), 0o755)
-        size += _add(tar, f"ui/{js_name}", (DSM / "ui" / "cleanname.js").read_bytes())
+        script = (DSM / "ui" / "cleanname.js").read_text(encoding="utf-8").replace("@VERSION@", version)
+        size += _add(tar, f"ui/{js_name}", script.encode())
         for icon in sorted((DSM / "ui" / "images").glob("icon_*.png")):
             size += _add(tar, f"ui/images/{icon.name}", icon.read_bytes())
 
