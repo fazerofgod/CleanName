@@ -4,6 +4,18 @@ CleanName nettoie et renomme des fichiers vidéo (et leurs sous-titres) **sur pl
 
 L'application est en anglais ; cette documentation est en français.
 
+## Nouveautés de la version 0.5.0
+
+- **Collections** : regroupe les films d'une même saga dans un dossier `… Collection`, sur proposition.
+- **Dossiers magiques** : leur contenu est renommé automatiquement, sans validation.
+- **Actions** : tout ce qu'il y a à faire, par onglet, avec **Fix** (un par un) et **Fix All**.
+- **Erreurs expliquées** : la cause, la solution, et **Fix Errors** quand l'application peut corriger.
+- **Rien n'est coché par défaut** : vous choisissez ce qui est renommé.
+- **Interface** : Settings plus lisibles, menu et recherche dans la barre latérale, lignes plus aérées.
+- **En option** : recherche TMDB, préréglage « Season folders » pour les séries, commande `cleanname-cli watch`.
+
+Détail de toutes les versions : [CHANGELOG.md](CHANGELOG.md). Application prête à installer : [Releases](https://github.com/fazerofgod/CleanName/releases).
+
 ## Prérequis
 
 - macOS sur Apple Silicon (arm64).
@@ -26,12 +38,15 @@ Le second avis optionnel `neurelease` s'installe à part : `.venv/bin/pip instal
 ## Utilisation
 
 - **Ajouter** : glisser-déposer des fichiers ou dossiers dans la fenêtre, ou File > Add Files… (⌘O) / Add Folder… (⇧⌘O).
-- **Shortcuts + Refresh** : le panneau de gauche mémorise des dossiers (ex. Téléchargements). Refresh (⌘R) les réanalyse et n'affiche que ce qui doit être renommé ; un badge indique le nombre d'éléments à traiter par dossier. Un simple clic sur un raccourci le sélectionne et filtre les listes Files/Folders sur son contenu (« All shortcuts » rétablit tout ; Apply reste global) ; le double-clic ne lance plus d'actualisation. Le clic droit propose Refresh This Shortcut, Reveal in Finder, Clean This Folder… et Remove Shortcut. Un dossier ajouté (« + » ou glisser-déposer sur le panneau) est sélectionné puis scanné automatiquement.
+- **Shortcuts + Refresh** : le panneau de gauche mémorise des dossiers (ex. Téléchargements). Refresh (⌘R) les réanalyse et n'affiche que ce qui doit être renommé ; un badge indique le nombre d'éléments à traiter par dossier. Un simple clic sur un raccourci le sélectionne et filtre les listes Files/Folders sur son contenu (« All shortcuts » rétablit tout ; Apply reste global) ; le double-clic ne lance plus d'actualisation. Le clic droit propose Refresh This Shortcut, Reveal in Finder, Clean This Folder… et Remove Shortcut. Un dossier ajouté (« + » > Add Shortcut… ou glisser-déposer sur le panneau) est sélectionné puis scanné automatiquement.
+- **Erreurs** : survolez une ligne en erreur pour voir sa cause et la solution. Le bandeau rouge propose **Fix Errors** quand l'application peut corriger : nouveau nom pour les fichiers qui se gênent (` - 720p`, ` - Version 2`), relecture du dossier pour ceux qui ont bougé. Rien ne change sur le disque avant Apply.
+- **Dossier magique** (« + » > Add Magic Folder…, icône dorée) : son contenu est renommé automatiquement, sans validation, y compris ce qu'il contient déjà. Les cas ambigus attendent dans ⚙ > Watched Folders…. Le retirer de la liste arrête le renommage automatique.
 - **Files / Folders** (⌘1 / ⌘2) : Files montre un arbre (un film ou un épisode avec ses extras et sous-titres en enfants) ; Folders liste les dossiers qui seront renommés ou créés.
 - **Colonne « Content type »** : change la nature d'un élément : Movie, Episode, Movie version (autre version d'un même film : `- 1080p`, `- Version 2`), Personal / Home video (nom conservé, sans dossier), Special (saison 00), les types d'extra (Trailer, Behind The Scenes, Deleted Scene, Featurette, Interview, Scene, Short, Other, avec un choix « Scope: Show / Season / Episode » pour les extras de série) ou Ignore. La colonne « Transformed » est éditable (F2) pour forcer un nom.
-- **Bandeau jaune** : quand la source affichée contient des actions à vérifier (déplacements, fusions et créations de dossiers, alertes d'Apply), un seul bandeau indique leur nombre (« N folder moves / merges to review ») ; « Review » ouvre la vue Actions, qui les détaille. Il est masqué sur les vues Sizes et Actions et disparaît quand il n'y a plus rien à revoir.
+- **Bandeau jaune** : quand la source affichée contient des actions à vérifier (déplacements, fusions et créations de dossiers), un seul bandeau indique leur nombre (« N folder moves / merges to review ») ; « Review » ouvre la vue Actions, qui les détaille. Il est masqué sur les vues Sizes et Actions et disparaît quand il n'y a plus rien à revoir.
+- **Actions** (⌘4) : tout ce qu'il y a à faire, un onglet par type (Errors, Collections, Renames, Moves into folders, Merges, To review…). Au-dessus de chaque liste, un bandeau explique le problème ; **Fix All** traite tout l'onglet après confirmation, **Fix** une seule ligne ou un seul groupe, sans tenir compte des cases cochées dans les autres vues. Tout s'annule avec Undo Last Apply. Pour les erreurs, Fix propose un autre nom dans la liste sans toucher aux fichiers.
 - **Apply (N)** : renomme immédiatement les N opérations en attente (⌘↩). Les éléments en conflit sont ignorés et signalés.
-- **Cases à cocher** : chaque élément à renommer est coché par défaut (Espace, Edit > Check All / Uncheck All, case d'en-tête) ; Apply n'exécute que les éléments cochés de la source affichée, et un dossier décoché dans la vue Folders n'est pas renommé, même si ses fichiers le sont : ils sont alors renommés sur place.
+- **Cases à cocher** : rien n'est coché par défaut, vous choisissez quoi renommer (clic, Espace, Edit > Check All / Uncheck All, case d'en-tête) ; les coches ne sont pas gardées après un Apply ni au prochain lancement ; Apply n'exécute que les éléments cochés de la source affichée, et un dossier décoché dans la vue Folders n'est pas renommé, même si ses fichiers le sont : ils sont alors renommés sur place.
 - **Undo** : ⌘Z annule le dernier Apply (menu Edit > Undo Last Apply), après confirmation.
 - **History** (Window > History…, ⇧⌘H) : liste des lots (Apply / Undo) avec leur statut Complete / Incomplete / Undone, détail des opérations, « Undo Selected Batch… » pour annuler un lot précis, « Reveal History Folder ».
 - **Settings** (CleanName > Settings…, ⌘,) : casse des titres, séparateur de mots (Spaces / Dots : `The.Matrix.(1999).mkv`, plus lisible et mieux référencé ; les dossiers `Season NN` gardent leur espace), noms portables, remplacement du « : », tags d'édition ; extensions, profondeur de scan, motifs d'exclusion, plafond d'éléments ; vérification des copies entre volumes (Hash / Size) ; second avis neurelease. Une modification qui touche les noms ou l'analyse relance l'analyse de la liste ; les limites de scan s'appliquent aux fichiers ajoutés ensuite.
@@ -90,10 +105,10 @@ La variable d'environnement `CLEANNAME_HOME` redirige les réglages et l'histori
 
 ## Collections, séries par saison et dossiers surveillés
 
-- **Collections** (Settings > General) : regroupe les films par saga ou par studio dans des dossiers `… Collection`, triés par nom ou par date de sortie. Désactivé par défaut.
+- **Collections** (Settings > Collections, ou l'icône en forme de pile dans l'en-tête) : propose de regrouper les films par saga ou par studio dans des dossiers `… Collection`, triés par nom ou par date de sortie. Activé par défaut (sagas) ; rien ne bouge avant Fix ou Apply. Un dossier magique déjà créé garde son propre réglage.
 - **Séries par saison** : préréglage « Season folders » de Naming Format…, qui donne `Friends/Saison 01/01 - 01 - Titre.mkv`.
 - **Look Up Online** (menu File) : sagas, studios et titres d'épisodes depuis TMDB, avec votre jeton. Désactivé par défaut.
-- **Watched Folders…** (menu ☰) : range tout seul les nouveaux films et séries une fois complets ; les cas ambigus attendent.
+- **Watched Folders…** (menu ⚙) : range tout seul les nouveaux films et séries une fois complets ; les cas ambigus attendent.
 
 Réglages, états, limites et déploiement : [docs/WATCH.md](docs/WATCH.md).
 
@@ -116,7 +131,7 @@ illustrations Plex. Dry run par défaut ; `--confirm` met en quarantaine
 `--delete` supprime définitivement (irréversible, confirmation tapée). Voir
 [docs/CLEANUP.md](docs/CLEANUP.md).
 
-Dans l'interface : menu ☰ > « Clean Directory… » (⇧⌘K) analyse les dossiers déposés et les
+Dans l'interface : menu ⚙ > « Clean Directory… » (⇧⌘K) analyse les dossiers déposés et les
 raccourcis (rien n'est écrit), affiche les fichiers par niveau, puis les met en quarantaine ou
 les supprime après confirmation ; le rapport propose « Restore » et l'export JSON. « Empty
 Quarantine… » vide définitivement les quarantaines. Un dossier désigné (raccourci, dépôt), même
@@ -173,6 +188,7 @@ Les tests d'interface tournent en mode `offscreen` (aucune fenêtre affichée) e
 
 ## Documentation
 
+- `CHANGELOG.md` : changements de chaque version.
 - `docs/ARCHITECTURE.md` : modules, flux, invariants, extension future.
 - `docs/PLEX_CONVENTIONS.md` : conventions Plex appliquées.
 - `docs/PARSER_EVALUATION.md` : évaluation des parseurs de noms.

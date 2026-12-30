@@ -6,21 +6,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Non publié]
 
+## [0.5.0] - 2026-12-30
+
 ### Added
-- Movie collections (Settings > General, off by default): films grouped in "… Collection" folders by saga or by
-  studio, by name or by release date; from your overrides, `.nfo` files, the TMDB cache, then names. Unclear cases
-  are flagged for review and not moved to a collection.
+- Movie collections (Settings > Collections, on by default for sagas; switched on once in existing settings,
+  existing watched folders keep their own choice): films grouped in "… Collection" folders by saga or by studio, by
+  name or by release date. The Collection button of the header proposes them. Sources: your overrides, `.nfo`
+  files, the TMDB cache, then names. Unclear cases are flagged for review and not moved to a collection.
 - "Season folders" naming preset (`Saison 01/01 - 01 - Title.mkv`); names it made are read back correctly.
 - Optional TMDB lookup (off by default, your own token): sagas, studios, release dates and episode titles, cached
   locally. File > Look Up Online.
 - Watched Folders…: new films and series are organised once complete; unclear entries wait, failures are rolled
   back then quarantined, everything can be undone. `cleanname-cli watch`.
+- Magic folders: the "+" of the sidebar offers Add Shortcut… or Add Magic Folder…. A magic folder (gold icon) is a
+  shortcut whose films and series are renamed automatically; a message explains it first. Removing it from the list
+  stops the automatic renaming. Watched folders accept the type `auto` (films and series together, in place).
+- Actions view: one tab per kind of action (errors, collections, renames, moves, merges, to review…), a banner that
+  explains it, Fix All for the whole tab and Fix for one line or one group.
+- Errors say where they come from and how to solve them, in the tooltip of the row (Files and Folders) and in the
+  details panel. A red banner counts them; Fix Errors solves what the app can: another name for files that clash,
+  a new read of the folder for files that moved or changed. Names change in the list only, until Apply.
 - `cleanname-cli apply` and `undo`; `--preset`, `--collections`, `--collection-sort`, `--offline`.
 - `docs/WATCH.md`.
 
 ### Changed
 - The journal lists the planned operations before the first one: a batch cut by a crash can be fully undone.
 - Only one CleanName process moves files at a time.
+- Nothing is checked by default: you choose what to rename. Checks are not kept after Apply nor between launches.
+- Settings: sections on the left, one roomy page on the right, an explanation under each option.
+- The menu (now a gear) and the search are on top of the (wider) sidebar, the views in the header before the type filter.
+- Lists: taller rows and a stronger alternate background.
+- With collections on, a shortcut opens from its cache without a new analysis, and editing a film only analyses its
+  own files.
+- Files list: folder names in Medium instead of Bold, no more blue background; a thin line separates the folders.
+- Sidebar: counts are aligned on the right; one shortcut is refreshed from its context menu (no more icon in the row);
+  margin under Refresh.
 
 ### Fixed
 - `Subs/<video name>.<lang>.srt` is linked to its episode when the folder holds several videos.
