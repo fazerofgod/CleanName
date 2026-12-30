@@ -18,7 +18,7 @@ Détail de toutes les versions : [CHANGELOG.md](CHANGELOG.md). Application prêt
 
 ## Prérequis
 
-- macOS sur Apple Silicon (arm64).
+- macOS sur Apple Silicon (arm64). Pour un NAS Synology : [docs/DSM.md](docs/DSM.md).
 - Python ≥ 3.12 ; Homebrew `python3.15` recommandé (`brew install python@3.15`). `run.sh` cherche automatiquement un Python compatible.
 
 ## Installation et lancement
@@ -193,4 +193,5 @@ Les tests d'interface tournent en mode `offscreen` (aucune fenêtre affichée) e
 - `docs/PLEX_CONVENTIONS.md` : conventions Plex appliquées.
 - `docs/PARSER_EVALUATION.md` : évaluation des parseurs de noms.
 - `docs/WATCH.md` : collections, séries par saison, TMDB, dossiers surveillés.
+- `docs/DSM.md` : version Synology (DSM 7), installation, limites, construction.
 - `docs/CLEANUP.md` : nettoyage des fichiers parasites (règles, quarantaine, CLI).

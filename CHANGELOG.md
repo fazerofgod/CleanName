@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Non publié]
 
+### Added
+- Synology DSM 7 package with a native window in the DSM desktop, designed like the Mac app: shortcuts, Files, Folders,
+  Sizes and Actions views, Clean with quarantine, history, watched and magic folders, settings, detailed progress.
+  `_BuildDSM_CleanName.command`, `docs/DSM.md`.
+- Synology package source on GitHub, for automatic updates from Package Center: `packaging/publish_dsm.py`, offered by
+  `_PushGit_CleanName.command`.
+
 ## [0.5.0] - 2026-12-30
 
 ### Added

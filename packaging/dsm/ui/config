@@ -1,0 +1,20 @@
+{
+  "@JS@": {
+    "SYNO.SDS.App.CleanName.Instance": {
+      "type": "app",
+      "title": "CleanName",
+      "desc": "Cleaning, renaming and Plex organisation of media files",
+      "icon": "images/icon_{0}.png",
+      "allUsers": false,
+      "allowMultiInstance": false,
+      "appWindow": "SYNO.SDS.App.CleanName.MainWindow",
+      "depend": ["SYNO.SDS.App.CleanName.MainWindow"]
+    },
+    "SYNO.SDS.App.CleanName.MainWindow": {
+      "type": "lib",
+      "title": "CleanName",
+      "icon": "images/icon_{0}.png",
+      "depend": []
+    }
+  }
+}

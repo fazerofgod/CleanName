@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Double-clic : commit + push git du projet (message tiré de CHANGELOG.md, section « [Non publié] »),
-# puis propose, si packaging/app.conf définit REPO, de publier aussi une release GitHub.
+# puis propose, si packaging/app.conf définit REPO, de publier aussi une release GitHub (Mac), puis la version Synology.
 # Refuse de committer des fichiers sensibles (.env*, *.p12, *.pem, *.key, credentials*, .claude/settings.local.json).
 cd "$(dirname "$0")" || exit 1
 pause() { read -r -p "Appuyez sur Entrée pour fermer…" _; }
@@ -35,12 +35,11 @@ fi
 
 if git rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
   ahead="$(git rev-list --count '@{u}..HEAD')"
-  [ "$ahead" -gt 0 ] || end 0 "Rien à pousser, tout est à jour."
-  git push || end 1 "git push a échoué."
+  if [ "$ahead" -gt 0 ]; then git push || end 1 "git push a échoué."; fi
 else
   git push -u origin HEAD || end 1 "git push a échoué (remote « origin » configuré ?)."
 fi
-echo "Poussé."
+echo "GitHub est à jour."
 
 # Release GitHub (publish_release.sh committe/tague/pousse lui-même : l'arbre est propre ici).
 repo="$( (source packaging/app.conf 2>/dev/null; printf '%s' "${REPO:-}") )"
@@ -48,7 +47,20 @@ if [ -n "$repo" ] && [ -f packaging/publish_release.sh ]; then
   read -r -p "Publier aussi une release GitHub ? (o/N) " rep
   if [[ "$rep" =~ ^[oOyY]$ ]]; then
     bash packaging/publish_release.sh "$@"; rc=$?
-    [ $rc -eq 0 ] && end 0 "Commit, push et release terminés." || end $rc "La release n'a pas abouti (code $rc)."
+    [ $rc -eq 0 ] || end $rc "La release n'a pas abouti (code $rc)."
+  fi
+fi
+
+# Version Synology : les NAS abonnés à la source de paquets l'installent d'eux-mêmes.
+if [ -n "$repo" ] && [ -f packaging/publish_dsm.py ]; then
+  read -r -p "Publier aussi la version Synology (NAS) ? (o/N) " rep
+  if [[ "$rep" =~ ^[oOyY]$ ]]; then
+    python=""
+    for candidate in .venv/bin/python python3.14 python3.13 python3.12 python3 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+      if "$candidate" -c 'import sys, pip, pytest; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; then python="$candidate"; break; fi
+    done
+    [ -n "$python" ] || end 1 "Python 3.12 avec pip et pytest est introuvable : lancez d'abord _Run_CleanName.command."
+    "$python" packaging/publish_dsm.py || end 1 "La version Synology n'a pas été publiée."
   fi
 fi
 end 0 "Commit et push terminés."

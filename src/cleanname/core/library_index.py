@@ -153,7 +153,8 @@ def _subtree(rel: str) -> tuple[str, tuple[str, ...]]:
 class FolderIndex:
     """SQLite snapshot of the shortcut trees (see the module docstring)."""
 
-    def __init__(self, path: Path | str | None = None) -> None:
+    def __init__(self, path: Path | str | None = None, *, skip: frozenset[str] = frozenset()) -> None:
+        self.skip = skip  # folder names never entered nor counted (besides the hidden ones)
         self._explicit = Path(path) if path is not None else None
         self._local = threading.local()
         self._lock = threading.Lock()
@@ -273,7 +274,7 @@ class FolderIndex:
                      "size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, dev INTEGER NOT NULL, "
                      "ino INTEGER NOT NULL) WITHOUT ROWID")
         try:
-            walked = self._walk(root, conn, cancel, progress)
+            walked = self._walk(root, conn, cancel, progress, self.skip)
             if walked is None:
                 result.status = STATUS_CANCELLED
                 return result
@@ -291,7 +292,7 @@ class FolderIndex:
                 pass
 
     @staticmethod
-    def _walk(root: Path, conn: sqlite3.Connection, cancel, progress):
+    def _walk(root: Path, conn: sqlite3.Connection, cancel, progress, skip: frozenset[str] = frozenset()):
         """Stream the tree into ``temp.staging``; None when cancelled."""
         insert = "INSERT OR REPLACE INTO temp.staging VALUES (?,?,?,?,?,?)"
         batch: list[tuple] = []
@@ -302,7 +303,7 @@ class FolderIndex:
         workers = WALK_WORKERS if volumes.volume_root(top) is not None else LOCAL_WALK_WORKERS
         # Folders are listed concurrently with their attributes (no stat per entry): the latency of a network
         # volume overlaps instead of adding up. Hidden folders (and .cleanname-*) are never entered.
-        listings = fastwalk.walk(top, workers=workers, cancel=cancel, descend=lambda e: not e.name.startswith("."))
+        listings = fastwalk.walk(top, workers=workers, cancel=cancel, descend=lambda e: not e.name.startswith(".") and e.name not in skip)
         with closing(listings):
             for folder, listing in listings:
                 if cancel is not None and cancel.is_set():
@@ -319,7 +320,7 @@ class FolderIndex:
                     if cancel is not None and cancel.is_set():
                         return None
                     name = entry.name
-                    if name.startswith(".") or entry.is_symlink:  # hidden and .cleanname-*; links are not followed
+                    if name.startswith(".") or name in skip or entry.is_symlink:  # hidden and .cleanname-*; links are not followed
                         continue
                     if entry.mtime_ns is None or entry.dev is None or entry.ino is None:  # unreadable entry
                         errors += 1

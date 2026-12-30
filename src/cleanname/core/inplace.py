@@ -13,7 +13,7 @@ import re
 import threading
 import unicodedata
 from collections import ChainMap
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -110,6 +110,114 @@ def is_valid_override(value: str) -> bool:
     if not sep:
         return base in CONTENT_TYPES
     return base in _EXTRA_VALUES and scope in SCOPE_CHOICES
+
+
+#: (key, label) of the content types offered for a video, in display order
+CONTENT_CHOICES: list[tuple[str, str]] = [
+    ("movie", "Movie"),
+    ("episode", "Episode"),
+    ("movie_version", "Movie version"),
+    ("personal", "Personal / Home video"),
+    ("special", "Special"),
+    ("trailer", "Trailer"),
+    ("behindthescenes", "Behind The Scenes"),
+    ("deleted", "Deleted Scene"),
+    ("featurette", "Featurette"),
+    ("interview", "Interview"),
+    ("scene", "Scene"),
+    ("short", "Short"),
+    ("other", "Other"),
+    ("ignore", "Ignore"),
+]
+CONTENT_LABELS = dict(CONTENT_CHOICES)
+assert set(CONTENT_LABELS) == set(CONTENT_TYPES)
+ROLE_LABELS = {
+    FileRole.SUBTITLE: "Subtitle",
+    FileRole.METADATA: "Metadata",
+    FileRole.IMAGE: "Image",
+    FileRole.FOLDER: "Folder",
+}
+
+
+#: (label, key) of the list filters
+TYPE_FILTERS = [
+    ("All types", "all"), ("Movies", "movies"), ("Episodes", "episodes"),
+    ("Season packs", "season_packs"), ("Extras", "extras"), ("Subtitles", "subtitles"),
+    ("Other", "other"), ("With extras / linked files", "linked"),
+]
+STATUS_FILTERS = [
+    ("All statuses", "all"), ("To rename", "to_rename"), ("Ready", "ready"), ("Needs review", "review"),
+    ("Conflicts & errors", "problems"), ("Unchanged", "unchanged"), ("Excluded", "excluded"),
+    ("Ignored", "ignored"),
+]
+def type_filter_key(item: MediaItem) -> str:
+    """Filter bucket of an item: movies, episodes, season_packs, extras, subtitles or other."""
+    mapping = {MediaType.MOVIE: "movies", MediaType.EPISODE: "episodes",
+               MediaType.SEASON_PACK: "season_packs", MediaType.EXTRA: "extras"}
+    if item.media_type in mapping:
+        return mapping[item.media_type]
+    return "subtitles" if item.role is FileRole.SUBTITLE else "other"
+
+
+def is_video(item: MediaItem) -> bool:
+    return item.role is FileRole.VIDEO and not item.is_dir
+
+
+def content_key(item: MediaItem) -> str | None:
+    """Current content type of a video: the user's choice, else the analysed one."""
+    if not is_video(item):
+        return None
+    base = (item.content_override or "").partition("@")[0]
+    if base in CONTENT_LABELS:
+        return base
+    if item.media_type is MediaType.MOVIE:
+        return "movie"
+    if item.media_type is MediaType.EPISODE:
+        return "episode"
+    if item.media_type is MediaType.EXTRA:
+        return (item.extra.category if item.extra is not None else ExtraCategory.OTHER).value
+    return None
+
+
+def content_label(item: MediaItem) -> str:
+    """Text of the Content type column: the type of a video, or a fixed label otherwise."""
+    if is_video(item):
+        key = content_key(item)
+        if key is not None:
+            return CONTENT_LABELS[key]
+        return "Sample" if item.media_type is MediaType.SAMPLE else "Unknown"
+    if item.is_dir:
+        return "Folder"
+    if item.role is FileRole.SUBTITLE:
+        lang = item.sidecar.lang if item.sidecar is not None else None
+        return f"Subtitle ({lang})" if lang else "Subtitle"
+    return ROLE_LABELS.get(item.role, "File")
+
+
+def transformed_name(item: MediaItem, dir_moves: Mapping[Path, Path], *, show_moves: bool = False) -> str:
+    """Final name, with the sub-folders it goes into (``Show - Saison 1/Show - S01E06.mkv``), relative
+    to the folder the item sits in once the folders of ``dir_moves`` are renamed. ``show_moves``: a
+    target outside that folder reads ``../Other/Name.mkv`` instead of its bare name."""
+    target = item.target_path
+    if target is None:
+        return item.final_name
+
+    def carried(path: Path) -> Path:
+        out = path
+        if dir_moves:
+            for ancestor in path.parents:
+                new = dir_moves.get(ancestor)
+                if new is not None:
+                    out = new / path.relative_to(ancestor)
+        return out
+
+    base = carried(item.source.parent)
+    if show_moves:
+        return os.path.relpath(carried(target), dir_moves.get(item.source.parent, base))
+    try:
+        return carried(target).relative_to(base).as_posix()
+    except ValueError:
+        return item.final_name
 
 
 def _override_base(item: MediaItem) -> str | None:

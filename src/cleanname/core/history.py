@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import unicodedata
+from bisect import bisect_left, bisect_right
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -197,12 +198,25 @@ def _interrupted_op(record: BatchRecord, warnings: list[str]) -> OpRecord | None
     return None
 
 
-def _remap(path: Path, dir_renames: list[tuple[Path, Path]]) -> Path:
-    """Apply directory renames (in chronological order) to ``path``."""
-    for src, dst in dir_renames:
-        if path == src or path.is_relative_to(src):
-            path = dst / path.relative_to(src)
-    return path
+def _follow(path: Path, renames: list[tuple[Path, Path]], by_source: dict[Path, list[int]], start: int) -> Path:
+    """``path`` after ``renames[start:]``, each applied in turn to what the previous ones produced.
+
+    ``by_source``: source -> its positions in ``renames``. Only ``path`` and its ancestors are looked
+    up, so the cost does not grow with the number of renames.
+    """
+    while True:
+        best: tuple[int, Path] | None = None
+        for candidate in (path, *path.parents):
+            positions = by_source.get(candidate)
+            if positions:
+                index = bisect_left(positions, start)
+                if index < len(positions) and (best is None or positions[index] < best[0]):
+                    best = (positions[index], candidate)
+        if best is None:
+            return path
+        position, source = best
+        path = renames[position][1] / path.relative_to(source)
+        start = position + 1
 
 
 MIN_BATCH_PREFIX = 6
@@ -331,6 +345,10 @@ class HistoryStore:
         records.sort(key=lambda r: (r.summary.created_at, r.summary.path.name), reverse=True)
         return records
 
+    def records(self) -> list[BatchRecord]:
+        """All batches with their operations, most recent first (read once for many look-ups)."""
+        return self._records()
+
     def list_batches(self) -> list[BatchSummary]:
         """All batches, most recent first."""
         return [r.summary for r in self._records()]
@@ -394,15 +412,18 @@ class HistoryStore:
                 plan.warnings.append(f"{PERMANENT_DELETE_NOTE}: {gone.source}")
         dir_ops = [(i, o) for i, o in enumerate(done) if o.is_dir]
 
-        def later_renames(index: int) -> list[tuple[Path, Path]]:
-            return [(o.source, o.target) for i, o in dir_ops if i > index]
+        renames = [(o.source, o.target) for _i, o in dir_ops]
+        positions = [i for i, _o in dir_ops]
+        by_source: dict[Path, list[int]] = {}
+        for position, (source, _target) in enumerate(renames):
+            by_source.setdefault(source, []).append(position)
 
         ordered = ([(i, o) for i, o in reversed(list(enumerate(done))) if not o.is_dir]
                    + [(i, o) for i, o in dir_ops])
         for index, rec in ordered:
-            renames = later_renames(index)
-            current = _remap(rec.target, renames)
-            origin = _remap(rec.source, renames)
+            later = bisect_right(positions, index)  # the folder renames made after this operation
+            current = _follow(rec.target, renames, by_source, later)
+            origin = _follow(rec.source, renames, by_source, later)
             if (current, origin) in restored:
                 continue
             op = Operation(

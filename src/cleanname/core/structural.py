@@ -33,6 +33,28 @@ class ActionCategory(StrEnum):
     REVIEW = "To review"
 
 
+#: what each tab is about: the problem, then what Fix does
+EXPLANATIONS = {
+    ActionCategory.ALERTS: "These items cannot be renamed as they are. Fix gives another name to the files that clash "
+                           "or reads the folder again; no file is touched. Rows without Fix need you: they say what to do.",
+    ActionCategory.COLLECTIONS: "These films belong to the same saga. Fix moves them together into one "
+                                "“… Collection” folder.",
+    ActionCategory.RENAMES: "These names do not follow your naming format. Fix renames them where they are.",
+    ActionCategory.SEASON_PACKS: "These season folders lie outside the folder of their series. Fix moves each one "
+                                 "into it.",
+    ActionCategory.MOVES: "These files are not in the folder of their film or season. Fix moves them there.",
+    ActionCategory.MERGES: "The folder of these films or series already exists. Fix adds the new files to it; "
+                           "nothing is overwritten.",
+    ActionCategory.FOLDERS: "These films or series have no folder yet. Fix creates it and moves their files into it.",
+    ActionCategory.EXTRAS: "These trailers and bonuses are not where Plex looks for them. Fix moves them next to "
+                           "their film or series.",
+    ActionCategory.SUBTITLES: "These subtitles are separated from their video. Fix moves both to the same folder.",
+    ActionCategory.REVIEW: "CleanName is not sure about these names. Check them first (Select, then F2 to correct one). "
+                           "Fix accepts the proposed name.",
+}
+NO_COLLECTION = "No films to group: CleanName found no saga with several films that are still apart."
+COLLECTIONS_OFF = "Grouping films by collection is turned off."
+
 #: categories that are not a move of :func:`structural_changes`
 NOT_STRUCTURAL = (ActionCategory.ALERTS, ActionCategory.RENAMES, ActionCategory.REVIEW)
 

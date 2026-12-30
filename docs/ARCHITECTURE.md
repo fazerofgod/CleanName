@@ -25,6 +25,7 @@ Python ≥ 3.12, PySide6 pour l'interface, `guessit` pour l'analyse des noms. Le
 | `core/executor.py`, `fsops.py` | Exécution sûre et journalisée ; primitives sans écrasement. |
 | `core/history.py` | Journaux JSONL par lot, lecture, plan d'annulation. |
 | `core/session.py` | Éléments en cours, modifications manuelles, `apply`, `undo_last`, `undo_batch`. |
+| `dsm/` | Version Synology : `cgi.py` (session DSM), `service.py` (socket), `api.py` (Session et surveillance). Voir [DSM.md](DSM.md). |
 | `ui/` | Fenêtre principale, modèles de tableau, panneau Shortcuts, dialogues Settings et History, tâches en arrière-plan (`workers.py`). |
 
 ## Flux

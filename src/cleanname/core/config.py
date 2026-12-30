@@ -53,7 +53,7 @@ class LibraryRoots:
 
 def _default_excludes() -> list[str]:
     return [
-        ".DS_Store", "._*", ".AppleDouble", "@eaDir", "#recycle", "$RECYCLE.BIN",
+        ".DS_Store", "._*", ".AppleDouble", "@eaDir", "#recycle", "#snapshot", "$RECYCLE.BIN",
         "*.part", "*.!qB", "*.crdownload", "*.tmp", "*.partial", ".cleanname-partial-*",
     ]
 

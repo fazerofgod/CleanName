@@ -28,8 +28,14 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QFont, QGuiApplication, QIcon
 from PySide6.QtWidgets import QFileIconProvider
 
-from cleanname.core.inplace import CONTENT_TYPES
-from cleanname.core.models import ExtraCategory, FileRole, ItemStatus, MediaItem, MediaType, valid_added
+from cleanname.core.inplace import (
+    CONTENT_CHOICES,  # noqa: F401 - imported from here by the delegates
+    STATUS_FILTERS,  # noqa: F401 - imported from here by the window and the tests
+    TYPE_FILTERS,  # noqa: F401
+    CONTENT_LABELS, ROLE_LABELS as _ROLE_LABELS, content_key, content_label,
+    is_video, transformed_name, type_filter_key)
+from cleanname.core.models import (
+    STATUS_LABELS, ExtraCategory, ItemStatus, MediaItem, MediaType, valid_added)
 from cleanname.core.problems import explain
 from cleanname.core.session import FolderRow, GroupInfo, RowNode, Session, file_rows, is_group_item
 from cleanname.ui import style
@@ -67,39 +73,9 @@ HEADERS = {
     COL_ADDED: "Date Added",
 }
 
-STATUS_LABELS = {
-    ItemStatus.READY: "Ready",
-    ItemStatus.REVIEW: "Needs review",
-    ItemStatus.CONFLICT: "Conflict",
-    ItemStatus.ERROR: "Error",
-    ItemStatus.UNCHANGED: "Unchanged",
-    ItemStatus.EXCLUDED: "Excluded",
-    ItemStatus.PENDING: "Pending",
-    ItemStatus.DONE: "Done",
-    ItemStatus.FAILED: "Failed",
-    ItemStatus.ANALYZING: "Analyzing…",
-}
 _STATUS_ORDER = {s: n for n, s in enumerate(STATUS_LABELS)}
 _PROBLEMS = (ItemStatus.REVIEW, ItemStatus.CONFLICT, ItemStatus.ERROR, ItemStatus.FAILED)
 
-#: (key, label) of the content types offered for a video, in display order
-CONTENT_CHOICES: list[tuple[str, str]] = [
-    ("movie", "Movie"),
-    ("episode", "Episode"),
-    ("movie_version", "Movie version"),
-    ("personal", "Personal / Home video"),
-    ("special", "Special"),
-    ("trailer", "Trailer"),
-    ("behindthescenes", "Behind The Scenes"),
-    ("deleted", "Deleted Scene"),
-    ("featurette", "Featurette"),
-    ("interview", "Interview"),
-    ("scene", "Scene"),
-    ("short", "Short"),
-    ("other", "Other"),
-    ("ignore", "Ignore"),
-]
-CONTENT_LABELS = dict(CONTENT_CHOICES)
 #: scope of a series extra (applied to its current category and stored as ``trailer@season``)
 SCOPE_CHOICES: list[tuple[str, str]] = [
     ("@show", "Scope: Show"),
@@ -107,8 +83,6 @@ SCOPE_CHOICES: list[tuple[str, str]] = [
     ("@episode", "Scope: Episode"),
 ]
 SCOPE_LABELS = dict(SCOPE_CHOICES)
-assert set(CONTENT_LABELS) == set(CONTENT_TYPES)  # keep in step with inplace.CONTENT_TYPES
-
 _CATEGORY_LABELS = {c: CONTENT_LABELS[c.value] for c in ExtraCategory}
 _MEDIA_LABELS = {
     MediaType.MOVIE: "Movie",
@@ -116,23 +90,6 @@ _MEDIA_LABELS = {
     MediaType.SEASON_PACK: "Season pack",
     MediaType.SAMPLE: "Sample",
 }
-_ROLE_LABELS = {
-    FileRole.SUBTITLE: "Subtitle",
-    FileRole.METADATA: "Metadata",
-    FileRole.IMAGE: "Image",
-    FileRole.FOLDER: "Folder",
-}
-
-TYPE_FILTERS = [
-    ("All types", "all"), ("Movies", "movies"), ("Episodes", "episodes"),
-    ("Season packs", "season_packs"), ("Extras", "extras"), ("Subtitles", "subtitles"),
-    ("Other", "other"), ("With extras / linked files", "linked"),
-]
-STATUS_FILTERS = [
-    ("All statuses", "all"), ("To rename", "to_rename"), ("Ready", "ready"), ("Needs review", "review"),
-    ("Conflicts & errors", "problems"), ("Unchanged", "unchanged"), ("Excluded", "excluded"),
-    ("Ignored", "ignored"),
-]
 _STATUS_FILTER_SETS = {
     "to_rename": {ItemStatus.READY, ItemStatus.REVIEW, ItemStatus.CONFLICT},
     "ready": {ItemStatus.READY},
@@ -208,15 +165,6 @@ def type_label(item: MediaItem) -> str:
     return _ROLE_LABELS.get(item.role, "Other")
 
 
-def type_filter_key(item: MediaItem) -> str:
-    """Filter bucket of an item: movies, episodes, season_packs, extras, subtitles or other."""
-    mapping = {MediaType.MOVIE: "movies", MediaType.EPISODE: "episodes",
-               MediaType.SEASON_PACK: "season_packs", MediaType.EXTRA: "extras"}
-    if item.media_type in mapping:
-        return mapping[item.media_type]
-    return "subtitles" if item.role is FileRole.SUBTITLE else "other"
-
-
 _BUCKET_NAMES = {"extras": ("extra", "extras"), "subtitles": ("subtitle", "subtitles"),
                  "episodes": ("episode", "episodes"), "movies": ("movie", "movies"),
                  "season_packs": ("season pack", "season packs"), "other": ("other file", "other files")}
@@ -277,41 +225,6 @@ def confidence_label(value: float) -> str:
     if value >= 0.8:
         return "High"
     return "Medium" if value >= 0.6 else "Low"
-
-
-def is_video(item: MediaItem) -> bool:
-    return item.role is FileRole.VIDEO and not item.is_dir
-
-
-def content_key(item: MediaItem) -> str | None:
-    """Current content type of a video: the user's choice, else the analysed one."""
-    if not is_video(item):
-        return None
-    base = (item.content_override or "").partition("@")[0]
-    if base in CONTENT_LABELS:
-        return base
-    if item.media_type is MediaType.MOVIE:
-        return "movie"
-    if item.media_type is MediaType.EPISODE:
-        return "episode"
-    if item.media_type is MediaType.EXTRA:
-        return (item.extra.category if item.extra is not None else ExtraCategory.OTHER).value
-    return None
-
-
-def content_label(item: MediaItem) -> str:
-    """Text of the Content type column: the type of a video, or a fixed label otherwise."""
-    if is_video(item):
-        key = content_key(item)
-        if key is not None:
-            return CONTENT_LABELS[key]
-        return "Sample" if item.media_type is MediaType.SAMPLE else "Unknown"
-    if item.is_dir:
-        return "Folder"
-    if item.role is FileRole.SUBTITLE:
-        lang = item.sidecar.lang if item.sidecar is not None else None
-        return f"Subtitle ({lang})" if lang else "Subtitle"
-    return _ROLE_LABELS.get(item.role, "File")
 
 
 def target_path_of(item: MediaItem) -> Path:
@@ -1095,27 +1008,8 @@ class FileTreeModel(QAbstractItemModel):
                            if i.is_dir and i.target_path is not None and i.target_path != i.source}
         return self._moves
 
-    def _carried(self, path: Path) -> Path:
-        """``path`` after the folders renamed or moved above it."""
-        moves = self._dir_moves()
-        out = path
-        if moves:
-            for ancestor in path.parents:
-                new = moves.get(ancestor)
-                if new is not None:
-                    out = new / path.relative_to(ancestor)
-        return out
-
     def transformed_text(self, item: MediaItem) -> str:
-        """Final name, with the sub-folders it goes into (``Show - Saison 1/Show - S01E06.mkv``)."""
-        target = item.target_path
-        if target is None:
-            return item.final_name
-        base = self._carried(item.source.parent)
-        try:
-            return self._carried(target).relative_to(base).as_posix()
-        except ValueError:
-            return item.final_name
+        return transformed_name(item, self._dir_moves())
 
     @staticmethod
     def _display(item: MediaItem, key: str) -> str | None:

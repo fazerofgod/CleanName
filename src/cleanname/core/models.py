@@ -101,6 +101,20 @@ class ItemStatus(str, Enum):
     ANALYZING = "analyzing"  # transient: listed while streaming, not analysed yet (never in a session)
 
 
+STATUS_LABELS = {
+    ItemStatus.READY: "Ready",
+    ItemStatus.REVIEW: "Needs review",
+    ItemStatus.CONFLICT: "Conflict",
+    ItemStatus.ERROR: "Error",
+    ItemStatus.UNCHANGED: "Unchanged",
+    ItemStatus.EXCLUDED: "Excluded",
+    ItemStatus.PENDING: "Pending",
+    ItemStatus.DONE: "Done",
+    ItemStatus.FAILED: "Failed",
+    ItemStatus.ANALYZING: "Analyzing…",
+}
+
+
 class OpType(str, Enum):
     RENAME = "rename"
     MOVE = "move"

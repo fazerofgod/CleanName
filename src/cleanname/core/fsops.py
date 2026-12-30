@@ -9,14 +9,20 @@ import ctypes
 import errno
 import hashlib
 import os
+import platform
 import secrets
 import shutil
+import sys
 import threading
 import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 
 RENAME_EXCL = 0x00000004
+# Linux (Synology): renameat2 goes through syscall(2), glibc 2.26 has no wrapper for it.
+_RENAMEAT2_NR = {"x86_64": 316, "aarch64": 276}
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
 CHUNK_SIZE = 8 * 1024 * 1024
 FREE_SPACE_MARGIN = 64 * 1024 * 1024
 MAX_NAME_BYTES = 255
@@ -36,14 +42,29 @@ class OperationCancelled(Exception):
 
 
 def _renamex(src: bytes, dst: bytes, flags: int) -> None:
-    """Call ``renamex_np``; raise OSError(errno) on failure, AttributeError if unavailable."""
+    """No-replace rename: ``renamex_np`` on macOS, ``renameat2`` on Linux.
+
+    Raise OSError(errno) on failure, AttributeError if unavailable. Linux ignores ``flags`` (macOS
+    values) and always passes RENAME_NOREPLACE.
+    """
     global _libc
     if _libc is None:
         _libc = ctypes.CDLL(None, use_errno=True)
-    func = _libc.renamex_np  # AttributeError when the symbol is missing
-    func.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
-    func.restype = ctypes.c_int
-    if func(src, dst, flags) != 0:
+    if sys.platform.startswith("linux"):
+        number = _RENAMEAT2_NR.get(platform.machine())
+        if number is None:
+            raise AttributeError("renameat2: unknown syscall number for this machine")
+        func = _libc.syscall
+        func.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                         ctypes.c_char_p, ctypes.c_uint]
+        func.restype = ctypes.c_long
+        status = func(number, _AT_FDCWD, src, _AT_FDCWD, dst, _RENAME_NOREPLACE)
+    else:
+        func = _libc.renamex_np  # AttributeError when the symbol is missing
+        func.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        func.restype = ctypes.c_int
+        status = func(src, dst, flags)
+    if status != 0:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err))
 
@@ -64,7 +85,7 @@ def is_case_only(src: Path, dst: Path) -> bool:
 
 def _fallback_rename(src: Path, dst: Path) -> None:
     # Small race window: dst may appear between lexists() and os.rename(); the atomic path
-    # (renamex_np with RENAME_EXCL) is preferred and only unavailable on odd filesystems.
+    # (renamex_np / renameat2, see _renamex) is preferred and only unavailable on odd filesystems.
     if os.path.lexists(dst):
         raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst))
     os.rename(src, dst)
@@ -148,7 +169,9 @@ def copy_verify_move(
     if shutil.disk_usage(dst.parent).free < size + FREE_SPACE_MARGIN:
         raise OSError(errno.ENOSPC, "not enough free space on destination", str(dst.parent))
     partial = dst.parent / _partial_name(dst.name)
-    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    # DSM (Linux) shares carry ACLs that a chmod removes: inherit them, copy the times only.
+    linux = sys.platform.startswith("linux")
+    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if linux else 0o600)
     try:
         digest = hashlib.blake2b()
         copied = 0
@@ -165,7 +188,10 @@ def copy_verify_move(
                     progress(copied, size)
             out.flush()
             os.fsync(out.fileno())
-        shutil.copystat(src, partial)
+        if linux:
+            os.utime(partial, ns=(before.st_atime_ns, before.st_mtime_ns))
+        else:
+            shutil.copystat(src, partial)
         if partial.stat().st_size != size or copied != size:
             raise OSError(errno.EIO, "size mismatch after copy", str(partial))
         if verify == "hash":

@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import sys
 import threading
 from collections import namedtuple
 from pathlib import Path
@@ -37,6 +38,18 @@ def test_rename_existing_target_is_never_replaced(tmp_path: Path) -> None:
     with pytest.raises(FileExistsError):
         fsops.rename_no_replace(src, dst)
     assert src.read_bytes() == b"A" and dst.read_bytes() == b"B"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux only")
+def test_linux_atomic_rename_never_replaces(tmp_path: Path) -> None:
+    src = _write(tmp_path / "a.txt", b"A")
+    dst = _write(tmp_path / "b.txt", b"B")
+    with pytest.raises(OSError) as info:
+        fsops._renamex(os.fsencode(src), os.fsencode(dst), fsops.RENAME_EXCL)
+    assert info.value.errno == errno.EEXIST
+    assert src.read_bytes() == b"A" and dst.read_bytes() == b"B"
+    fsops._renamex(os.fsencode(src), os.fsencode(tmp_path / "c.txt"), fsops.RENAME_EXCL)
+    assert not src.exists() and (tmp_path / "c.txt").read_bytes() == b"A"
 
 
 def test_rename_fallback_when_renamex_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -262,3 +275,19 @@ def test_stat_signature(tmp_path: Path) -> None:
     f = _write(tmp_path / "f", b"abc")
     sig = fsops.stat_signature(f)
     assert sig["size"] == 3 and sig["mtime_ns"] == f.stat().st_mtime_ns
+
+
+def test_linux_copy_keeps_times_and_never_sets_the_source_mode(tmp_path: Path,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    src = _write(tmp_path / "a.mkv", b"A")
+    src.chmod(0o700)
+    os.utime(src, ns=(1_000_000_000, 2_000_000_000))
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(fsops, "_RENAMEAT2_NR", {})  # the plain rename fallback, whatever the host
+    previous = os.umask(0o002)
+    try:
+        fsops.copy_verify_move(src, tmp_path / "b.mkv")
+    finally:
+        os.umask(previous)
+    st = (tmp_path / "b.mkv").stat()
+    assert st.st_mtime_ns == 2_000_000_000 and st.st_mode & 0o777 == 0o664 and not src.exists()

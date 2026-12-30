@@ -248,24 +248,28 @@ def execute(
     progress: Callable[[int, int, Operation], None] | None = None,
     cancel: threading.Event | None = None,
     probe: _Probe | None = None, validated: bool = False,
+    refuse: Callable[[Operation], str] | None = None,
 ) -> ExecutionReport:
     """Execute the selected operations of ``plan``; ``op.state`` is updated in place.
 
     ``validated``: ``plan`` was just built with ``probe`` (shared with the caller's checks): it is
     not revalidated.
 
+    ``refuse``: asked right before each operation; a reason (not "") skips it.
+
     One execution at a time across processes: raises OSError, before touching anything, when
     another one does not finish within :data:`LOCK_TIMEOUT`.
     """
     with _apply_lock(cancel):
         return _execute(plan, settings, history=history, kind=kind, undo_of=undo_of,
-                        progress=progress, cancel=cancel, probe=probe, validated=validated)
+                        progress=progress, cancel=cancel, probe=probe, validated=validated, refuse=refuse)
 
 
 def _execute(
     plan: OperationPlan, settings: Settings, *, history: HistoryStore, kind: str,
     undo_of: str | None, progress: Callable[[int, int, Operation], None] | None,
     cancel: threading.Event | None, probe: _Probe | None, validated: bool,
+    refuse: Callable[[Operation], str] | None,
 ) -> ExecutionReport:
     pre = preflight(plan, settings, kind=kind, probe=probe, validated=validated)
     protect_memo: dict = {}
@@ -312,6 +316,8 @@ def _execute(
                 message = PARENT_FAILED
             elif op.id in mkdir_errors:
                 state, message = OpState.FAILED, mkdir_errors[op.id]
+            elif refuse is not None and (reason := refuse(op)):
+                message = reason
             else:
                 try:
                     if op.op_type is OpType.DELETE:
