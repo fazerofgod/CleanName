@@ -369,3 +369,28 @@ def test_extra_keyword_in_parent_folder_name(tmp_path: Path) -> None:
                                   "dl/Foo.Bar.2001/Bêtisier/clip1.mkv": 10})
     extra = items["clip1.mkv"].extra
     assert extra is not None and extra.category.value == "other"
+
+
+def test_films_of_another_year_are_not_bonuses(tmp_path: Path) -> None:
+    s, _ = analyse(tmp_path, {
+        "dl/300/300 (2006).mkv": 900, "dl/300/300 - La Naissance d'un Empire (2014).mkv": 100,
+        "dl/Accident Man/Accident Man (2018).avi": 900, "dl/Accident Man/Accident Man Hitmans Holiday (2022).mkv": 100,
+        "dl/Heat (1995)/Heat (1995).mkv": 900, "dl/Heat (1995)/Heat 2 (2027).mkv": 950,
+        "dl/Heat (1995)/Interview.mkv": 10})
+    s.settings.collections.mode = "off"
+    assert s.analyze()
+    s.refresh_plan()
+    t = targets(s, tmp_path)
+    empire, holiday = "300 - La Naissance d'un Empire (2014)", "Accident Man Hitmans Holiday (2022)"
+    assert t[f"{empire}.mkv"] == f"dl/300/{empire}/{empire}.mkv"
+    assert t[f"{holiday}.mkv"] == f"dl/Accident Man/{holiday}/{holiday}.mkv"
+    assert t["Heat 2 (2027).mkv"] == "dl/Heat 2 (2027)/Heat 2 (2027).mkv"
+    assert t["Interview.mkv"].startswith("dl/Heat (1995)/Interview") and "Heat (1995).mkv" not in t
+
+
+@pytest.mark.parametrize("plain, second", [(900, 100), (100, 900)])
+def test_a_written_version_label_is_kept(tmp_path: Path, plain: int, second: int) -> None:
+    s, _ = analyse(tmp_path, {"dl/Heat (1995)/Heat (1995).mkv": plain,
+                              "dl/Heat (1995)/Heat (1995) - version 2.mkv": second,
+                              "dl/Heat (1995)/Heat.1995.mp4": 50})
+    assert targets(s, tmp_path) == {"Heat.1995.mp4": "dl/Heat (1995)/Heat (1995) - Version 3.mp4"}

@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Non publié]
 
+## [0.5.2] - 2026-12-31
+
+### Fixed
+- Films of another year in the folder of a film are films, not bonuses (`300 - La Naissance d'un Empire (2014).mkv` in
+  `300/` became `La Naissance d'un Empire-other.mkv`).
+- A version label already in a name is kept (`Heat (1995) - version 2.mkv`), and never swapped with the plain file.
+
 ## [0.5.1] - 2026-12-31
 
 ### Added

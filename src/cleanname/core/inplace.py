@@ -641,11 +641,13 @@ def _pick_mains(run: _Run, live: list[MediaItem], root: Path | None) -> list[Med
     parts = [v for v in pick if v.release is not None and v.release.part]
     if len(parts) >= 2:
         return parts
+    pick = [v for v in pick if not _written_label(v)] or pick  # "Heat (1995).mkv" before "… - version 2.mkv"
     return [max(pick, key=lambda v: (_size(v), str(v.source)))]
 
 
 _RES_WORD = re.compile(r"^(?:\d{3,4}[pi]|sd|hd|uhd|4k|8k|fhd|qhd)$", re.I)
 _TRAILING_LABEL = re.compile(r"\s-\s([^-]+)$")
+_VERSION_LABEL = re.compile(r"\(\d{4}\)\s-\s([^-]+)$")
 
 
 def _norm_resolution(text: str) -> str:
@@ -661,6 +663,12 @@ def _known_resolution(item: MediaItem) -> str | None:
     if m and _RES_WORD.match(m.group(1).strip()):
         return _norm_resolution(m.group(1).strip())
     return None
+
+
+def _written_label(item: MediaItem) -> str | None:
+    """Plex version label the name already has: ``version 2`` in ``Heat (1995) - version 2``."""
+    m = _VERSION_LABEL.search(item.source.stem)
+    return m.group(1).strip() if m else None
 
 
 def _same_movie(a: MediaItem, b: MediaItem) -> bool:
@@ -698,22 +706,25 @@ def _version_labels(main: MediaItem, versions: list[MediaItem]) -> dict[str, str
     `` - <resolution>`` (this keeps the Plex example ``Pulp Fiction (1994) - 1080p.mkv`` +
     ``- SD.m4v`` unchanged). Otherwise the biggest video (the main one) keeps the bare name and
     the others take their resolution when it is known and unique, else `` - Version N`` (N from 2,
-    biggest first).
+    biggest first). A label already written in the name counts like a resolution.
     """
     ordered = [main, *sorted(versions, key=lambda v: (-_size(v), str(v.source)))]
-    res = {v.id: _known_resolution(v) for v in ordered}
+    res = {v.id: _written_label(v) or _known_resolution(v) for v in ordered}
     keys = [r.casefold() for r in res.values() if r]
     if len(keys) == len(ordered) and len(set(keys)) == len(keys):
         return dict(res)
     labels: dict[str, str | None] = {main.id: None}
     used: set[str] = set()
     number = 2
+    written = {r.casefold() for r in res.values() if r}
     for v in ordered[1:]:
         r = res[v.id]
         if r and r.casefold() not in used and r.casefold() != (res[main.id] or "").casefold():
             labels[v.id] = r
             used.add(r.casefold())
         else:
+            while f"version {number}" in written:
+                number += 1
             labels[v.id] = f"Version {number}"
             number += 1
     return labels
@@ -1186,9 +1197,13 @@ def _split_films(run: _Run, root: Path, vids: list[MediaItem]) -> list[_Group] |
     """One movie group per distinct ``(title, year)`` when a folder holds several unrelated films.
 
     Only when no film matches the folder title (a pack folder) and at least 2 videos are real
-    films: each has a detected year or a full release name, and their titles differ. Anything else
-    is a deliberate grouping (main film + extras) and stays one group. The folder is left as it is
-    and each film takes its own ``Title (Year)/`` folder like an isolated film.
+    films: each has a detected year or a full release name, and their titles differ. The folder is
+    left as it is and each film takes its own ``Title (Year)/`` folder like an isolated film.
+
+    A film of the folder title does not make bonuses of films of another year: ``300/`` holding
+    ``300 (2006)`` and ``300 - Rise of an Empire (2014)`` is a pack too. When the folder itself has a
+    year (``Rocky (1976)/``) it stays the folder of its film and the others go next to it. Anything
+    else is a deliberate grouping (main film + extras) and stays one group.
     """
     keyed: dict[tuple[str, int | None], list[MediaItem]] = {}
     for v in sorted(vids, key=lambda i: str(i.source)):
@@ -1199,9 +1214,20 @@ def _split_films(run: _Run, root: Path, vids: list[MediaItem]) -> list[_Group] |
     if len(keyed) < 2:
         return None
     folder_key = title_key(run.parse_dir(root).title or "")
-    if folder_key and any(k[0] == folder_key for k in keyed):
-        return None
     groups: list[_Group] = []
+    if years := {k[1] for k in keyed if folder_key and k[0] == folder_key}:
+        year = run.parse_dir(root).year
+        others = {k: films for k, films in keyed.items() if k[1] is not None and k[1] != year}
+        if None in years or (year not in years if year is not None else len({k[1] for k in others}) < 2):
+            return None
+        if year is not None:
+            if not others:
+                return None
+            groups = [_Group(f"movie:{root}:{key}:{y}", None, False, run.scope_of(films[0]), root.parent, films)
+                      for (key, y), films in others.items()]
+            gone = {id(v) for g in groups for v in g.videos}
+            rest = [v for v in vids if id(v) not in gone]
+            return [_Group(f"movie:{root}", root, False, run.scope_of(rest[0]), root.parent, rest), *groups]
     for (key, year), films in keyed.items():
         groups.append(_Group(f"movie:{root}:{key}:{year}", None, False, run.scope_of(films[0]),
                              films[0].source.parent, films, pack=root))
