@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Non publié]
 
+### Fixed
+- `_PushGit_CleanName.command` says when a version is already published instead of ending with an error.
+
 ## [0.5.2] - 2026-12-31
 
 ### Fixed

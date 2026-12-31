@@ -43,7 +43,12 @@ echo "GitHub est à jour."
 
 # Release GitHub (publish_release.sh committe/tague/pousse lui-même : l'arbre est propre ici).
 repo="$( (source packaging/app.conf 2>/dev/null; printf '%s' "${REPO:-}") )"
-if [ -n "$repo" ] && [ -f packaging/publish_release.sh ]; then
+version="$( (source packaging/app.conf 2>/dev/null; printf '%s' "${VERSION:-}") )"
+# Déjà en ligne (et pas en brouillon) ? Sans réponse de GitHub : non, la question est posée comme d'habitude.
+published() { [ "$(gh release view "$1" --repo "$repo" --json isDraft --jq .isDraft 2>/dev/null)" = "false" ]; }
+if [ -n "$repo" ] && [ -f packaging/publish_release.sh ] && published "v$version"; then
+  echo "Version Mac $version : déjà publiée. Pour en publier une autre, augmentez d'abord le numéro de version."
+elif [ -n "$repo" ] && [ -f packaging/publish_release.sh ]; then
   read -r -p "Publier aussi une release GitHub ? (o/N) " rep
   if [[ "$rep" =~ ^[oOyY]$ ]]; then
     bash packaging/publish_release.sh "$@"; rc=$?
@@ -52,7 +57,10 @@ if [ -n "$repo" ] && [ -f packaging/publish_release.sh ]; then
 fi
 
 # Version Synology : les NAS abonnés à la source de paquets l'installent d'eux-mêmes.
-if [ -n "$repo" ] && [ -f packaging/publish_dsm.py ]; then
+dsm="$version-$(printf '%04d' "$(git rev-list --count HEAD)")"
+if [ -n "$repo" ] && [ -f packaging/publish_dsm.py ] && published "dsm-v$dsm"; then
+  echo "Version Synology $dsm : déjà publiée."
+elif [ -n "$repo" ] && [ -f packaging/publish_dsm.py ]; then
   read -r -p "Publier aussi la version Synology (NAS) ? (o/N) " rep
   if [[ "$rep" =~ ^[oOyY]$ ]]; then
     python=""
