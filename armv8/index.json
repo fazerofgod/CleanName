@@ -2,7 +2,7 @@
   "packages": [
     {
       "package": "CleanName",
-      "version": "0.5.1-0063",
+      "version": "0.5.2-0064",
       "dname": "CleanName",
       "desc": "Cleaning, renaming and Plex organisation of media files",
       "maintainer": "CleanName",
@@ -12,9 +12,9 @@
       "thumbnail": [
         "https://fazerofgod.github.io/CleanName/icon-256.png"
       ],
-      "link": "https://github.com/fazerofgod/CleanName/releases/download/dsm-v0.5.1-0063/CleanName-0.5.1-0063-armv8.spk",
-      "md5": "19077775f6b543d1e4de8fe86424fc50",
-      "sha256": "44439c13922e8bf6fed3d8ff50222f86b5610fd02d46eb7c961a410b8175bcf4",
+      "link": "https://github.com/fazerofgod/CleanName/releases/download/dsm-v0.5.2-0064/CleanName-0.5.2-0064-armv8.spk",
+      "md5": "4a9fb6cd603d3858fc0728d8395a1e8c",
+      "sha256": "1e9eda7028ceb1ce8d3dafd0061cc5fedacf1536eaf22366b7f4801aa5108d7e",
       "size": 22947840,
       "qinst": true,
       "qstart": true,
