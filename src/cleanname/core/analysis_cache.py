@@ -30,7 +30,7 @@ from cleanname.core.models import (
 
 log = logging.getLogger(__name__)
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2  # 2: edition tags are read back
 ROOT_REL = "."  # the shortcut folder itself
 
 _SCHEMA = """

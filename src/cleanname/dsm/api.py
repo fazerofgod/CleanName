@@ -527,14 +527,17 @@ class Api:
                 and f.get("type") in watch.SUPPORTED_TYPES}
 
     def do_browse(self, params: dict) -> dict:
+        """Only the folders the package may write to: nothing can be done in the others."""
         path = params.get("path") or ""
         if path == "":
-            return {"path": "", "folders": [{**share, "name": Path(share["path"]).name} for share in shares()]}
+            return {"path": "", "folders": [
+                {"path": s["path"], "name": Path(s["path"]).name, "readable": s["readable"]}
+                for s in shares() if s["writable"]]}
         folder = safe_folder(path)
         return {"path": str(folder), "folders": [
-            {"path": e.path, "name": e.name, "readable": os.access(e.path, os.R_OK | os.X_OK),
-             "writable": os.access(e.path, os.W_OK | os.X_OK)}
-            for e in _entries(folder) if not e.name.startswith("#") and e.is_dir()]}
+            {"path": e.path, "name": e.name, "readable": os.access(e.path, os.R_OK | os.X_OK)}
+            for e in _entries(folder)
+            if not e.name.startswith("#") and e.is_dir() and os.access(e.path, os.W_OK | os.X_OK)]}
 
     def do_items(self, params: dict) -> dict:
         view = self.view

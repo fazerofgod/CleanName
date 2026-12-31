@@ -321,9 +321,9 @@ class Fake:
                     "watch_active": True}
         if action == "browse":
             base = params.get("path") or "/volume1"
-            names = ["downloads", "video", "music <i>x</i>", "readonly"] if base == "/volume1" else ["New", "Old"]
+            names = ["downloads", "video", "music <i>x</i>"] if base == "/volume1" else ["New", "Old"]
             return {"path": base, "folders": [
-                {"path": f"{base}/{n}", "name": n, "readable": True, "writable": n != "readonly"} for n in names]}
+                {"path": f"{base}/{n}", "name": n, "readable": True} for n in names]}
         if action == "items":
             files = [r for r in self.rows if not r["folder"]]
             return {"revision": self.revision, "rows": self.rows, "folders": self.folders,

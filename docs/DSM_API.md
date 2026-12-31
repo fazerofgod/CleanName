@@ -28,7 +28,7 @@ to run). The UI polls `status` every second until `job` is null, then reads `las
   - shortcut: `{path, name, count (media groups to rename), scanned: bool, verified_at: float|null, available: bool,
     magic: bool}`
   - `revision` grows whenever the list changes.
-- `browse` `path` ("" = shared folders) -> `{path, folders: [{path, name, readable, writable}]}`
+- `browse` `path` ("" = shared folders) -> `{path, folders: [{path, name, readable}]}`, writable folders only
 - Rows and folder rows of `items` leave out every field at its default (false, 0, "", [], null), except `id`, `name`,
   `depth`, `status`, `status_label`. Answers over 100 KB are gzipped when the browser accepts it.
 - `items` -> `{revision, pending: {files, folders}, counts: {total, ready, review, error, unchanged, excluded, ignored},

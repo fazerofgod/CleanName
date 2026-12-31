@@ -23,7 +23,7 @@ REMOVED_KEYS: tuple[str, ...] = TECH_KEYS + (
     "audio_channels", "release_group", "language", "subtitle_language", "crc32",
     "video_profile", "audio_profile",
 )
-_REINTEGRATE_KEYS: tuple[str, ...] = ("part", "country", "language", "volume")
+_REINTEGRATE_KEYS: tuple[str, ...] = ("part", "country", "language", "volume", "alternative_title")
 #: Words guessit leaves out of a part/episode/volume match span.
 _PREFIX_WORDS: frozenset[str] = frozenset({
     "part", "pt", "episode", "ep", "e", "s", "season", "vol", "volume", "cd", "disc", "chapter",
@@ -84,6 +84,16 @@ class GuessitParser:
         info = ReleaseInfo(parser=self.name, provider_ids=ids)
         confidence = 0.9
 
+        # "Spider-Man.2002": guessit takes the first word for a release group ("sparks-inception.2010")
+        title_start = tm.start
+        first = (matches.get("release_group") or [None])[0]
+        if first is not None and first.start == 0 and work[first.end:tm.start] == "-" and work[0].isalnum():
+            if first.raw.istitle():
+                title_start = 0
+            else:
+                confidence = 0.55  # below the review threshold: the user decides
+                info.warnings.append(f"“{first.raw}” was read as a release group, not as part of the title")
+
         # --- structural fields ---
         year_val = _as_list(result.get("year"))
         year = year_val[-1] if year_val else None
@@ -137,7 +147,7 @@ class GuessitParser:
         new_end = chosen[-1][1].end if chosen else tm.end
         reconciled = bool(chosen) or country_suffix is not None
 
-        title = normalize_separators(work[tm.start:new_end])
+        title = normalize_separators(work[title_start:new_end])
         if country_suffix:
             title += f" ({country_suffix.upper()})"
         title = self._case(title)
@@ -207,7 +217,7 @@ class GuessitParser:
         info.audio_channels = _opt_str(first("audio_channels"))
         info.languages = [str(v) for v in _as_list(result.get("language"))]
         info.subtitle_languages = [str(v) for v in _as_list(result.get("subtitle_language"))]
-        info.release_group = _opt_str(first("release_group"))
+        info.release_group = _opt_str(first("release_group")) if title_start == tm.start else None
         info.streaming_service = _opt_str(first("streaming_service"))
         if matches.get("country"):
             info.country = matches["country"][0].raw

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from cleanname.core.analysis_cache import config_fingerprint
 from cleanname.core.cleaner import clean_name
 from cleanname.core.config import LibraryRoots, Settings
@@ -15,6 +17,7 @@ from cleanname.core.models import (
 )
 from cleanname.core.plex import build_episode_target, build_extra_target, build_movie_target
 from cleanname.core.session import Session
+from cleanname.core.tokens import EDITION_WHITELIST
 
 ROOTS = LibraryRoots(movies="/lib/Movies", tv="/lib/TV Shows")
 EMPTY = LibraryIndex.from_folder_names([], [])
@@ -51,6 +54,15 @@ def test_idempotent_in_dot_mode() -> None:
                          ("Breaking.Bad.(2008).S02E03.Bit.by.a.Dead.Bee.mkv", False),
                          ("The.Matrix.(1999).en.srt", False)):
         assert not clean_name(name, is_dir=is_dir, settings=s).changed, name
+
+
+@pytest.mark.parametrize("edition", [*sorted(EDITION_WHITELIST), "Black & Chrome", "Redux"])
+def test_edition_tag_survives_a_second_pass(edition: str) -> None:
+    name = f"The Matrix (1999) {{edition-{edition}}}.mkv"
+    assert not clean_name(name, settings=Settings()).changed
+    assert not clean_name(name.replace(" ", "."), settings=dots()).changed
+    assert clean_name(name, settings=dots()).new_name == name.replace(" ", ".")
+    assert clean_name(name.replace(" ", "."), settings=Settings()).new_name == name
 
 
 def test_plex_targets_in_dot_mode() -> None:

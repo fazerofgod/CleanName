@@ -19,7 +19,7 @@ Ext.define("SYNO.SDS.App.CleanName.MainWindow", (function () {
         ignored: false, added: null, size: null, message: "", problems: []};
     var READS = {status: 1, browse: 1, items: 1, actions: 1, sizes: 1, cleanup: 1, quarantine: 1, history: 1,
         history_detail: 1, watch: 1, settings: 1, probe: 1};
-    var PERMISSIONS = "A folder is missing or greyed? Control Panel > Shared Folder > Edit > Permissions > " +
+    var PERMISSIONS = "A folder is missing? Control Panel > Shared Folder > Edit > Permissions > " +
         "System internal user > cleanname > Read/Write";
     var TMDB = "This product uses the TMDB API but is not endorsed or certified by TMDB.";
     var RED = {conflict: 1, error: 1, failed: 1};
@@ -2446,7 +2446,7 @@ Ext.define("SYNO.SDS.App.CleanName.MainWindow", (function () {
                 }}]});
         },
 
-        /* The one folder chooser: callback(path) for a writable folder. */
+        /* The one folder chooser: callback(path). The service lists only writable folders. */
         cnChooseFolder: function (title, startPath, callback) {
             var me = this;
             var panel = h("div", {cls: "cn-panel cn-fill", role: "tree", tabindex: "0", "aria-label": "Folders"});
@@ -2485,7 +2485,7 @@ Ext.define("SYNO.SDS.App.CleanName.MainWindow", (function () {
                 }
             };
             var choose = function () {
-                if (chosen && chosen.writable) {
+                if (chosen) {
                     sheet.close();
                     callback.call(me, chosen.path);
                 }
@@ -2515,18 +2515,20 @@ Ext.define("SYNO.SDS.App.CleanName.MainWindow", (function () {
                                 draw();
                                 panel.focus();
                             }, ondblclick: choose}, [twist, icon("folder"),
-                            h("span", {cls: "cn-el" + (kid.writable ? "" : " cn-dim"), text: kid.name}),
-                            kid.writable ? null : h("span", {cls: "cn-dim", text: "(no write access)",
-                                style: "flex:none"})]));
+                            h("span", {cls: "cn-el", text: kid.name})]));
                         if (kid.open) {
                             walk(kid, depth + 1);
                         }
                     });
                 };
                 walk(root, 0);
+                if (root.kids && !root.kids.length) {
+                    panel.appendChild(h("div", {cls: "cn-line cn-dim",
+                        text: "CleanName cannot write to any folder yet"}));
+                }
                 panel.scrollTop = top;
                 if (sheet) {
-                    sheet.buttons[1].disabled = !(chosen && chosen.writable);
+                    sheet.buttons[1].disabled = !chosen;
                 }
             };
             panel.addEventListener("keydown", function (e) {

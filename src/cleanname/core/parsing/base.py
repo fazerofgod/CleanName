@@ -7,9 +7,11 @@ import unicodedata
 from typing import Protocol
 
 from cleanname.core.models import MediaType, ReleaseInfo
+from cleanname.core.tokens import canonical_edition
 
 _ID_BRACES = re.compile(r"\{(tmdb|imdb|tvdb)-([A-Za-z0-9]+)\}", re.I)
 _ID_BRACKETS = re.compile(r"\[(tmdb|imdb|tvdb)id-([A-Za-z0-9]+)\]", re.I)
+_EDITION_TAG = re.compile(r"\{edition-([^{}]+)\}", re.I)
 _IMDB_BARE = re.compile(r"(?<![A-Za-z0-9])(tt\d{7,9})(?![A-Za-z0-9])")
 #: ``S01-06`` (season 1, episode 6): the dash becomes ``E`` (same length, so offsets are kept). Not
 #: ``S01-S03`` (season range), ``S01E01-03`` / ``S01E01-E03`` (episodes) nor ``S01-06-07``.
@@ -46,6 +48,17 @@ def extract_provider_ids(text: str) -> tuple[str, dict[str, str]]:
 
     out = _IMDB_BARE.sub(grab_bare, out)
     return re.sub(r"\s+", " ", normalize_season_dash_episode(out)).strip(), ids
+
+
+def extract_edition_tag(text: str) -> tuple[str, str | None]:
+    """Remove a Plex ``{edition-X}`` tag; return the rest and X, kept as written when it is not a known edition."""
+    match = _EDITION_TAG.search(text)
+    if match is None:
+        return text, None
+    raw = match.group(1).strip()
+    if " " not in raw:  # written with dots between the words
+        raw = raw.replace(".", " ").strip()
+    return _EDITION_TAG.sub(" ", text).strip(), canonical_edition(raw) or raw or None
 
 
 def resolve_media_type(info: ReleaseInfo, is_dir: bool) -> bool:

@@ -542,6 +542,10 @@ def test_forbidden_paths_and_browse(dsm: api.Api, root: Path) -> None:
         assert _code("shortcut_add", path=path, magic=False) == "forbidden_path", path
     assert [f["name"] for f in _data("browse", path="")["folders"]] == ["Films", "Disk"]
     assert [f["name"] for f in _data("browse", path=str(root / "volume1/Films"))["folders"]] == [MATRIX]
+    (root / "volume1/Films/Locked").mkdir(mode=0o555)
+    (root / "volume1/Private").mkdir(mode=0o555)
+    assert [f["name"] for f in _data("browse", path="")["folders"]] == ["Films", "Disk"]
+    assert [f["name"] for f in _data("browse", path=str(root / "volume1/Films"))["folders"]] == [MATRIX]
 
 
 def test_settings(dsm: api.Api, root: Path) -> None:

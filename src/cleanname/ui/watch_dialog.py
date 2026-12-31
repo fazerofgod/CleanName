@@ -12,6 +12,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
@@ -36,6 +37,7 @@ from cleanname.core import watch
 from cleanname.core.config import Settings
 from cleanname.core.history import HistoryStore
 from cleanname.core.naming_format import PRESETS
+from cleanname.ui import folder_picker
 from cleanname.ui.finder import reveal_in_finder
 from cleanname.ui.history_dialog import _item, _table
 
@@ -177,7 +179,7 @@ class FolderForm(QDialog):
     def _chooser(self, edit: QLineEdit) -> QWidget:
         def choose() -> None:
             path = QFileDialog.getExistingDirectory(self, "Choose a Folder", edit.text())
-            if path:
+            if path and folder_picker.writable_only(self, [Path(path)]):
                 edit.setText(path)
 
         box = QWidget()

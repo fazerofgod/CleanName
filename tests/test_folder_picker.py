@@ -32,6 +32,18 @@ def test_cancel_detection() -> None:
     assert not is_cancel(1, "some other failure")
 
 
+def test_folders_without_write_access_are_refused(tmp_path: Path, monkeypatch) -> None:
+    good, locked = tmp_path / "good", tmp_path / "locked"
+    good.mkdir()
+    locked.mkdir(mode=0o555)
+    said, got = [], []
+    monkeypatch.setattr(folder_picker.QMessageBox, "warning", lambda parent, title, text: said.append(text))
+    monkeypatch.setattr(folder_picker, "_use_qt", lambda: True)
+    monkeypatch.setattr(folder_picker, "qt_dialog_folders", lambda parent, start: [good, locked])
+    folder_picker.pick_folders(None, tmp_path, got.append)
+    assert got == [[good]] and len(said) == 1 and str(locked) in said[0] and str(good) not in said[0]
+
+
 def test_add_shortcut_dialog_adds_every_chosen_folder(qtbot, tmp_path: Path, monkeypatch) -> None:
     dirs = []
     for n in "abc":

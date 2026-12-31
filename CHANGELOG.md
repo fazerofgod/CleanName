@@ -6,13 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Non publié]
 
+## [0.5.1] - 2026-12-31
+
 ### Added
 - Synology DSM 7 package with a native window in the DSM desktop, designed like the Mac app: shortcuts, Files, Folders,
   Sizes and Actions views, Clean with quarantine, history, watched and magic folders, settings, detailed progress.
   `_BuildDSM_CleanName.command`, `docs/DSM.md`.
 - Synology package source on GitHub, for automatic updates from Package Center: `packaging/publish_dsm.py`, offered by
   `_PushGit_CleanName.command`.
-- The Synology window shows the version in its title.
+- The window title shows the version (Mac and Synology).
+- Folders without write access are kept out of shortcuts, magic folders and watched folders: the Synology chooser does
+  not list them, the Mac app refuses them with a message (the macOS chooser cannot hide them).
+
+### Fixed
+- Films whose first word has a hyphen keep it (`Spider-Man.2021` became `Man (2021)`). When it may be a release group
+  (`WALL-E.2008`, `sparks-inception.2010`), the film is marked for review instead of being renamed silently.
+- The part of a title after " - " is kept (`Mission Impossible - Fallout (2018)` became `Mission Impossible (2018)`).
+- `{edition-…}` tags already in a name are kept, including custom ones; some were removed by a second pass.
 
 ## [0.5.0] - 2026-12-30
 

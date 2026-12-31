@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtGui import QPalette
 
+from cleanname import __version__
 from cleanname.core.config import Settings
 from cleanname.core.models import ItemStatus
 from cleanname.ui import style
@@ -71,11 +72,11 @@ def test_verify_summary_goes_to_the_status_bar(window: MainWindow, qtbot, dl: Pa
 
 
 def test_window_title_counts_items(window: MainWindow, qtbot, dl: Path) -> None:
-    assert window.windowTitle() == "CleanName — 0 items"
+    assert window.windowTitle() == f"CleanName {__version__} — 0 items"
     with wait_worker(qtbot, window.worker.finished):
         window.add_paths([dl])
     _idle(window, qtbot)
-    assert re.fullmatch(r"CleanName — \d+ items", window.windowTitle())
+    assert re.fullmatch(rf"CleanName {re.escape(__version__)} — \d+ items", window.windowTitle())
 
 
 def test_header_footer_margins_and_blue_apply(window: MainWindow) -> None:

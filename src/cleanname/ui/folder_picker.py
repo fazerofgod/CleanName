@@ -13,7 +13,9 @@ from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess
-from PySide6.QtWidgets import QAbstractItemView, QDialog, QFileDialog, QListView, QTreeView, QWidget
+from PySide6.QtWidgets import (
+    QAbstractItemView, QDialog, QFileDialog, QListView, QMessageBox, QTreeView, QWidget,
+)
 
 PROMPT = "Add Shortcut"
 PATHS_PROMPT = "Add"
@@ -71,16 +73,28 @@ def qt_dialog_folders(parent: QWidget | None, start_dir: Path | str) -> list[Pat
     return [Path(n) for n in names if n]
 
 
+def writable_only(parent: QWidget | None, folders: list[Path]) -> list[Path]:
+    """The folders that can be written to; the others are named in a message (macOS choosers cannot hide them)."""
+    refused = [f for f in folders if not os.access(f, os.W_OK | os.X_OK)]
+    if refused:
+        QMessageBox.warning(parent, "No Write Access", "CleanName cannot write to:\n"
+                            + "\n".join(map(str, refused)) + "\n\nChoose a folder you can modify.")
+    return [f for f in folders if f not in refused]
+
+
 def _use_qt() -> bool:
     return sys.platform != "darwin" or os.environ.get(FORCE_QT_ENV) == "1"
 
 
 def pick_folders(parent: QWidget | None, start_dir: Path | str,
                  callback: Callable[[list[Path]], None]) -> None:
-    """Ask for folders and call ``callback(list)`` (empty on cancel). Never blocks the UI thread
-    on macOS: osascript runs in a QProcess and the event loop keeps running."""
+    """Ask for folders and call ``callback(list)`` with the writable ones (empty on cancel). Never blocks
+    the UI thread on macOS: osascript runs in a QProcess and the event loop keeps running."""
+    def done(paths: list[Path]) -> None:
+        callback(writable_only(parent, paths))
+
     if _use_qt():
-        callback(qt_dialog_folders(parent, start_dir))
+        done(qt_dialog_folders(parent, start_dir))
         return
     proc = QProcess(parent if isinstance(parent, QObject) else None)
     state = {"done": False}
@@ -90,7 +104,7 @@ def pick_folders(parent: QWidget | None, start_dir: Path | str,
             return
         state["done"] = True
         proc.deleteLater()
-        callback(paths)
+        done(paths)
 
     def on_finished(code: int, _status) -> None:
         out = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace")
@@ -102,13 +116,13 @@ def pick_folders(parent: QWidget | None, start_dir: Path | str,
         else:
             state["done"] = True  # osascript failed for another reason: Qt dialog instead
             proc.deleteLater()
-            callback(qt_dialog_folders(parent, start_dir))
+            done(qt_dialog_folders(parent, start_dir))
 
     def on_error(_error) -> None:
         if proc.state() == QProcess.ProcessState.NotRunning and not state["done"]:
             state["done"] = True
             proc.deleteLater()
-            callback(qt_dialog_folders(parent, start_dir))
+            done(qt_dialog_folders(parent, start_dir))
 
     proc.finished.connect(on_finished)
     proc.errorOccurred.connect(on_error)

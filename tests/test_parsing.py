@@ -4,6 +4,7 @@ from datetime import date
 
 import pytest
 
+from cleanname.core.config import Settings
 from cleanname.core.models import MediaType, ReleaseInfo
 from cleanname.core.parsing import CompositeParser, GuessitParser, RulesParser, get_parser
 
@@ -127,6 +128,25 @@ def test_composite_uses_fallback_when_primary_fails() -> None:
 def test_composite_never_returns_none() -> None:
     info = CompositeParser(_NoneParser(), _NoneParser()).parse("whatever")
     assert info.title is None and info.confidence == 0.0 and info.warnings == ["unrecognized name"]
+
+
+@pytest.mark.parametrize("name, title", [
+    ("Spider-Man.No.Way.Home.2021", "Spider-Man No Way Home"),
+    ("Ant-Man.2015.1080p", "Ant-Man"),
+    ("Catch-22.1970", "Catch-22"),
+    ("Mission.Impossible.-.Fallout.2018.1080p.x264-G", "Mission Impossible - Fallout"),
+    ("Batman - The Dark Knight (2008)", "Batman - The Dark Knight"),
+    ("Star Wars - The Clone Wars S01E01", "Star Wars - The Clone Wars"),
+])
+def test_no_word_of_the_title_is_lost(name: str, title: str) -> None:
+    info = get_parser().parse(name)
+    assert info.title == title and info.confidence >= 0.8
+
+
+def test_a_doubtful_first_word_needs_review() -> None:
+    for name in ("WALL-E.2008", "sparks-inception.2010.1080p"):
+        info = get_parser().parse(name)
+        assert info.confidence < Settings().review_threshold and "release group" in " ".join(info.warnings)
 
 
 def test_get_parser_is_singleton() -> None:

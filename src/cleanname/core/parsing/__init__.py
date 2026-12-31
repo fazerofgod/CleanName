@@ -6,7 +6,7 @@ import threading
 
 from cleanname.core.models import ReleaseInfo
 from cleanname.core.parsing import memo
-from cleanname.core.parsing.base import ReleaseParser, reading_key
+from cleanname.core.parsing.base import ReleaseParser, extract_edition_tag, reading_key
 from cleanname.core.parsing.guessit_adapter import GuessitParser
 from cleanname.core.parsing.neurelease_adapter import NeureleaseParser
 from cleanname.core.parsing.rules_parser import RulesParser
@@ -86,6 +86,12 @@ class CompositeParser:
             return self._parse(stem, is_dir)
 
     def _parse(self, stem: str, is_dir: bool) -> ReleaseInfo:
+        stem, edition = extract_edition_tag(stem)
+        info = self._parse_untagged(stem, is_dir)
+        info.edition = edition or info.edition
+        return info
+
+    def _parse_untagged(self, stem: str, is_dir: bool) -> ReleaseInfo:
         for parser in (self.primary, self.fallback):
             try:
                 info = parser.parse(stem, is_dir=is_dir)

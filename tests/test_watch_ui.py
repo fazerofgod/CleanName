@@ -4,10 +4,12 @@ import threading
 from pathlib import Path
 
 import pytest
+from PySide6.QtWidgets import QPushButton
 
 from cleanname.core import watch
 from cleanname.core.config import Settings, load_settings
 from cleanname.core.history import HistoryStore
+from cleanname.ui import folder_picker, watch_dialog
 from cleanname.ui.main_window import MainWindow
 from cleanname.ui.shortcuts_panel import MagicRole
 from cleanname.ui.watch_dialog import NOT_SUPPORTED, WatchDialog, WatchService
@@ -130,3 +132,19 @@ def test_magic_folder_follows_a_rename(magic) -> None:
     window.settings.bookmarks[:] = [new]
     window._sync_shortcut_state(None)
     assert [f["path"] for f in window.settings.watch.folders] == [new] and window.shortcuts.is_magic(new)
+
+
+def test_folder_form_refuses_a_folder_without_write_access(qtbot, tmp_path: Path, monkeypatch) -> None:
+    form = watch_dialog.FolderForm({"path": "/old"})
+    qtbot.addWidget(form)
+    locked, good = tmp_path / "locked", tmp_path / "good"
+    locked.mkdir(mode=0o555)
+    good.mkdir()
+    said = []
+    monkeypatch.setattr(folder_picker.QMessageBox, "warning", lambda parent, title, text: said.append(text))
+    choose = form.path_edit.parent().findChild(QPushButton)
+    for folder, expected in ((locked, "/old"), (good, str(good))):
+        monkeypatch.setattr(watch_dialog.QFileDialog, "getExistingDirectory", lambda *_a, f=folder: str(f))
+        choose.click()
+        assert form.path_edit.text() == expected
+    assert len(said) == 1

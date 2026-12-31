@@ -370,7 +370,7 @@ class MainWindow(QMainWindow):
         self._activity = ScanActivity()
         self._visible_columns = self._initial_columns()
 
-        self.setWindowTitle("CleanName")
+        self.setWindowTitle(f"CleanName {__version__}")
         icon = load_app_icon()
         if icon is not None:
             self.setWindowIcon(icon)
@@ -1481,7 +1481,7 @@ class MainWindow(QMainWindow):
         """Title, counters, actions and details (no disk access: safe for a quick repaint of rows)."""
         self._tooltip_cache = None  # the rows changed
         c = self.model.counts(self._source)
-        self.setWindowTitle(f"CleanName — {_plural(c['total'], 'item')}")
+        self.setWindowTitle(f"CleanName {__version__} — {_plural(c['total'], 'item')}")
         self._render_counts(c)
         self._refresh_errors()
         self._update_actions()
